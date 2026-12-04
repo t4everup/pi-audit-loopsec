@@ -1288,6 +1288,15 @@ export interface AuditLoopState {
    * like an ordinary sweep and the run would never ask for goals.
    */
   goals?: SecGoal[];
+  /**
+   * The best goal tally reached so far, and the round it was reached at — how the GOAL-DISTANCE plateau
+   * measures "rounds since we got any closer". A goal run can produce something every round (a new
+   * observation, a surface item, a clearance) and still never convert, which the production plateau cannot
+   * see. opencode answers that question with a reviewer model; this answers it mechanically.
+   *
+   * Round numbers, not a counter: nothing is incremented, so no re-tick or resume can double-count it.
+   */
+  goalBest?: { met: number; atRound: number };
   /** The operation constraints the objective declared. Injected into every brief. */
   constraints?: SecConstraint[];
   /**

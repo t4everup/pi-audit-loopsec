@@ -2111,6 +2111,52 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };
   }
 
+  // 3b. THE GOAL-DISTANCE PLATEAU — the one thing opencode solves with a reviewer model and this cannot.
+  //
+  // The plateau above counts PRODUCTION. On a goal run that is not enough: a run can produce something every
+  // round — a new observation, a surface item, a clearance — and never get one step closer to the finish
+  // line it declared. opencode catches that with a separate reviewer that reads the conversation and
+  // answers done/continue/blocked; there is no reviewer here, so the same question is asked mechanically:
+  // has the number of MET goals gone up since the last time it went up?
+  //
+  // Measured in ROUND NUMBERS, not a counter, so it cannot drift: `goalBest.atRound` is when the tally last
+  // improved, and the distance is simply the rounds since. No field is incremented anywhere, so a resumed
+  // or re-ticked round cannot double-count.
+  if (Array.isArray(current.goals) && current.goals.length > 0) {
+    const states = goalStates(snapshot, current.goals);
+    const metNow = states.filter((st) => st.met).length;
+    // Always write it back. Comparing by IDENTITY (`goalBest !== best`) meant that in the common case — the
+    // tally has not improved — the baseline was never stored, so every tick re-initialised `atRound` to the
+    // current round and the distance was 0 forever. The plateau could never fire.
+    const best = current.goalBest ?? { met: 0, atRound: current.round };
+    const goalBest = metNow > best.met ? { met: metNow, atRound: current.round } : best;
+    current = { ...current, goalBest };
+    const flat = current.round - goalBest.atRound;
+    // TWICE the production plateau, and never under 12. Converting a goal legitimately takes many productive
+    // rounds first — reading a 3000-file project to reach one pre-auth RCE can easily run past the plateau
+    // window, and a guard that stops that would kill good runs to catch bad ones. This is a backstop for
+    // "producing and still not converting", not a deadline for the first finding.
+    const flatLimit = Math.max(12, current.plateauWindow * 2);
+    if (!allGoalsSettled(states) && flat >= flatLimit) {
+      const tally = goalTally(states);
+      const open = states.filter((st) => !st.met && st.goal.state !== "abandoned");
+      const stopped: AuditLoopState = {
+        ...current,
+        status: "stopped",
+        endedAt: at,
+        stopReason:
+          `目标距离停滞 — 连续 ${flat} 轮没有任何目标被达成（${tally}）。` +
+          `轮次在推进、记录在增长，但离终点没有更近一步，所以这里停下而不是继续消耗轮次。` +
+          (open.length > 0
+            ? ` 没达成的：${open.map((st) => `${st.goal.id}《${st.goal.text}》`).join("；")}。`
+            : "") +
+          ` 如果差的是别人才能给的东西，用 sec_goal block=<id> 说清楚，运行会暂停并把话说给你听。`,
+      };
+      writeLoop(projectRoot, stopped, at);
+      return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };
+    }
+  }
+
   // 4. The round cap.
   if (current.maxRounds > 0 && current.round >= current.maxRounds) {
     const stopped: AuditLoopState = {

@@ -6085,3 +6085,76 @@ test("observations that differ in text OR location are both kept", () => {
   assert.equal(a.ok && b.ok && c.ok, true);
   assert.equal(loadSec(cwd).snapshot.observations.length, 3, "a different line or a different fact is a new observation");
 });
+
+test("a goal run that PRODUCES every round but never converts stops on the GOAL-DISTANCE plateau", () => {
+  // The production plateau cannot see this: every round added something, so `stallRounds` stays 0 and the run
+  // would grind forever. opencode asks a reviewer "is the goal met, and if not what is the next step"; with no
+  // reviewer here the same question is asked mechanically — has the tally of MET goals gone up?
+  const cwd = seeded();
+  // plateauWindow 4 puts the distance limit at max(12, 8) = 12 rounds; every round below is productive, so the
+  // production plateau (4) can never be what fires.
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+  assert.equal(
+    startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "认证前 0click RCE", plateauWindow: 4, goals: [] }).ok,
+    true,
+  );
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  recordGoal(cwd, { text: "找到一个认证前可达的 RCE 入口", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /p", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+
+  let stopped: { action: string; reason: string } | null = null;
+  for (let i = 1; i <= 20; i += 1) {
+    modelActed();
+    recordObservation(cwd, { text: `第 ${i} 轮读到的一段事实，足够长到能通过校验`, location: { file: "a.py", line: i } });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (t.action !== "sent") {
+      stopped = { action: t.action, reason: String(t.reason) };
+      break;
+    }
+  }
+  assert.notEqual(stopped, null, "it must not run forever");
+  assert.equal(stopped!.action, "stopped");
+  assert.match(stopped!.reason, /目标距离停滞/);
+  assert.match(stopped!.reason, /轮次在推进、记录在增长/, "and says WHY this is not the production plateau");
+  assert.match(stopped!.reason, /G-0001/, "names the goal that was not reached");
+  assert.match(stopped!.reason, /sec_goal block/, "and points at the honest way to ask for help");
+  // Proof it was NOT the production plateau: nothing was ever unproductive.
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0);
+});
+
+test("MEETING a goal resets the distance clock — the guard is about progress, not about elapsed time", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一个认证前可达的 RCE 入口", impact: "rce-arbitrary", preAuth: true });
+  const g2 = recordGoal(cwd, { text: "读出一个认证前可读的任意文件", impact: "file-read", preAuth: true });
+  assert.equal(g2.ok, true, g2.ok ? "" : g2.errors.join("; "));
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /p", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+
+  for (let i = 1; i <= 6; i += 1) {
+    modelActed();
+    recordObservation(cwd, { text: `第 ${i} 轮读到的一段事实，足够长到能通过校验`, location: { file: "a.py", line: i } });
+    assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", `round ${i} must keep running`);
+  }
+  // One of the two goals lands, so the clock starts again from here.
+  recordFinding(cwd, {
+    title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e",
+    preAuth: true, impact: "rce-arbitrary",
+  });
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+  const best = loadSec(cwd).snapshot.loop?.goalBest;
+  assert.equal(best?.met, 1, "the tally improved");
+
+  // Well past where the old clock would have expired, still going: G-0002 is open and there is time.
+  for (let i = 7; i <= 15; i += 1) {
+    modelActed();
+    recordObservation(cwd, { text: `第 ${i} 轮读到的一段事实，足够长到能通过校验`, location: { file: "a.py", line: i } });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (t.action === "stopped") {
+      assert.doesNotMatch(String(t.reason), /目标距离停滞/, "the clock reset when a goal was met");
+      return;
+    }
+  }
+});
