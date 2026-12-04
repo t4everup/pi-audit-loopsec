@@ -105,7 +105,6 @@ import {
   reconNotePath,
   reconPhaseOver,
   reconSections,
-  reconSections,
   submitSecRecon,
   verifyFinding,
   looksDestructive,
@@ -113,11 +112,11 @@ import {
   updateSurface,
   surfaceProgress,
   updateFinding,
-  updateSurface,
   validateFinding,
   validateSurface,
   writeSecReport,
 } from "../extensions/loop-sec/sec.ts";
+import { adoptableAssets, loadProjectAssets, projectAssetsPath, projectStamp, stampFresh } from "../extensions/loop-sec/assets.ts";
 
 function tmpProject(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "hypo-sec-"));
@@ -351,7 +350,7 @@ test("a finding against a surface item EXAMINES that item", () => {
 test("progress counts examined items, and a cleared one is examined", () => {
   const cwd = seeded();
   withSurface(cwd);
-  assert.deepEqual(surfaceProgress(loadSec(cwd).snapshot), { total: 3, open: 3, examined: 0, cleared: 0, productive: 0, aheadOfPlan: 0, digging: 0, attempted: 0 });
+  assert.deepEqual(surfaceProgress(loadSec(cwd).snapshot), { total: 3, open: 3, examined: 0, cleared: 0, productive: 0, aheadOfPlan: 0, digging: 0, classesTotal: 1, classesCleared: 0, partiallyCleared: 0, attempted: 0 });
   clearSurface(cwd, "S-0001", "check_auth() is called at router.c:88 before dispatch, and the route is not public", { file: "src/auth/session.c", line: 1 });
   const p = surfaceProgress(loadSec(cwd).snapshot);
   assert.equal(p.examined, 1);
@@ -1360,15 +1359,21 @@ test("every SecSurface field survives being written and read back", () => {
     line: 88,
     categories: ["rce", "command-injection"],
   });
-  clearSurface(cwd, "S-0001", "check_auth() runs at router.c:88 before dispatch and the route is not in the public table", { file: "src/auth/session.c", line: 1 });
+  clearSurface(cwd, "S-0001", "check_auth() runs at router.c:88 before dispatch and the route is not in the public table", { file: "src/auth/session.c", line: 1 }, ["rce"]);
+  // A SECOND class, with its own guard — the whole point of the per-class ledger.
+  clearSurface(cwd, "S-0001", "the command is built with a fixed argv array, nothing from the request reaches it", { file: "src/util/shell.c", line: 40 }, ["command-injection"]);
   updateSurface(cwd, "S-0001", { findingId: "F-0001" });
   const back = loadSec(cwd).snapshot.surfaces[0]!;
   assert.equal(back.kind, "entrypoint");
   assert.equal(back.title, "POST /diag/ping");
   assert.deepEqual(back.location, { file: "src/http/router.c", line: 88 });
   assert.deepEqual(back.categories, ["rce", "command-injection"]);
-  assert.equal(back.status, "cleared");
-  assert.match(back.clearedReason!, /check_auth\(\)/);
+  assert.equal(back.status, "cleared", "every class covered, so the item closes");
+  assert.match(back.clearedReason!, /全部 2 个类别已检查/);
+  assert.equal(back.clearedClasses?.length, 2, "and each class keeps its own guard");
+  assert.deepEqual(back.clearedClasses?.map((c) => c.category), ["rce", "command-injection"]);
+  assert.deepEqual(back.clearedClasses?.[1]?.guardLocation, { file: "src/util/shell.c", line: 40 });
+  assert.ok(back.clearedClasses?.[0]?.at, "with when it was established");
   assert.ok(back.examinedAt, "examinedAt survives the allowlist");
   assert.equal(back.findingId, "F-0001");
 });
@@ -2787,7 +2792,7 @@ test("a clearance WITHOUT a guard location is recorded, and marked uncheckable",
   withSurface(cwd, 1);
   const noLoc = clearSurface(cwd, "S-0001", "整个 internal/legacy 目录不在构建里，这条路径在生产二进制中根本不存在");
   assert.equal(noLoc.ok, true, noLoc.ok ? "" : noLoc.errors.join("; "));
-  assert.match(noLoc.warnings.join(" "), /WITHOUT a guard location/, "it says so as a warning");
+  assert.match(noLoc.warnings.join(" "), /没有守卫位置|WITHOUT a guard location/, "it says so as a warning");
   assert.match(noLoc.warnings.join(" "), /UNCCHECKABLE/);
   assert.equal(loadSec(cwd).snapshot.surfaces[0]!.status, "cleared", "the result is kept");
   assert.equal(loadSec(cwd).snapshot.surfaces[0]!.guardLocation, undefined, "and the absence is visible");
@@ -6157,4 +6162,200 @@ test("MEETING a goal resets the distance clock — the guard is about progress, 
       return;
     }
   }
+});
+
+
+// =================================================================
+// THE CLASS LEDGER — a place is not handled because one of its angles was
+// =================================================================
+
+test("clearing ONE class leaves the item OPEN, and the untested classes stay as debt", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, {
+    title: "POST /datasource/save",
+    kind: "entrypoint",
+    file: "src/ds.py",
+    line: 12,
+    categories: ["sqli", "auth-bypass", "deserialization"],
+  });
+  const r = clearSurface(
+    cwd,
+    "S-0002",
+    "SQL 是 PreparedStatement 拼的，没有任何字符串插值进查询语句",
+    { file: "src/ds.py", line: 40 },
+    ["sqli"],
+  );
+  assert.equal(r.ok, true, r.ok ? "" : r.errors.join("; "));
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.equal(item.status, "open", "THE WHOLE POINT: one angle answered is not the place handled");
+  assert.deepEqual(item.clearedClasses?.map((c) => c.category), ["sqli"]);
+  assert.deepEqual(item.clearedClasses?.[0]?.guardLocation, { file: "src/ds.py", line: 40 });
+  assert.match(r.warnings.join(" "), /仍然 OPEN/, "and the round is told why");
+  assert.match(r.warnings.join(" "), /auth-bypass, deserialization/, "naming what is left");
+  // It goes back on the work list — that is what makes the debt real rather than decorative.
+  const next = nextOpenSurface(loadSec(cwd).snapshot);
+  assert.notEqual(next!.id, "S-0002", "the half-checked item is not the one handed out next");
+});
+
+test("the SECOND class closes the item, and each class keeps its OWN guard", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /x", kind: "entrypoint", file: "x.py", line: 1, categories: ["sqli", "auth-bypass"] });
+  clearSurface(cwd, "S-0002", "查询走的是参数绑定，没有拼接", { file: "x.py", line: 20 }, ["sqli"]);
+  clearSurface(cwd, "S-0002", "路由在 router.py:8 注册时带了 @login_required，且不在公开表里", { file: "router.py", line: 8 }, ["auth-bypass"]);
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.equal(item.status, "cleared");
+  assert.equal(item.clearedClasses?.length, 2);
+  assert.deepEqual(item.clearedClasses?.[0]?.guardLocation, { file: "x.py", line: 20 }, "each angle has its own line to open");
+  assert.deepEqual(item.clearedClasses?.[1]?.guardLocation, { file: "router.py", line: 8 });
+  assert.match(item.clearedReason ?? "", /全部 2 个类别已检查/);
+  const p = surfaceProgress(loadSec(cwd).snapshot);
+  assert.equal(p.classesTotal, 3, "one class on S-0001 plus two here");
+  assert.equal(p.classesCleared, 2);
+  assert.equal(p.partiallyCleared, 0);
+});
+
+test("clearing without testedClasses closes every class — and SAYS it was by assertion", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /y", kind: "entrypoint", file: "y.py", line: 1, categories: ["rce", "ssrf", "xxe"] });
+  const r = clearSurface(cwd, "S-0002", "这个 handler 只接受固定的整型 id，任何外部负载都到不了解析器", { file: "y.py", line: 30 });
+  assert.equal(r.ok, true, r.ok ? "" : r.errors.join("; "));
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.equal(item.status, "cleared", "the old behaviour is kept — it is not refused");
+  assert.equal(item.clearedClasses?.length, 3, "but all three are recorded as cleared on ONE reason");
+  assert.match(r.warnings.join(" "), /按断言清除/, "and the round is told that is the weaker result");
+  assert.match(r.warnings.join(" "), /testedClasses/, "with the way to do it properly");
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /按断言清除/, "and the REPORT says so — that is the difference between a gap and a silent gap");
+});
+
+test("a class the item never declared is a warning, not a silent absorb", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /z", kind: "entrypoint", file: "z.py", line: 1, categories: ["sqli"] });
+  const r = clearSurface(cwd, "S-0002", "查询是参数绑定的，没有拼接", { file: "z.py", line: 9 }, ["sqli", "ldap-injection"]);
+  assert.equal(r.ok, true);
+  assert.match(r.warnings.join(" "), /未声明过的类别被忽略/, "it is named");
+  assert.match(r.warnings.join(" "), /ldap-injection/);
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.deepEqual(item.clearedClasses?.map((c) => c.category), ["sqli"], "and not recorded as covered");
+});
+
+test("the coverage table prints BOTH denominators, because one of them used to lie", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /w", kind: "entrypoint", file: "w.py", line: 1, categories: ["sqli", "auth-bypass"] });
+  clearSurface(cwd, "S-0002", "查询是参数绑定的", { file: "w.py", line: 9 }, ["sqli"]);
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /\*\*类别已检查\*\* \| \*\*1\/3\*\*/, "one of three classes, not \"all items checked\"");
+  assert.match(report, /类别未检查/, "and the remainder is a number, not an absence");
+  assert.match(report, /S-0002\*\* 还差：auth-bypass/, "the item says what it still owes");
+});
+
+// =================================================================
+// THE PROJECT-LEVEL MAP — and why the staleness rule had to come first
+// =================================================================
+
+test("a run's enumeration outlives it: the NEXT run is told the map already exists", () => {
+  const cwd = seeded();
+  runIn(cwd, "认证前 RCE");
+  recordSurface(cwd, { title: "POST /diag/ping", kind: "entrypoint", file: "router.c", line: 1, categories: ["rce"] });
+  recordSurface(cwd, { title: "run_cmd()", kind: "sink", file: "shell.c", line: 40, categories: ["rce"] });
+  assert.equal(loadProjectAssets(cwd).length, 2, "the index exists at PROJECT level, outside the run");
+
+  // A second objective on the same code. Before the index this run began with nothing.
+  runIn(cwd, "认证前 SQL 注入");
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /这个项目已经有人画过地图|Somebody already drew this project/, "the second run is told");
+  assert.match(brief, /POST \/diag\/ping/, "and what was already found");
+  assert.match(brief, /run_cmd\(\)/);
+  // No VCS in a temp project, so every inherited entry lands in the "leads only" half — which is the honest
+  // answer, not a limitation of the test: like/still-fresh is asserted directly against `adoptableAssets`
+  // below, where a stamp can be chosen.
+  assert.match(brief, /只当线索|leads only/, "and says the entries are leads, not facts");
+  assert.match(brief, /没有版本信息|no version info/, "naming WHY it cannot tell whether the code moved");
+});
+
+test("THE MAP IS NOT A CONCLUSION: adopting an entry does not clear or examine it", () => {
+  const cwd = seeded();
+  runIn(cwd, "run one");
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  clearSurface(cwd, "S-0001", "check_auth() 在 a.py:5 里先于分发执行，且该路由不在公开表", { file: "a.py", line: 5 });
+  runIn(cwd, "run two");
+  // Nothing carried over that is a CLAIM — only the place.
+  assert.equal(loadSec(cwd).snapshot.surfaces.length, 0, "the second run starts with an empty work list");
+  const assets = loadProjectAssets(cwd);
+  assert.equal(assets.length, 1, "only the enumeration is promoted");
+  assert.equal("clearedClasses" in assets[0]!, false, "and no clearance rides along with it");
+  assert.equal("status" in assets[0]!, false);
+});
+
+test("a stamp that DIFFERS makes every inherited entry a lead, never a fact", () => {
+  const cwd = seeded();
+  const path0 = projectAssetsPath(cwd);
+  fs.mkdirSync(path.dirname(path0), { recursive: true });
+  fs.writeFileSync(
+    path0,
+    JSON.stringify({ at: "2026-01-01T00:00:00Z", run: "sec001-x", stamp: "aaaa1111", kind: "entrypoint", title: "POST /old", file: "old.py", line: 7 }) + "\n",
+    "utf8",
+  );
+  // Same stamp → a map of the code being read.
+  assert.deepEqual(adoptableAssets(cwd, "sec002-y", "aaaa1111").fresh.map((a) => a.title), ["POST /old"]);
+  assert.deepEqual(adoptableAssets(cwd, "sec002-y", "aaaa1111").stale, []);
+  // Different stamp → a lead.
+  assert.deepEqual(adoptableAssets(cwd, "sec002-y", "bbbb2222").fresh, []);
+  assert.deepEqual(adoptableAssets(cwd, "sec002-y", "bbbb2222").stale.map((a) => a.title), ["POST /old"]);
+  // And a run never sees its OWN entries as something to adopt.
+  assert.deepEqual(adoptableAssets(cwd, "sec001-x", "aaaa1111").fresh, []);
+});
+
+test('"no version info" is NOT "unchanged" — an unmeasurable tree never reads as fresh', () => {
+  // The rule that had to come before the index: a clearance citing a line from a state nobody can identify
+  // is worse than no clearance, because it reads checkable and is not.
+  assert.equal(stampFresh("nogit", "nogit"), false, "both unknown is not both the same");
+  assert.equal(stampFresh("", ""), false);
+  assert.equal(stampFresh("abc123", "nogit"), false);
+  assert.equal(stampFresh("abc123", "abc123"), true);
+  assert.equal(stampFresh("abc123", "abc123+dirty"), false, "a dirty tree is a different code state");
+  assert.equal(projectStamp(os.tmpdir()) === "nogit" || /^[0-9a-f]{7,12}(\\+dirty)?$/i.test(projectStamp(os.tmpdir())), true);
+});
+
+test("the index survives a torn line and a duplicate, because it is a log like every other one", () => {
+  const cwd = seeded();
+  const p0 = projectAssetsPath(cwd);
+  fs.mkdirSync(path.dirname(p0), { recursive: true });
+  const good = JSON.stringify({ at: "t", run: "r1", stamp: "s", kind: "sink", title: "exec()", file: "e.py", line: 3 });
+  fs.writeFileSync(p0, `${good}\n{not json\n${good}\n`, "utf8");
+  const assets = loadProjectAssets(cwd);
+  assert.equal(assets.length, 1, "the torn line is skipped and the duplicate is folded");
+  assert.equal(assets[0]!.title, "exec()");
+});
+
+test("the index lives at PROJECT level, not inside the run that filled it", () => {
+  const cwd = seeded();
+  runIn(cwd, "run one");
+  recordSurface(cwd, { title: "POST /b", kind: "entrypoint", file: "b.py", line: 1 });
+  const p0 = projectAssetsPath(cwd);
+  assert.equal(fs.existsSync(p0), true);
+  assert.match(p0.replace(/\\/g, "/"), /\.pi-loopsec\/project\/assets\.jsonl$/);
+  // The state dir name is duplicated there on purpose (the module has no imports, so a test can run without
+  // the host SDK) — this is the assertion that keeps the two from drifting apart.
+  assert.equal(path.basename(path.dirname(path.dirname(p0))), ".pi-loopsec");
+});
+
+test("the clearance bar is the ARTIFACT: a guard location lowers the length, and only a real reason passes", () => {
+  // Prose length was standing in for evidence because there was nothing else to measure. A location IS
+  // evidence, so a short clearance that points at a line is accepted; a short one that points at nothing
+  // is not; and a content-free reason is refused however long it is.
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  assert.equal(clearSurface(cwd, "S-0001", "参数绑定", { file: "a.py", line: 9 }).ok, false, "four characters is too short even with a line");
+  assert.equal(clearSurface(cwd, "S-0001", "查询是参数绑定的，没有拼接", { file: "a.py", line: 9 }).ok, true, "six characters with a line is enough");
+  const before = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0001")!;
+  assert.equal(clearSurface(cwd, "S-0001", "看了没有问题").ok, false, "no location, short: refused");
+  assert.equal(clearSurface(cwd, "S-0001", "no issue", { file: "a.py", line: 9 }).ok, false, "a CONTENTLESS reason is refused even with a line");
+  const after = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0001")!;
+  assert.deepEqual(after.clearedClasses, before.clearedClasses, "and nothing was cleared by either attempt");
 });

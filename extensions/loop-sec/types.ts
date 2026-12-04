@@ -1297,6 +1297,14 @@ export interface AuditLoopState {
    * Round numbers, not a counter: nothing is incremented, so no re-tick or resume can double-count it.
    */
   goalBest?: { met: number; atRound: number };
+  /**
+   * What the audited code looked like when this run read it — the git commit, or `nogit`.
+   *
+   * The project-level asset index outlives the run, so an entry enumerated against one code state is only
+   * a MAP of the current one when the stamps match. Without this a later run would inherit line numbers
+   * from a tree that has since moved, and cite them as guards — a clearance that reads checkable and is not.
+   */
+  projectStamp?: string;
   /** The operation constraints the objective declared. Injected into every brief. */
   constraints?: SecConstraint[];
   /**
@@ -2175,6 +2183,14 @@ export interface SecSurface {
    */
   clearedReason?: string;
   /**
+   * The classes of this item that were ACTUALLY traced, each with the guard that bounds it.
+   *
+   * When every one of `categories` appears here the item is `cleared`. Before that it stays on the work
+   * list with the untested classes as debt — which is the whole point: a place is not handled because one
+   * of the three questions you had about it was answered.
+   */
+  clearedClasses?: SecClearedClass[];
+  /**
    * WHERE the guard is — the line a reader opens to check the clearance.
    *
    * REQUIRED to clear an item, and it is the same bar the findings carry. A clearance is what BOUNDS
@@ -2247,12 +2263,36 @@ export interface SecObservation {
   findingId?: string;
 }
 
+/**
+ * ONE CATEGORY of a surface item, traced and found guarded.
+ *
+ * A surface item carries the CLASSES worth checking at one place — `POST /datasource/save` with
+ * `["sqli", "auth-bypass", "deserialization"]` says "check this route from three angles". Clearing the
+ * ITEM closed all three at once, and the record then read "this place was looked at and found guarded"
+ * when one of the three had been traced: the `尚未分析` list dropped the route, so the run never came back
+ * to the auth-bypass question. That is not a missed check — it is a missed check WRITTEN AS A GUARD, which
+ * is the one thing this design forbids everywhere else.
+ *
+ * So a clearance is per class, and it carries its own guard: each angle has its own line to open.
+ */
+export interface SecClearedClass {
+  /** The category, normalised once at write time (trimmed, lowercased). */
+  category: string;
+  /** WHICH guard bounds THIS class here. */
+  reason: string;
+  /** Where that guard is. Absent means UNCCHECKABLE, and the report says so. */
+  guardLocation?: EvidenceLocation;
+  at: string;
+}
+
 /** The fields a surface update may change. */
 export interface SecSurfacePatch {
   status?: SecSurfaceStatus;
   /** Replace the dependency list. See SecSurface.requires. */
   requires?: string[];
   clearedReason?: string;
+  /** Replace the per-class clearances. See `SecSurface.clearedClasses`. */
+  clearedClasses?: SecClearedClass[];
   /** Where the guard is. See `SecSurface.guardLocation`. */
   guardLocation?: EvidenceLocation;
   /** Stamped by updateSurface when the status leaves `open`. */

@@ -187,10 +187,17 @@ export interface SecStrings {
   rowSurfaceDigging: string;
   /** Items examined and left unresolved — not the same as never looked at. */
   rowSurfaceAttempted: string;
+  /** Where the map came from, when part of it was enumerated by another run. */
+  rowSurfaceAdopted: (n: number, stamp: string) => string;
   diggingTitle: string;
   diggingNote: string;
   diggingLine: (id: string, title: string, used: number, budget: number) => string;
   rowSurfaceRounds: string;
+  /** The class ledger: (item x category) pairs, the second denominator. */
+  rowClasses: string;
+  rowClassesUnchecked: string;
+  classesByAssertion: (n: number) => string;
+  classesRemaining: (id: string, left: string) => string;
   /** Chains — findings that combine other findings. */
   rowChains: string;
   /** \
@@ -390,11 +397,20 @@ const SEC_ZH: SecStrings = {
   rowSurfaceProductive: "产出了发现",
   rowSurfaceDigging: "**仍在深挖（未定论）**",
   rowSurfaceAttempted: "**看过但未定论**",
+  // THE MAP'S PROVENANCE. A coverage table that does not say where the list came from implies this run found
+  // every entry itself, which is the same "absence stated as coverage" failure the class ledger fixes.
+  rowSurfaceAdopted: (n, stamp) =>
+    `| **其中来自其它运行**（是地图，不是结论；戳 \`${stamp}\`） | ${n} |`,
   diggingTitle: "## 仍在深挖",
   diggingNote:
     "这些项被读过、**主动要求了更多轮**，但还没得出结论。它们既不是「已确认有防护」，也不是「没看过」—— 是一段没走完的追踪。",
   diggingLine: (id, title, used, budget) => `- **${id}** ${title} — 已用 ${used}/${budget} 个深挖轮，仍未定论`,
   rowSurfaceRounds: "**花在枚举上的轮次**",
+  rowClasses: "**类别已检查**",
+  rowClassesUnchecked: "**类别未检查**",
+  classesByAssertion: (n) =>
+    `_其中 ${n} 项是「按断言清除」—— 没有说明分别查了哪些类别，其中的未测角度没有被单独记下来。_`,
+  classesRemaining: (id, left) => `- **${id}** 还差：${left}`,
   rowChains: "**组合链**",
   rowGated: (gated, total) => `**被前提阻塞的高危发现（近失，优先追索）**`,
   chainTitle: "## 组合链",
@@ -574,11 +590,18 @@ const SEC_EN: SecStrings = {
   rowSurfaceProductive: "Produced a finding",
   rowSurfaceDigging: "**Still mid-dig (unsettled)**",
   rowSurfaceAttempted: "**Examined but unsettled**",
+  rowSurfaceAdopted: (n, stamp) =>
+    `| **Enumerated by another run** (a map, not a conclusion; stamp \`${stamp}\`) | ${n} |`,
   diggingTitle: "## Still mid-dig",
   diggingNote:
     "These were read, and more rounds were **deliberately asked for**, but no conclusion was reached. They are neither \"examined and guarded\" nor \"never looked at\" — they are an unfinished trace.",
   diggingLine: (id, title, used, budget) => `- **${id}** ${title} — ${used}/${budget} depth round(s) used, still unsettled`,
   rowSurfaceRounds: "**Rounds spent enumerating**",
+  rowClasses: "**Classes checked**",
+  rowClassesUnchecked: "**Classes NOT checked**",
+  classesByAssertion: (n) =>
+    `_${n} of them were cleared BY ASSERTION — no class was named, so the angles nobody traced were not recorded separately._`,
+  classesRemaining: (id, left) => `- **${id}** still owes: ${left}`,
   rowChains: "**Chains**",
   rowGated: (gated, total) => `**High findings blocked by a gate (near misses, pursued first)**`,
   chainTitle: "## Chains",

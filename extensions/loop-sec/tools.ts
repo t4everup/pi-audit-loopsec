@@ -357,26 +357,54 @@ export function registerSecTools(pi: ExtensionAPI): void {
           description: "Project-relative path of the line that ENFORCES it — the check itself, its config entry, or the middleware registration.",
         }),
         line: Type.Number({ description: "1-based line of that guard." }),
+        testedClasses: Type.Optional(
+          Type.Array(Type.String(), {
+            description:
+              "WHICH of this item's `categories` you actually traced. The item stays OPEN until every class is covered, and the untested ones stay on the work list — so one traced angle cannot mark a route as handled. Omit only if one reason really does cover the whole place; you will be told that every class was closed at once.",
+          }),
+        ),
       }),
       async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
         const root = projectRootOf(ctx);
-        const result = clearSurface(root, params.id, params.reason, { file: params.file, line: params.line });
+        const result = clearSurface(
+          root,
+          params.id,
+          params.reason,
+          { file: params.file, line: params.line },
+          params.testedClasses,
+        );
         if (!result.ok) {
           return text(`Clear REJECTED:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
         }
         const s = result.value;
         const p = surfaceProgress(loadSec(root).snapshot);
+        const stillOpen = s.status !== "cleared";
+        const remaining = (s.categories ?? []).filter(
+          (c) => !(s.clearedClasses ?? []).some((cc) => cc.category === c.trim().toLowerCase()),
+        );
         return text(
           [
-            `${s.id} cleared — ${s.title}`,
+            stillOpen
+              ? `${s.id} classes cleared (${(s.clearedClasses ?? []).length}/${(s.categories ?? []).length}) — still OPEN for: ${remaining.join(", ")}`
+              : `${s.id} cleared — ${s.title}`,
             `  guard: ${s.clearedReason}`,
             "",
             `Surface: ${p.examined}/${p.total} examined · ${p.cleared} cleared · ${p.productive} produced a finding · ${p.open} open`,
-            p.open === 0
-              ? "Every item on the list has been examined. The next round enumerates again, with what the analysis revealed."
-              : "The next round takes the next open item.",
-          ].join("\n"),
+            p.classesTotal > 0
+              ? `Classes: ${p.classesCleared}/${p.classesTotal} checked` +
+                (p.partiallyCleared > 0 ? ` · ${p.partiallyCleared} item(s) half-checked` : "")
+              : "",
+            ...(result.warnings.length > 0 ? ["", ...result.warnings.map((w) => `NOTE: ${w}`)] : []),
+            "",
+            stillOpen
+              ? "The item stays on the work list for the classes nobody traced yet."
+              : p.open === 0
+                ? "Every item on the list has been examined. The next round enumerates again, with what the analysis revealed."
+                : "The next round takes the next open item.",
+          ]
+            .filter((l) => l !== "")
+            .join("\n"),
           { surfaceId: s.id, status: s.status, open: p.open },
         );
       },

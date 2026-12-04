@@ -80,6 +80,7 @@ import {
   type SecConstraint,
   type SecFindingStep,
   type SecSurface,
+  type SecClearedClass,
   type SecSurfaceKind,
   type SecSurfacePatch,
   type SecSurfaceStatus,
@@ -1274,6 +1275,22 @@ function normalizeObservation(value: unknown): SecObservation | null {
   };
 }
 
+/** Per-class clearances, through their own allowlist — same reason as every other field here. */
+function normalizeClearedClasses(value: unknown): SecClearedClass[] {
+  if (!Array.isArray(value)) return [];
+  const out: SecClearedClass[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const v = item as Record<string, unknown>;
+    const category = typeof v.category === "string" ? v.category.trim().toLowerCase() : "";
+    const reason = typeof v.reason === "string" ? v.reason.trim() : "";
+    if (!category || !reason) continue;
+    const guard = normalizeLocation(v.guardLocation);
+    out.push({ category, reason, ...(guard ? { guardLocation: guard } : {}), at: typeof v.at === "string" ? v.at : "" });
+  }
+  return out;
+}
+
 function normalizeSurface(value: unknown): SecSurface | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
@@ -1315,6 +1332,9 @@ function normalizeSurface(value: unknown): SecSurface | null {
       : {}),
     status,
     ...(typeof o.clearedReason === "string" && o.clearedReason ? { clearedReason: o.clearedReason } : {}),
+    ...(normalizeClearedClasses(o.clearedClasses).length > 0
+      ? { clearedClasses: normalizeClearedClasses(o.clearedClasses) }
+      : {}),
     ...(normalizeLocation(o.guardLocation) ? { guardLocation: normalizeLocation(o.guardLocation)! } : {}),
     ...(typeof o.examinedAt === "string" && o.examinedAt ? { examinedAt: o.examinedAt } : {}),
     ...(typeof o.findingId === "string" && o.findingId ? { findingId: o.findingId } : {}),
@@ -1339,6 +1359,11 @@ function normalizeSurfacePatch(value: unknown): SecSurfacePatch | null {
     patch.status = o.status as SecSurfaceStatus;
   }
   if (typeof o.clearedReason === "string" && o.clearedReason) patch.clearedReason = o.clearedReason;
+  // THE SEVENTH FIELD THIS ALLOWLIST HAS HAD TO BE TAUGHT. Written by clearSurface, dropped on the way back
+  // in with no error, and the discarded record still validated — the same shape as every earlier one. A
+  // patch allowlist that forgets a field does not fail; it silently records something weaker.
+  const clearedClasses = normalizeClearedClasses(o.clearedClasses);
+  if (clearedClasses.length > 0) patch.clearedClasses = clearedClasses;
   const guard = normalizeLocation(o.guardLocation);
   if (guard) patch.guardLocation = guard;
   if (typeof o.priority === "number" && Number.isFinite(o.priority)) patch.priority = Math.floor(o.priority);
@@ -1368,6 +1393,7 @@ function applySurfacePatch(surface: SecSurface, patch: SecSurfacePatch): SecSurf
     ...surface,
     ...(patch.status !== undefined ? { status: patch.status } : {}),
     ...(patch.clearedReason !== undefined ? { clearedReason: patch.clearedReason } : {}),
+    ...(patch.clearedClasses !== undefined ? { clearedClasses: patch.clearedClasses } : {}),
     ...(patch.guardLocation !== undefined ? { guardLocation: patch.guardLocation } : {}),
     ...(patch.examinedAt !== undefined ? { examinedAt: patch.examinedAt } : {}),
     ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
@@ -1745,6 +1771,7 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
       : {}),
     // AN EMPTY ARRAY IS PRESERVED for `goals`: it is the declaration round's state, and dropping it would
     // turn "this is a goal run, nothing declared yet" into "a plain sweep".
+    ...(typeof o.projectStamp === "string" && o.projectStamp ? { projectStamp: o.projectStamp } : {}),
     ...(Array.isArray(o.goals) ? { goals: (o.goals as unknown[]).map(normalizeSecGoal).filter((g): g is SecGoal => g !== null) } : {}),
     // The goal-distance baseline. Two numbers, both must be there or the plateau restarts from scratch —
     // which is the safe direction (it can only delay a stop, never cause one).

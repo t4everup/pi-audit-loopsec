@@ -47,10 +47,11 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, secStateDir } from "./store.js";
+import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import {
@@ -77,6 +78,7 @@ import {
   type SecObservation,
   type SecFindingStep,
   type SecSurface,
+  type SecClearedClass,
   type SecSurfaceKind,
   type SecSurfacePatch,
   type SecGoal,
@@ -2045,6 +2047,30 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
       : {}),
     status: "open",
   };
+  // THE MAP OUTLIVES THE RUN; THE CLAIMS DO NOT. An enumerated place is a fact about the project, so a
+  // later run with a different objective should not have to find it again — but a clearance belongs to the
+  // run that made it and is deliberately NOT promoted. Best-effort: a read-only project still audits.
+  try {
+    const ref = readActiveRun(projectRoot);
+    appendProjectAssets(
+      projectRoot,
+      ref?.run ?? "main",
+      snapshot.loop?.projectStamp ?? projectStamp(projectRoot),
+      [
+        {
+          at,
+          run: ref?.run ?? "main",
+          stamp: snapshot.loop?.projectStamp ?? projectStamp(projectRoot),
+          kind: surface.kind,
+          title: surface.title,
+          ...(surface.location ? { file: surface.location.file, line: surface.location.line } : {}),
+          ...(surface.categories && surface.categories.length > 0 ? { categories: [...surface.categories] } : {}),
+        },
+      ],
+    );
+  } catch {
+    /* the index is an optimisation, never a reason for a round to fail */
+  }
   if (!appendSecEvent(projectRoot, { type: "surface_recorded", at, surface })) {
     return { ok: false, errors: ["the surface item could not be written to the log"] };
   }
@@ -2078,14 +2104,41 @@ export function clearSurface(
   id: string,
   reason: string,
   guardLocation?: { file: string; line: number },
+  testedClasses?: readonly string[],
   at = nowIso(),
 ): Result<SecSurface> {
   const text = asText(reason).trim();
-  if (text.length < 20) {
+  // THE BAR IS THE ARTIFACT, NOT THE WORD COUNT — and not a long sentence about nothing either.
+  //
+  // This used to require 20 characters unconditionally, and a real clearance like "查询是参数绑定的，没有拼接"
+  // (13 characters, WITH file:line 9) was refused: prose length was standing in for evidence because there
+  // was nothing else to measure. There is something else now, so the length falls to 6 when a guard location
+  // is supplied.
+  //
+  // But length alone never caught the case it was really about. "nothing found" is 13 characters and says
+  // nothing, and lowering the bar would have let it through. So the content-free reasons are named.
+  const CONTENTLESS =
+    /^(nothing|nothing found|none|n\/a|na|ok|safe|no issue|not exploitable|no vuln|no vulnerability|没发现问题|没有问题|正常的|正常|安全|无|没有|看了没有问题|不存在问题)$/i;
+  if (CONTENTLESS.test(text.replace(/[\s.。!！]+$/g, ""))) {
+    return {
+      ok: false,
+      errors: [
+        `${id} cannot be cleared with "${text}" — say WHICH guard you found and where, because that is ` +
+          "the absence of a reason rather than one. 说清楚你找到的是**哪个守卫**，以及它在哪一行。",
+      ],
+    };
+  }
+  const hasGuardEarly = asText(guardLocation?.file).trim().length > 0 && (asNum(guardLocation?.line) ?? 0) > 0;
+  const minReason = hasGuardEarly ? 6 : 20;
+  if (text.length < minReason) {
     return {
       ok: false,
       errors: [
         `${id} cannot be cleared with "${text}" — say WHICH guard you found and where. ` +
+          (hasGuardEarly
+            ? "六字以上即可，但要说清是什么守卫。"
+            : "没有 file:line 的时候，理由必须自己把守卫说清楚（至少 20 字）—— " +
+              "或者补上 file=<path> line=<n>，那比任何描述都强。") +
           'A clearance that cannot name one is a clearance nobody can check, and "nothing found" is ' +
           "the absence of a reason rather than one.",
       ],
@@ -2111,30 +2164,138 @@ export function clearSurface(
   const guardFile = asText(guardLocation?.file).trim();
   const guardLine = asNum(guardLocation?.line) ?? 0;
   const noLocation = !guardFile || !(guardLine > 0);
-  const patched = updateSurface(
+  const guard = noLocation ? undefined : { file: guardFile, line: Math.max(1, Math.floor(guardLine)) };
+
+  const snapshot = loadSec(projectRoot).snapshot;
+  const item = snapshot.surfaces.find((s) => s.id === asText(id).trim().toUpperCase());
+  if (!item) {
+    const known = snapshot.surfaces.map((s) => s.id).join(", ") || "(none)";
+    return { ok: false, errors: [`${id} is not a surface item of this run. Items: ${known}`] };
+  }
+  // A SECOND clear is ALLOWED and overwrites: the common case is a model that cleared without a guard
+  // location and then found one, and refusing that would leave the weaker record in place. When it covers no
+  // new class it is not progress, so the round is scored as producing nothing — the honest outcome, rather
+  // than an error message for something that is a legitimate correction.
+  const wasAlreadyCleared = item.status === "cleared";
+
+  // ---- ONE CLASS AT A TIME --------------------------------------------------------------
+  //
+  // A surface item carries the CLASSES worth checking at one place: `POST /datasource/save` with
+  // ["sqli", "auth-bypass", "deserialization"] says "check this route from three angles". Clearing the ITEM
+  // closed all three at once, so a run that traced only the sql string marked the route as handled — and
+  // the `尚未分析` list dropped it, so the auth-bypass question was never asked again. That is a missed
+  // check WRITTEN AS A GUARD, which is the one thing this design forbids everywhere else.
+  //
+  // So: with `testedClasses`, the clearance covers exactly those classes and the item stays open until all
+  // of them are covered. Without it, the item closes whole — but the round is TOLD it just closed every
+  // class on the strength of one reason, because that is a weaker result and it must not read like a
+  // stronger one.
+  const cats = (item.categories ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
+  const known = new Set(cats);
+  const warnings: string[] = [];
+
+  if (cats.length === 0) {
+    // No classes declared: nothing finer to clear. This is the old behaviour and it is still honest,
+    // because the item never claimed to be more than one question.
+    const patch = updateSurface(
+      projectRoot,
+      item.id,
+      { status: "cleared", clearedReason: text, ...(guard ? { guardLocation: guard } : {}) },
+      at,
+    );
+    if (!patch.ok) return patch;
+    return {
+      ok: true,
+      value: patch.value,
+      warnings: [
+        ...patch.warnings,
+        ...(noLocation
+          ? [
+              `${item.id} 没有类别，也没有守卫位置 —— 报告会把它标成 UNCCHECKABLE，没人能打开那行去核对。`,
+            ]
+          : []),
+      ],
+    };
+  }
+
+  // A class the item never declared is a fact the loop should record, not silently absorb.
+  const asked = Array.isArray(testedClasses) ? testedClasses.map((c) => asText(c).trim().toLowerCase()).filter(Boolean) : [];
+  const unknown = asked.filter((c) => !known.has(c));
+  const targeted = asked.filter((c) => known.has(c));
+  if (unknown.length > 0) {
+    warnings.push(
+      `未声明过的类别被忽略：${unknown.join(", ")}（本条目声明的是 ${cats.join(", ")}）。` +
+        `如果那确实是一个新角度，用 sec_update id=${item.id} categories=... 补上，再清它。`,
+    );
+  }
+
+  let next: SecClearedClass[];
+  if (targeted.length === 0) {
+    // NO testedClasses: close the item whole, and say what that means.
+    next = cats.map((c) => ({ category: c, reason: text, ...(guard ? { guardLocation: guard } : {}), at }));
+    warnings.push(
+      `你没有说明查了哪些类别，所以 ${item.id} 的全部 ${cats.length} 个类别（${cats.join(", ")}）被一次性关掉了。` +
+        `这是一条「按断言清除」：报告会把它和「按类别清除」分开计数。` +
+        `只想关掉查过的那几个，就传 testedClasses=[...]，剩下的会留在工作清单上。`,
+    );
+  } else {
+    // Keep what was already cleared, add these. A repeat is a no-op, not an error — a model re-clearing the
+    // same class with a better guard should be able to overwrite, and the newest reason is the one to trust.
+    const byCat = new Map<string, SecClearedClass>();
+    for (const c of item.clearedClasses ?? []) byCat.set(c.category, c);
+    for (const c of targeted) {
+      byCat.set(c, { category: c, reason: text, ...(guard ? { guardLocation: guard } : {}), at });
+    }
+    next = cats.map((c) => byCat.get(c)).filter((c): c is SecClearedClass => c !== undefined);
+  }
+
+  if (wasAlreadyCleared && next.length === (item.clearedClasses ?? []).length) {
+    warnings.push(`${item.id} 之前就已经清除过，这次没有新增任何类别 —— 记录被更新了，但覆盖面没变。`);
+  }
+  const covered = new Set(next.map((c) => c.category));
+  const remaining = cats.filter((c) => !covered.has(c));
+  const allCleared = remaining.length === 0;
+
+  const patch = updateSurface(
     projectRoot,
-    id,
+    item.id,
     {
-      status: "cleared",
-      clearedReason: text,
-      ...(noLocation ? {} : { guardLocation: { file: guardFile, line: Math.max(1, Math.floor(guardLine)) } }),
+      clearedClasses: next,
+      ...(allCleared
+        ? {
+            status: "cleared" as const,
+            // The item-level reason stays the human summary; the per-class guards live in `clearedClasses`.
+            clearedReason:
+              next.length === 1
+                ? text
+                : `全部 ${next.length} 个类别已检查：${next.map((c) => c.category).join(", ")}`,
+            ...(guard ? { guardLocation: guard } : {}),
+          }
+        : {}),
     },
     at,
   );
-  if (!patched.ok) return patched;
-  return {
-    ok: true,
-    value: patched.value,
-    warnings: [
-      ...patched.warnings,
-      ...(noLocation
-        ? [
-            `${id} was cleared WITHOUT a guard location. That is recorded, and the report marks it UNCCHECKABLE — ` +
-              "nobody can open the line that supposedly guards it. Pass file=<path> line=<n> when there is one.",
-          ]
-        : []),
-    ],
-  };
+  if (!patch.ok) return patch;
+
+  if (!allCleared) {
+    warnings.unshift(
+      `${item.id} 仍然 OPEN —— 还差 ${remaining.join(", ")}。` +
+        `剩下的类别留在工作清单上，` +
+        `已经查过的（${covered.size}/${cats.length}）不会再有第二次 round。`,
+    );
+  }
+  if (noLocation) {
+    warnings.push(
+      `${item.id} 的这次清除没有守卫位置，报告会标成 UNCCHECKABLE —— 没人能打开那一行核对。` +
+        `有位置时传 file=<path> line=<n>。`,
+    );
+  }
+  if (allCleared && next.some((c) => !c.guardLocation)) {
+    warnings.push(
+      `${item.id} 已整体清除，但其中 ${next.filter((c) => !c.guardLocation).map((c) => c.category).join(", ")} 没有守卫位置 —— 报告逐个类别标注。`,
+    );
+  }
+  return { ok: true, value: patch.value, warnings: [...patch.warnings, ...warnings] };
 }
 
 /**
@@ -2374,6 +2535,18 @@ export interface SurfaceProgress {
   /** Items mid-dig: examined, deliberately not settled. */
   digging: number;
   /**
+   * (item x class) pairs the run had an opinion about — the sum of `categories` over every item.
+   *
+   * THE SECOND DENOMINATOR, and the reason it exists: an item-level count cannot tell "60 of 60 places
+   * were checked" from "60 of 60 places had ONE of its three questions answered". A surface item carries
+   * the classes worth checking at that place, and until now clearing it closed all of them at once.
+   */
+  classesTotal: number;
+  /** (item x class) pairs actually traced and found guarded. */
+  classesCleared: number;
+  /** Items with at least one class cleared but not all of them — the run still owes them a round. */
+  partiallyCleared: number;
+  /**
    * Items this run has HANDED AT LEAST ONE ROUND TO.
    *
    * Deliberately separate from `examined`, which counts a STATUS CHANGE and is what the plateau
@@ -2398,16 +2571,40 @@ export function surfaceProgress(snapshot: TreeSnapshot): SurfaceProgress {
   const cleared = snapshot.surfaces.filter((s) => s.status === "cleared").length;
   const withFinding = snapshot.surfaces.filter((s) => s.findingId).length;
   const open = snapshot.surfaces.filter((s) => s.status === "open" || s.status === "digging");
+  // THE SECOND LEDGER. An item-level "examined" cannot distinguish "this place was handled" from "one of
+  // the three questions I had about this place was answered". Counted per (item x class) so the report can
+  // say both numbers and the gap between them is visible instead of folded into the item count.
+  let classesTotal = 0;
+  let classesCleared = 0;
+  let partiallyCleared = 0;
+  for (const s of snapshot.surfaces) {
+    const cats = s.categories ?? [];
+    if (cats.length === 0) continue;
+    classesTotal += cats.length;
+    const done = new Set((s.clearedClasses ?? []).map((c) => c.category));
+    const covered = cats.filter((c) => done.has(c.trim().toLowerCase())).length;
+    classesCleared += covered;
+    if (covered > 0 && covered < cats.length) partiallyCleared += 1;
+  }
   return {
     total,
     open: open.length,
     // "examined" counts everything that was looked at, cleared or not — it is the
     // honest denominator for "how much did this run analyse".
-    examined: snapshot.surfaces.filter((s) => s.status !== "open").length,
+    //
+    // A PARTIALLY cleared item counts as examined, because it WAS looked at: one of its classes came back
+    // with a named guard. What it must not do is close the item — it stays open (the status is untouched)
+    // so `nextOpenSurface` hands it back for the classes nobody traced yet. The two facts are separate on
+    // purpose: `examined` is what the plateau reads (did this round do anything?), `open` is what the work
+    // list reads (is there anything left here?).
+    examined: snapshot.surfaces.filter((s) => s.status !== "open" || (s.clearedClasses?.length ?? 0) > 0).length,
     cleared,
     productive: withFinding,
     aheadOfPlan: open.filter((s) => (s.priority ?? 0) > 0).length,
     digging: snapshot.surfaces.filter((s) => s.status === "digging").length,
+    classesTotal,
+    classesCleared,
+    partiallyCleared,
     attempted: snapshot.surfaces.filter((s) => (s.attempts ?? 0) > 0).length,
   };
 }
@@ -3724,6 +3921,8 @@ export interface SecReportOptions {
    * different audit's deliverable.
    */
   runDir?: string;
+  /** The project root, so the coverage table can say which entries came from another run's map. */
+  projectRoot?: string;
 }
 
 /** Findings grouped by severity, worst first, with the unrated last. */
@@ -3741,6 +3940,7 @@ export function renderSecReport(
   const coverage = opts.coverageReport ?? null;
   const lang: ReportLanguage = opts.language ?? "zh";
   const fenceLanguage = opts.fenceLanguage ?? "c";
+  const projectRoot = opts.projectRoot;
   const t = secStrings(lang);
   // One object rather than two more positional parameters — `renderSecFinding` already takes five, and
   // the next thing the report needs to name will be a third.
@@ -3987,9 +4187,36 @@ export function renderSecReport(
     lines.push(`| ${t.rowSurfaceExamined} | **${progress.examined}** (${pct(progress.examined, progress.total)}%) |`);
     lines.push(`| ${t.rowSurfaceCleared} | ${progress.cleared} |`);
     lines.push(`| ${t.rowSurfaceProductive} | ${progress.productive} |`);
+    // THE SECOND LEDGER, printed only when the run declared any classes at all.
+    //
+    // An item-level count cannot tell "60 of 60 places were checked" from "60 of 60 places had ONE of its
+    // three questions answered". Both numbers are printed so the gap is visible — and the gap is the debt
+    // the work list is still carrying, which is exactly what the old single count hid.
+    if (progress.classesTotal > 0) {
+      const unchecked = progress.classesTotal - progress.classesCleared;
+      lines.push(`| ${t.rowClasses} | **${progress.classesCleared}/${progress.classesTotal}** (${pct(progress.classesCleared, progress.classesTotal)}%) |`);
+      if (unchecked > 0) lines.push(`| ${t.rowClassesUnchecked} | ${unchecked} |`);
+    }
     if (progress.digging > 0) lines.push(`| ${t.rowSurfaceDigging} | ${progress.digging} |`);
     const unresolved = snapshot.surfaces.filter((x) => x.status === "open" && (x.attempts ?? 0) > 0).length;
     if (unresolved > 0) lines.push(`| ${t.rowSurfaceAttempted} | ${unresolved} |`);
+    // WHERE THE MAP CAME FROM. Without this the coverage table implies the run found every entry itself,
+    // and part of the list may be an earlier run's enumeration adopted through the project asset index.
+    //
+    // Counted as a MATCH against this run's own list — an earlier run's entries that this run never adopted
+    // are not this run's coverage, and counting them would overstate what the table is describing.
+    if (projectRoot && snapshot.surfaces.length > 0) {
+      const { fresh } = adoptableAssets(
+        projectRoot,
+        readActiveRun(projectRoot)?.run ?? "main",
+        snapshot.loop?.projectStamp ?? "",
+      );
+      const titles = new Set(fresh.map((a) => a.title.trim().toLowerCase()));
+      const adopted = snapshot.surfaces.filter((x) => titles.has(x.title.trim().toLowerCase())).length;
+      if (adopted > 0) {
+        lines.push(t.rowSurfaceAdopted(adopted, snapshot.loop?.projectStamp ?? "?"));
+      }
+    }
     // THE COST OF ENUMERATION, stated rather than hidden.
     //
     // A surface round is a full model turn, and the loop runs one every time the list
@@ -4009,6 +4236,20 @@ export function renderSecReport(
     lines.push("");
     if (progress.open === 0) {
       lines.push(t.surfaceAllExamined);
+      lines.push("");
+    }
+    // Items cleared WHOLE on one reason, when the place had several classes to check: the untraced angles
+    // were never recorded separately, so they are counted here rather than quietly folded into "checked".
+    //
+    // The signal needs no extra field: a per-class clearance that records a DISTINCT guard per class cannot
+    // have every entry sharing one reason. Matching reasons mean one reason was applied to several classes,
+    // which is exactly the claim being flagged.
+    const byAssertion = snapshot.surfaces.filter((x) => {
+      const cc = x.clearedClasses ?? [];
+      return cc.length > 1 && new Set(cc.map((c) => c.reason)).size === 1;
+    });
+    if (byAssertion.length > 0) {
+      lines.push(t.classesByAssertion(byAssertion.length));
       lines.push("");
     }
   }
@@ -4069,6 +4310,14 @@ export function renderSecReport(
     lines.push("");
     for (const s of openItems) {
       lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, s.location ? `${s.location.file}:${s.location.line}` : ""));
+      // A half-checked item says what it still owes. Without this the line reads like any other open item,
+      // and the reader cannot tell "nobody looked" from "the sqli angle is done, the auth-bypass one is not".
+      const cc = s.clearedClasses ?? [];
+      if (cc.length > 0) {
+        const done = new Set(cc.map((c) => c.category));
+        const left = (s.categories ?? []).filter((c) => !done.has(c.trim().toLowerCase()));
+        if (left.length > 0) lines.push(`  ${t.classesRemaining(s.id, left.join(", "))}`);
+      }
     }
     lines.push("");
   }
@@ -4080,6 +4329,12 @@ export function renderSecReport(
     lines.push("");
     for (const s of touchedItems) {
       lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, s.location ? `${s.location.file}:${s.location.line}` : ""));
+      const cc = s.clearedClasses ?? [];
+      if (cc.length > 0) {
+        const done = new Set(cc.map((c) => c.category));
+        const left = (s.categories ?? []).filter((c) => !done.has(c.trim().toLowerCase()));
+        if (left.length > 0) lines.push(`  ${t.classesRemaining(s.id, left.join(", "))}`);
+      }
     }
     lines.push("");
   }
@@ -4378,6 +4633,7 @@ export function writeSecReport(
       // report for a Chinese operator, and the setting looks broken.
       language: opts.language ?? reportLanguageOf(projectRoot),
       fenceLanguage: opts.fenceLanguage ?? fenceLanguageOf(projectRoot),
+      projectRoot,
       coverageReport: opts.coverageReport ?? secCoverage(snapshot, projectRoot),
       // Read here for the same reason as the language: a caller that forgets them would print a depth
       // budget of 0/M and silently omit the `unproven` reason, making the report describe a judgement
