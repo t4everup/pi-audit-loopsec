@@ -47,7 +47,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.ts";
+import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -2052,22 +2052,22 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
   // run that made it and is deliberately NOT promoted. Best-effort: a read-only project still audits.
   try {
     const ref = readActiveRun(projectRoot);
-    appendProjectAssets(
-      projectRoot,
-      ref?.run ?? "main",
-      snapshot.loop?.projectStamp ?? projectStamp(projectRoot),
-      [
-        {
-          at,
-          run: ref?.run ?? "main",
-          stamp: snapshot.loop?.projectStamp ?? projectStamp(projectRoot),
-          kind: surface.kind,
-          title: surface.title,
-          ...(surface.location ? { file: surface.location.file, line: surface.location.line } : {}),
-          ...(surface.categories && surface.categories.length > 0 ? { categories: [...surface.categories] } : {}),
-        },
-      ],
-    );
+    const run = ref?.run ?? "main";
+    // ONE stamp, taken once. Calling it twice (the argument, then the field) spawned git twice per
+    // enumerated place AND could label an entry with a different code state than the one it was compared
+    // against — the exact inconsistency the stamp exists to rule out.
+    const stamp = snapshot.loop?.projectStamp ?? projectStamp(projectRoot);
+    appendProjectAssets(projectRoot, run, stamp, [
+      {
+        at,
+        run,
+        stamp,
+        kind: surface.kind,
+        title: surface.title,
+        ...(surface.location ? { file: surface.location.file, line: surface.location.line } : {}),
+        ...(surface.categories && surface.categories.length > 0 ? { categories: [...surface.categories] } : {}),
+      },
+    ]);
   } catch {
     /* the index is an optimisation, never a reason for a round to fail */
   }
@@ -2197,6 +2197,12 @@ export function clearSurface(
   if (cats.length === 0) {
     // No classes declared: nothing finer to clear. This is the old behaviour and it is still honest,
     // because the item never claimed to be more than one question.
+    //
+    // `testedClasses` is NOT silently dropped here: refusing to acknowledge an argument is the same defect
+    // as dropping a field on the way through an allowlist, one layer up.
+    const ignoredClasses = Array.isArray(testedClasses)
+      ? testedClasses.map((c) => asText(c).trim()).filter(Boolean)
+      : [];
     const patch = updateSurface(
       projectRoot,
       item.id,
@@ -2209,6 +2215,12 @@ export function clearSurface(
       value: patch.value,
       warnings: [
         ...patch.warnings,
+        ...(ignoredClasses.length > 0
+          ? [
+              `${item.id} 没有声明任何类别，所以 testedClasses=${ignoredClasses.join(", ")} 没有作用 —— ` +
+                `整条被关掉了。要按角度分别记，先 sec_update id=${item.id} categories=... 声明它们，下一轮再清。`,
+            ]
+          : []),
         ...(noLocation
           ? [
               `${item.id} 没有类别，也没有守卫位置 —— 报告会把它标成 UNCCHECKABLE，没人能打开那行去核对。`,
@@ -2222,6 +2234,24 @@ export function clearSurface(
   const asked = Array.isArray(testedClasses) ? testedClasses.map((c) => asText(c).trim().toLowerCase()).filter(Boolean) : [];
   const unknown = asked.filter((c) => !known.has(c));
   const targeted = asked.filter((c) => known.has(c));
+  // A LIST THAT WAS GIVEN AND MATCHED NOTHING IS A MISTAKE, NOT AN OMISSION.
+  //
+  // The branch below treats "no classes named" as "close the item whole", which is right when the field
+  // was OMITTED. But a model that passed `testedClasses: ["ldap-injection"]` on an item whose classes are
+  // [sqli] meant to clear ldap-injection — one class nobody declared — and would instead have closed the
+  // WHOLE item, marking sqli handled without anyone tracing it. That is the exact defect the per-class
+  // ledger was built to stop, reached through the front door.
+  if (asked.length > 0 && targeted.length === 0) {
+    return {
+      ok: false,
+      errors: [
+        `${item.id} was not cleared: none of ${asked.join(", ")} is a class of this item (declared: ${cats.join(", ")}).`,
+        `不传 testedClasses 是「整条关闭」，传一个都不匹配的列表不是 —— 它会被当成整条关闭，` +
+          `而这正好会把没人查过的角度标成已检查。`,
+        `要不就传本条目声明过的类别，要不就用 sec_update id=${item.id} categories=... 先把它补进去。`,
+      ],
+    };
+  }
   if (unknown.length > 0) {
     warnings.push(
       `未声明过的类别被忽略：${unknown.join(", ")}（本条目声明的是 ${cats.join(", ")}）。` +
@@ -2249,8 +2279,14 @@ export function clearSurface(
     next = cats.map((c) => byCat.get(c)).filter((c): c is SecClearedClass => c !== undefined);
   }
 
-  if (wasAlreadyCleared && next.length === (item.clearedClasses ?? []).length) {
-    warnings.push(`${item.id} 之前就已经清除过，这次没有新增任何类别 —— 记录被更新了，但覆盖面没变。`);
+  // "I cleared it again" is worth saying whether or not the item happens to be fully closed already: the
+  // round added no coverage, so the model should know the record did not move.
+  if (next.length === (item.clearedClasses ?? []).length && targeted.length > 0) {
+    if (wasAlreadyCleared || targeted.every((c) => (item.clearedClasses ?? []).some((cc) => cc.category === c))) {
+      warnings.push(
+        `${item.id} 之前就已记录过 ${targeted.join(", ")}，这次没有新增任何类别 —— 记录被更新了，但覆盖面没变。`,
+      );
+    }
   }
   const covered = new Set(next.map((c) => c.category));
   const remaining = cats.filter((c) => !covered.has(c));
@@ -2415,6 +2451,45 @@ export function updateSurface(
 
   const existing = snapshot.surfaces.find((s) => s.id === id);
   if (!existing) return { ok: false, errors: [`${id} is not on this run's attack surface`] };
+
+  // CHANGING AN ITEM'S CLASSES RECONCILES THE CLEARANCES, or the ledger stops describing the item.
+  //
+  // Two ways this used to go wrong, both silent:
+  //
+  //   ADD a class to a CLEARED item (sqli -> sqli+ssrf): the item stayed `cleared`, so the work list never
+  //   handed it back and nobody ever looked at ssrf. The report printed "1/2 checked" beside a cleared item
+  //   — the ledger was honest and the work list was not.
+  //
+  //   REMOVE a class: the clearance for it stayed on the item, so the report could print a guard for an angle
+  //   the item no longer claims — evidence for a question nobody is asking any more.
+  //
+  // So the clearances are pruned to the declared classes, and an item that no longer has every class covered
+  // goes back to `open`. Reopening is the conservative direction: an untraced angle costs a round, a
+  // mistakenly-cleared one costs the audit.
+  const classWarnings: string[] = [];
+  if (patch.categories !== undefined) {
+    const declared = new Set(patch.categories.map((c) => c.trim().toLowerCase()).filter(Boolean));
+    const kept = (existing.clearedClasses ?? []).filter((c) => declared.has(c.category));
+    const droppedForGood = (existing.clearedClasses ?? []).length - kept.length;
+    if (droppedForGood > 0) {
+      classWarnings.push(
+        `deleted ${droppedForGood} clearance(s) for classes this item no longer declares — 那些角度的守卫记录不再属于这个条目，` +
+          `要保留就先 sec_update categories=... 把它加回去。`,
+      );
+    }
+    if (kept.length !== (existing.clearedClasses ?? []).length) patch = { ...patch, clearedClasses: kept };
+    const covered = new Set(kept.map((c) => c.category));
+    const uncovered = [...declared].filter((c) => !covered.has(c));
+    const effectiveStatus = patch.status ?? existing.status;
+    if (effectiveStatus === "cleared" && uncovered.length > 0) {
+      classWarnings.push(
+        `${id} went back to OPEN: 现在声明的类别里 ${uncovered.join(", ")} 没有任何清除记录。` +
+          `一个未查过的角度会花掉一轮，一个被误标为已查的角度会花掉整次审计。`,
+      );
+      patch = { ...patch, status: "open" };
+    }
+  }
+
   const after = applySurfacePatchForCheck(existing, patch);
   // A REASON IS REQUIRED; THE GUARD LOCATION IS NOT (see clearSurface — an unlocatable clearance is
   // recorded and marked uncheckable rather than made unrecordable).
@@ -2433,7 +2508,7 @@ export function updateSurface(
     return { ok: false, errors: ["the update could not be written to the log"] };
   }
   const written = loadSec(projectRoot).snapshot.surfaces.find((s) => s.id === id)!;
-  return { ok: true, value: written, warnings: dependencyWarnings };
+  return { ok: true, value: written, warnings: [...dependencyWarnings, ...classWarnings] };
 }
 
 /** Local mirror of the store's patch application, for the pre-write check only. */
@@ -3921,8 +3996,13 @@ export interface SecReportOptions {
    * different audit's deliverable.
    */
   runDir?: string;
-  /** The project root, so the coverage table can say which entries came from another run's map. */
+  /** The project root, so the coverage table can say which entries it shares with another run's map. */
   projectRoot?: string;
+  /**
+   * The run being WRITTEN, when it is not the active one. The provenance row filters "other runs" by name,
+   * so defaulting to the active run made the filter wrong for exactly the caller that passes .
+   */
+  runName?: string;
 }
 
 /** Findings grouped by severity, worst first, with the unrated last. */
@@ -4201,20 +4281,24 @@ export function renderSecReport(
     const unresolved = snapshot.surfaces.filter((x) => x.status === "open" && (x.attempts ?? 0) > 0).length;
     if (unresolved > 0) lines.push(`| ${t.rowSurfaceAttempted} | ${unresolved} |`);
     // WHERE THE MAP CAME FROM. Without this the coverage table implies the run found every entry itself,
-    // and part of the list may be an earlier run's enumeration adopted through the project asset index.
+    // and part of the list may be an earlier run's enumeration inherited from the project asset index.
     //
-    // Counted as a MATCH against this run's own list — an earlier run's entries that this run never adopted
-    // are not this run's coverage, and counting them would overstate what the table is describing.
+    // COUNT BOTH HALVES, and say "overlaps" rather than "came from": a fresh match is strong evidence the
+    // entry was inherited, a stale one is still provenance, and NEITHER is proof — this run may genuinely
+    // have re-found the same route. Two bugs lived here: counting only the fresh half meant the row NEVER
+    // appeared outside a git repository (most audit targets are extracted directories), and taking the run
+    // name from the ACTIVE run rather than the one being written made the filter wrong whenever
+    // `writeSecReport` was handed a non-active run.
     if (projectRoot && snapshot.surfaces.length > 0) {
-      const { fresh } = adoptableAssets(
+      const { fresh, stale } = adoptableAssets(
         projectRoot,
-        readActiveRun(projectRoot)?.run ?? "main",
+        opts.runName ?? readActiveRun(projectRoot)?.run ?? "main",
         snapshot.loop?.projectStamp ?? "",
       );
-      const titles = new Set(fresh.map((a) => a.title.trim().toLowerCase()));
-      const adopted = snapshot.surfaces.filter((x) => titles.has(x.title.trim().toLowerCase())).length;
-      if (adopted > 0) {
-        lines.push(t.rowSurfaceAdopted(adopted, snapshot.loop?.projectStamp ?? "?"));
+      const titles = new Set([...fresh, ...stale].map((a) => a.title.trim().toLowerCase()));
+      const shared = snapshot.surfaces.filter((x) => titles.has(x.title.trim().toLowerCase())).length;
+      if (shared > 0) {
+        lines.push(t.rowSurfaceAdopted(shared, snapshot.loop?.projectStamp ?? "?"));
       }
     }
     // THE COST OF ENUMERATION, stated rather than hidden.
@@ -4347,6 +4431,16 @@ export function renderSecReport(
     for (const s of clearedItems) {
       const guard = s.guardLocation ? `${s.guardLocation.file}:${s.guardLocation.line}` : "（未记录位置）";
       lines.push(t.surfaceClearedLine(s.id, s.title, s.clearedReason ?? "", guard));
+      // ONE LINE PER CLASS, each with its own guard. A place cleared from three angles has three lines to
+      // open, and printing only the item-level guard showed one — which made the per-class ledger a record
+      // nobody could read back out of the report.
+      const classes = s.clearedClasses ?? [];
+      if (classes.length > 1) {
+        for (const c of classes) {
+          const at = c.guardLocation ? `${c.guardLocation.file}:${c.guardLocation.line}` : "（未记录位置）";
+          lines.push(t.surfaceClearedClass(c.category, c.reason, at));
+        }
+      }
     }
     lines.push("");
   }
@@ -4634,6 +4728,7 @@ export function writeSecReport(
       language: opts.language ?? reportLanguageOf(projectRoot),
       fenceLanguage: opts.fenceLanguage ?? fenceLanguageOf(projectRoot),
       projectRoot,
+      ...(opts.runDir && opts.runDir !== "." ? { runName: path.basename(opts.runDir) } : {}),
       coverageReport: opts.coverageReport ?? secCoverage(snapshot, projectRoot),
       // Read here for the same reason as the language: a caller that forgets them would print a depth
       // budget of 0/M and silently omit the `unproven` reason, making the report describe a judgement

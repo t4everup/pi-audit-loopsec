@@ -129,7 +129,7 @@ function appendLoopEvent(projectRoot: string, kind: AuditLoopKind, event: TreeEv
 import { markNotesDelivered, pendingNotes, renderNotesSection, renderNotesStatus, writeOperatorMirror } from "./notes.js";
 import { loadSettings, lockTtlMsOf, pauseOnSilentRoundsOf, reportLanguageOf } from "./settings.js";
 import { secToolCallCount } from "./activity.js";
-import { adoptableAssets, projectStamp } from "./assets.js";
+import { adoptableAssets, loadProjectAssets, projectStamp } from "./assets.js";
 import { acquireTurnLock, releaseTurnLock } from "./lock.js";
 import { contractPath, ensureContractFile, renderContractDigest, renderContractFull } from "./contract.js";
 import {
@@ -1805,6 +1805,10 @@ export function withBriefExtras(
   const assetBlock = ((): string[] => {
     if (!projectRoot || snapshot.surfaces.length > 0) return [];
     const runRef = readActiveRun(projectRoot)?.run ?? "main";
+    // THE STAMP COSTS TWO PROCESSES. For a run started before  existed it has to be computed,
+    // and doing that on every brief put two git spawns on the per-round hot path for a block that is usually
+    // empty. So: read the index first, and only pay for the stamp when there is something to compare it to.
+    if (loadProjectAssets(projectRoot).length === 0) return [];
     const stamp = snapshot.loop?.projectStamp ?? projectStamp(projectRoot);
     const { fresh, stale } = adoptableAssets(projectRoot, runRef, stamp);
     if (fresh.length === 0 && stale.length === 0) return [];
@@ -2302,8 +2306,11 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     if (assigned) {
       // EVERY analyze round counts as an attempt, whether or not it concludes anything — that is
       // what lets the report tell "never looked at" from "looked at and unfinished".
-      // `surfaceExaminedAtStart` is a STATUS count and stays one: the plateau reads it, and
-      // widening it would make the day a round is prepared look productive.
+      // `surfaceExaminedAtStart` answers "did this round look at anything" and the plateau reads it. It is
+      // NOT widened by `attempts` — the loop increments that on prepare, so counting it would make the day a
+      // round is prepared look productive. It IS satisfied by a partial clearance (`clearedClasses`), because
+      // one angle answered is one angle looked at; the item then stays OPEN for the rest, so widening the
+      // count never closes anything.
       //
       // THE DIG BUDGET IS ENFORCED HERE TOO. digSurface refuses a sec_dig past the budget, but
       // this increment did not: an item the model dug twice and then never concluded kept being

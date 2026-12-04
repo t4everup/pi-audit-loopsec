@@ -218,6 +218,11 @@ export interface SecStrings {
   surfaceClearedTitle: string;
   surfaceClearedNote: string;
   surfaceClearedLine: (id: string, title: string, reason: string, guard: string) => string;
+  /**
+   * One line per class, each with its OWN guard — the reason the ledger stores one per class. Printing
+   * only the item-level guard would show one line for a place cleared from three angles.
+   */
+  surfaceClearedClass: (category: string, reason: string, guard: string) => string;
   surfaceOpenLine: (id: string, kind: string, title: string, where: string) => string;
   surfaceItemLabel: (id: string) => string;
 
@@ -409,7 +414,7 @@ const SEC_ZH: SecStrings = {
   rowClasses: "**类别已检查**",
   rowClassesUnchecked: "**类别未检查**",
   classesByAssertion: (n) =>
-    `_其中 ${n} 项是「按断言清除」—— 没有说明分别查了哪些类别，其中的未测角度没有被单独记下来。_`,
+    `_其中 ${n} 项里多个类别共用同一条理由 —— 它们的守卫没有被分别记录，所以未测的角度不在这条账上。_`,
   classesRemaining: (id, left) => `- **${id}** 还差：${left}`,
   rowChains: "**组合链**",
   rowGated: (gated, total) => `**被前提阻塞的高危发现（近失，优先追索）**`,
@@ -431,6 +436,7 @@ const SEC_ZH: SecStrings = {
   surfaceClearedNote:
     "这些项被读过并追踪过，结论是**不可利用**，理由如下。这一节和上面的发现一样重要 —— 它是一份分析报告而非一份 bug 列表的原因。",
   surfaceClearedLine: (id, title, reason, guard) => `- **${id}** ${title}\n  - ${reason}\n  - 守卫位置：${guard}`,
+  surfaceClearedClass: (category, reason, guard) => `  - **[类别 ${category}]** ${reason} · ${guard}`,
   surfaceOpenLine: (id, kind, title, where) => `- \`${id}\` [${kind}] ${title}${where ? ` — \`${where}\`` : ""}`,
   surfaceItemLabel: (id) => `**来自攻击面：** \`${id}\``,
 
@@ -600,7 +606,7 @@ const SEC_EN: SecStrings = {
   rowClasses: "**Classes checked**",
   rowClassesUnchecked: "**Classes NOT checked**",
   classesByAssertion: (n) =>
-    `_${n} of them were cleared BY ASSERTION — no class was named, so the angles nobody traced were not recorded separately._`,
+    `_In ${n} of them, several classes share ONE reason — their guards were not recorded separately, so the untraced angles are not on this ledger._`,
   classesRemaining: (id, left) => `- **${id}** still owes: ${left}`,
   rowChains: "**Chains**",
   rowGated: (gated, total) => `**High findings blocked by a gate (near misses, pursued first)**`,
@@ -622,6 +628,7 @@ const SEC_EN: SecStrings = {
   surfaceClearedNote:
     "These items were read and traced, and the conclusion was NOT exploitable, for the reason given. This section matters as much as the findings above — it is what makes this an analysis rather than a list of bugs.",
   surfaceClearedLine: (id, title, reason, guard) => `- **${id}** ${title}\n  - ${reason}\n  - guard at: ${guard}`,
+  surfaceClearedClass: (category, reason, guard) => `  - **[class ${category}]** ${reason} · ${guard}`,
   surfaceOpenLine: (id, kind, title, where) => `- \`${id}\` [${kind}] ${title}${where ? ` — \`${where}\`` : ""}`,
   surfaceItemLabel: (id) => `**From surface item:** \`${id}\``,
 

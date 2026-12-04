@@ -6228,7 +6228,7 @@ test("clearing without testedClasses closes every class — and SAYS it was by a
   assert.match(r.warnings.join(" "), /按断言清除/, "and the round is told that is the weaker result");
   assert.match(r.warnings.join(" "), /testedClasses/, "with the way to do it properly");
   const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
-  assert.match(report, /按断言清除/, "and the REPORT says so — that is the difference between a gap and a silent gap");
+  assert.match(report, /多个类别共用同一条理由/, "and the REPORT says so — that is the difference between a gap and a silent gap");
 });
 
 test("a class the item never declared is a warning, not a silent absorb", () => {
@@ -6358,4 +6358,113 @@ test("the clearance bar is the ARTIFACT: a guard location lowers the length, and
   assert.equal(clearSurface(cwd, "S-0001", "no issue", { file: "a.py", line: 9 }).ok, false, "a CONTENTLESS reason is refused even with a line");
   const after = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0001")!;
   assert.deepEqual(after.clearedClasses, before.clearedClasses, "and nothing was cleared by either attempt");
+});
+
+
+// =================================================================
+// The audit of the audit: seven defects the ledger and the index shipped with
+// =================================================================
+
+test("the CODE STAMP actually works — `require` in an ESM package made it always `nogit`", () => {
+  // The plugin is `"type": "module"`. A lazy `require("node:child_process")` inside a try/catch threw
+  // ReferenceError on every call, the catch swallowed it, and the function answered `nogit` in EVERY
+  // production run — git repo or not. The whole staleness rule was dead and nothing said so. The unit test
+  // missed it because it accepted `nogit` as a valid answer.
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "stamp-"));
+  const git = (args: string[]) => {
+    try {
+      return Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode === 0;
+    } catch {
+      return false;
+    }
+  };
+  if (!git(["init"])) return; // no git on this machine: the positive half cannot be asserted, and is not faked
+  fs.writeFileSync(path.join(repo, "a.py"), "x = 1\n", "utf8");
+  git(["add", "-A"]);
+  git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"]);
+  const stamp = projectStamp(repo);
+  assert.notEqual(stamp, "nogit", "a committed git repo must produce a commit stamp, not the no-vcs marker");
+  assert.match(stamp, /^[0-9a-f]{7,12}$/, "and nothing extra, because the tree is clean");
+  // A dirty tree is a different code state, and says so.
+  fs.writeFileSync(path.join(repo, "a.py"), "x = 2\n", "utf8");
+  assert.match(projectStamp(repo), /^[0-9a-f]{7,12}\+dirty$/, "an edited tree is not the commit that was indexed");
+});
+
+test("testedClasses that match NOTHING is refused — it must never close the whole item", () => {
+  // A model passing an undeclared class meant "clear this one angle". The old code saw `targeted.length === 0`
+  // and took the omitted-testedClasses path, closing every class on the strength of one reason — the exact
+  // defect the ledger exists to stop, reached through the front door.
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /save", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli"] });
+  const r = clearSurface(cwd, "S-0002", "查询走参数绑定，没有把请求值拼进语句", { file: "a.py", line: 9 }, ["ldap-injection"]);
+  assert.equal(r.ok, false, "a list that matched nothing is a mistake, not an omission");
+  assert.match(r.ok ? "" : r.errors.join(" "), /none of ldap-injection is a class of this item/);
+  assert.match(r.ok ? "" : r.errors.join(" "), /declared: sqli/, "and it says what the item does claim");
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.equal(item.status, "open", "NOTHING was cleared");
+  assert.deepEqual(item.clearedClasses, undefined);
+});
+
+test("ADDING a class to a CLEARED item reopens it — otherwise the work list loses the new angle forever", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /save", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli"] });
+  clearSurface(cwd, "S-0002", "查询走参数绑定，没有拼接", { file: "a.py", line: 9 }, ["sqli"]);
+  assert.equal(loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!.status, "cleared");
+  const u = updateSurface(cwd, "S-0002", { categories: ["sqli", "ssrf"] });
+  assert.equal(u.ok, true, u.ok ? "" : u.errors.join("; "));
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.equal(item.status, "open", "an untraced angle costs a round; a wrongly-cleared one costs the audit");
+  assert.match(u.ok ? u.warnings.join(" ") : "", /went back to OPEN/);
+  assert.match(u.ok ? u.warnings.join(" ") : "", /ssrf/);
+  // S-0001 is still open and comes first in plan order, so the assertion is about the POOL, not the winner.
+  const pool = loadSec(cwd).snapshot.surfaces.filter((x) => x.status === "open" || x.status === "digging").map((x) => x.id);
+  assert.ok(pool.includes("S-0002"), "and the work list gets it back");
+});
+
+test("REMOVING a class drops its clearance, so the report cannot cite a guard for a question nobody asks", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /x", kind: "entrypoint", file: "x.py", line: 1, categories: ["sqli", "ssrf"] });
+  clearSurface(cwd, "S-0002", "查询走参数绑定，没有拼接", { file: "x.py", line: 9 }, ["sqli"]);
+  clearSurface(cwd, "S-0002", "出站请求走白名单，只有固定的内部地址", { file: "x.py", line: 30 }, ["ssrf"]);
+  assert.equal(loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!.status, "cleared");
+  const u = updateSurface(cwd, "S-0002", { categories: ["sqli"] });
+  const item = loadSec(cwd).snapshot.surfaces.find((s) => s.id === "S-0002")!;
+  assert.deepEqual(item.clearedClasses?.map((c) => c.category), ["sqli"], "the ssrf clearance goes with the ssrf class");
+  assert.match(u.ok ? u.warnings.join(" ") : "", /deleted 1 clearance/);
+  const p = surfaceProgress(loadSec(cwd).snapshot);
+  assert.equal(p.classesTotal - p.classesCleared, 1, "S-0001 still has its own class, and it is the only gap");
+});
+
+test("the provenance row appears in a project with NO VCS, and counts both halves of the map", () => {
+  // Two bugs here: counting only the FRESH half meant the row never appeared outside a git repo (most audit
+  // targets are extracted directories), and taking the run name from the ACTIVE run made the "other runs"
+  // filter wrong for the caller that passes `runDir`.
+  const cwd = seeded();
+  runIn(cwd, "run one");
+  recordSurface(cwd, { title: "POST /diag/ping", kind: "entrypoint", file: "router.c", line: 1, categories: ["rce"] });
+  const second = runIn(cwd, "run two");
+  recordSurface(cwd, { title: "POST /diag/ping", kind: "entrypoint", file: "router.c", line: 1, categories: ["rce"] });
+  recordSurface(cwd, { title: "POST /mine", kind: "entrypoint", file: "mine.c", line: 2, categories: ["rce"] });
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, {
+    projectRoot: cwd,
+    runName: second.split("/")[1]!,
+  });
+  assert.match(report, /来自其它运行/, "the row exists even though this project has no git");
+  assert.match(report, /是地图，不是结论/, "and it does not claim the entries were a conclusion");
+  // 1 of this run's 2 items overlaps the map; the run's own new one does not.
+  assert.match(report, /\| \*\*其中来自其它运行\*\*（是地图，不是结论；戳 `[^`]*`） \| 1 \|/);
+});
+
+test("the report prints EACH class's own guard, not one line for a place cleared from three angles", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordSurface(cwd, { title: "POST /m", kind: "entrypoint", file: "m.py", line: 1, categories: ["sqli", "auth-bypass"] });
+  clearSurface(cwd, "S-0002", "查询走参数绑定，没有拼接", { file: "m.py", line: 20 }, ["sqli"]);
+  clearSurface(cwd, "S-0002", "路由注册时带了登录装饰器，且不在公开表里", { file: "router.py", line: 8 }, ["auth-bypass"]);
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /\[类别 sqli\][^]*?m\.py:20/, "the sql guard is openable");
+  assert.match(report, /\[类别 auth-bypass\][^]*?router\.py:8/, "so is the auth guard");
 });

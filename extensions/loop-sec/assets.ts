@@ -26,6 +26,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 
 /** The classes an entry was enumerated for. Free-form, like everything else in this tool. */
 export interface ProjectAsset {
@@ -66,10 +67,12 @@ export function projectStamp(projectRoot: string): string {
   // `git rev-parse HEAD` in the project root. Any failure — no git, not a repo, a worktree without a
   // commit, a hung binary — is the same answer, and it is not an error: this is a heuristic for staleness,
   // not a dependency.
+  //
+  // A STATIC IMPORT, not `require`. This package is "type": "module", and under Node `require` is not
+  // defined — so a lazy require inside a try/catch made this function answer `nogit` in EVERY production
+  // run, git repo or not, while the unit test still passed because it accepted `nogit` as a valid answer.
+  // A caught error that turns a feature off is worse than a crash: nothing anywhere says the stamp is dead.
   try {
-    // Required lazily so a bundler/test that never calls this pays nothing.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawnSync } = require("node:child_process") as typeof import("node:child_process");
     const r = spawnSync("git", ["rev-parse", "HEAD"], {
       cwd: projectRoot,
       encoding: "utf8",

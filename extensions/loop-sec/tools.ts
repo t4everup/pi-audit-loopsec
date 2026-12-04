@@ -882,7 +882,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
     pi.registerTool(
       defineTool({
         name: "sec_goal",
-        label: "Declare or abandon a goal",
+        label: "Declare, block or abandon a goal",
         description:
           "Declare ONE goal for a /goalsec run, or abandon one with a reason. A goal is a FINAL VERIFIABLE RESULT — not reconnaissance, not analysis, not an attack step, not a verification step: none of those can be checked as done. It is met MECHANICALLY by a finding with the same `impact`, from the same auth position, with no `assumptions` and no `blockers`; you cannot seal it by asserting it. Pass `abandon` + `reason` to give one up — that is recorded as an outcome, not deleted.",
         promptSnippet: "sec_goal — what counts as done",
@@ -891,6 +891,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
           "`impact` is the check: pick the one the goal would be satisfied by, not a wish.",
           "Never invent a goal the operator did not ask for, and never add one to look productive.",
           "A goal you cannot reach is ABANDONED with a reason — the report prints it as unmet, which is an honest result.",
+          "A goal that needs something ONLY the operator can give is BLOCKED (`block=<id>`), not abandoned: the run pauses and names what is needed, and resume unblocks it. Abandoning it would record a failure the operator never caused.",
         ],
         parameters: Type.Object({
           text: Type.Optional(
@@ -921,7 +922,12 @@ export function registerSecTools(pi: ExtensionAPI): void {
                 "The goal id to BLOCK, e.g. G-0001 — it cannot advance without something only the operator can provide (a live instance, a credential, a decision). Not a failure: the run pauses and names what is needed, and resume unblocks it.",
             }),
           ),
-          reason: Type.Optional(Type.String({ description: "Why it is unreachable. Required with `abandon`, 20+ chars." })),
+          reason: Type.Optional(
+            Type.String({
+              description:
+                "Required with `abandon` (why it is unreachable, 20+ chars) and with `block` (WHAT you need from the operator: a live instance, a credential, a decision — 20+ chars). Not a description of the goal.",
+            }),
+          ),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           const root = projectRootOf(ctx);
