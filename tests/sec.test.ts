@@ -5842,3 +5842,101 @@ test("goals and constraints survive the log round trip", () => {
   assert.equal(Array.isArray(loadSec(cwd2).snapshot.loop?.goals), true, "present and empty");
   assert.equal(loadSec(cwd2).snapshot.loop?.goals?.length, 0);
 });
+
+// =================================================================
+// THE WRAP-UP — the round before a stop must land what it read
+// =================================================================
+//
+// ARTEX's settlement prompt does this for a run cut short by MaxTurns/MaxDuration. The same loss happens here
+// with no SDK involved: the plateau stops the run, and whatever the model read in its last round but did not
+// record is simply gone.
+
+test("the round BEFORE the plateau says so, and names the two things that still count", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3 });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
+
+  const markers: boolean[] = [];
+  for (let i = 0; i < 4; i++) {
+    const r = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (r.action !== "sent") break;
+    markers.push(!!r.brief?.includes("--- WRAP-UP ---"));
+    modelActed(); // an unproductive round, so the stall counter advances
+  }
+  // Three dispatched rounds with plateau=3: the third is one unproductive round away from the stop.
+  assert.deepEqual(markers, [false, false, true], `wrap-up appeared on the wrong round: ${markers.join(",")}`);
+
+  // And it says what it is warning about, plus the two things that still count.
+  const cwd2 = seeded();
+  saveSettings(cwd2, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd2, loadSec(cwd2).snapshot, { kind: "sec", objective: "x", plateauWindow: 2 });
+  submitSecRecon(cwd2, NOTE);
+  recordSurface(cwd2, { title: "S1", kind: "sink", file: "s.py", line: 1 });
+  tickLoop(cwd2, loadSec(cwd2).snapshot);
+  modelActed();
+  const warn = tickLoop(cwd2, loadSec(cwd2).snapshot).brief!;
+  assert.match(warn, /WRAP-UP/);
+  assert.match(warn, /再一轮没有产出，这个运行就停了/);
+  assert.match(warn, /sec_finding/, "a finding is one way to land it");
+  assert.match(warn, /sec_observe/, "and an observation is the other");
+  assert.match(warn, /假设/, "a partial chain is explicitly worth recording, marked [假设]");
+});
+
+test("the LAST round under a round cap gets the wrap-up even with a healthy stall counter", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, maxRounds: 2 });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
+  const first = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(first.brief!.includes("--- WRAP-UP ---"), false, "round 1 of 2 is not the last");
+  modelActed();
+  const last = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.match(last.brief!, /WRAP-UP/);
+  assert.match(last.brief!, /最后一轮/);
+});
+
+test("a goal run that keeps NOT declaring is told, instead of burning rounds silently", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, goals: [] });
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration round, nothing declared
+  modelActed();
+  const again = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(again, /GOAL DECLARATION/, "still the declaration round");
+  assert.match(again, /还没有任何目标/, "and it says the loop cannot leave this phase");
+  assert.match(again, /sec_goal/);
+});
+
+test("a goal run that NEVER declares stops on the plateau with a reason that does not pretend", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 2, goals: [] });
+  let last: { action: string; reason: string } | null = null;
+  for (let i = 0; i < 8; i++) {
+    modelActed();
+    const r = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (r.action !== "sent") {
+      last = { action: r.action, reason: r.reason };
+      break;
+    }
+  }
+  assert.ok(last);
+  assert.equal(last!.action, "stopped");
+  assert.match(last!.reason, /从未声明任何目标/, "not '0/0 goals reached'");
+});
+
+test("a goal run gets a LONGER plateau than a sweep, because a goal is still open", () => {
+  const goalCwd = seeded();
+  startLoop(goalCwd, loadSec(goalCwd).snapshot, { kind: "sec", objective: "x", goals: [] });
+  const sweepCwd = seeded();
+  startLoop(sweepCwd, loadSec(sweepCwd).snapshot, { kind: "sec", objective: "x" });
+  assert.equal(loadSec(goalCwd).snapshot.loop?.plateauWindow, 12);
+  assert.equal(loadSec(sweepCwd).snapshot.loop?.plateauWindow, 8, "the sweep keeps its own default");
+  // An EXPLICIT plateau wins in both.
+  const explicit = seeded();
+  startLoop(explicit, loadSec(explicit).snapshot, { kind: "sec", objective: "x", goals: [], plateauWindow: 5 });
+  assert.equal(loadSec(explicit).snapshot.loop?.plateauWindow, 5);
+});

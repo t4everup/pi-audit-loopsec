@@ -168,6 +168,14 @@ export const LOOP_DEFAULTS = {
   GOAL_PLATEAU: 5,
   /** `/loop` is more patient — it is meant to run for hours. */
   LOOP_PLATEAU: 8,
+  /**
+   * `/goalsec`: twelve, because a goal is still open.
+   *
+   * The plateau asks "is the well dry", and in a goal run the answer must be very sure before it stops a run
+   * that has not reached what it was asked for. Eight unproductive rounds is a reasonable sweep signal; with a
+   * declared goal it is one bad afternoon. The plateau is still the FAILURE mode — this only widens the gate.
+   */
+  GOAL_SEC_PLATEAU: 12,
   /** `/goal` round cap. 0 would be unbounded; a goal should not be. */
   GOAL_MAX_ROUNDS: 20,
   /** `/loop` is unbounded by default. */
@@ -490,7 +498,13 @@ export function startLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Sta
     round: 0,
     awaitingRound: null,
     maxRounds: opts.maxRounds ?? (opts.kind === "goal" ? LOOP_DEFAULTS.GOAL_MAX_ROUNDS : LOOP_DEFAULTS.LOOP_MAX_ROUNDS),
-    plateauWindow: opts.plateauWindow ?? (opts.kind === "goal" ? LOOP_DEFAULTS.GOAL_PLATEAU : LOOP_DEFAULTS.LOOP_PLATEAU),
+    plateauWindow:
+      opts.plateauWindow ??
+      (Array.isArray(opts.goals)
+        ? LOOP_DEFAULTS.GOAL_SEC_PLATEAU
+        : opts.kind === "goal"
+          ? LOOP_DEFAULTS.GOAL_PLATEAU
+          : LOOP_DEFAULTS.LOOP_PLATEAU),
     stallRounds: 0,
     ...(opts.focus && opts.focus.length > 0 ? { focus: [...opts.focus] } : {}),
     ...(opts.deep ? { deep: { ...opts.deep } } : {}),
@@ -1755,7 +1769,6 @@ export function withBriefExtras(
   const goalBlock = renderGoalBlock(snapshot);
   const withGoals = goalBlock ? afterBanner(withContract, goalBlock) : withContract;
   const withRead = afterBanner(withGoals, readSide);
-
   return withNotes(`${withRead}\n${languageNote}`, snapshot);
 }
 
@@ -2017,8 +2030,13 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         `(window ${current.plateauWindow}); the well looks dry` +
           // A goal run stopped by the plateau FAILED to reach its goals. Saying so is the difference
           // between "an audit that finished" and "an audit that ran out of road".
-          (Array.isArray(current.goals) && current.goals.length > 0
-            ? ` — ${goalTally(goalStates(snapshot, current.goals))}, the rest were not reached`
+          (Array.isArray(current.goals)
+            ? current.goals.length > 0
+              ? ` — ${goalTally(goalStates(snapshot, current.goals))}, the rest were not reached`
+              : // A GOAL RUN THAT NEVER DECLARED ANYTHING: the plateau is the right stopper (the model kept
+                // exploring instead of saying what the run was for), but the reason must not pretend it was
+                // measuring progress against goals that did not exist.
+                " — 这次运行从未声明任何目标，所以没有「达成」可言"
             : ""),    };
     writeLoop(projectRoot, stopped, at);
     return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };

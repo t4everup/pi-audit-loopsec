@@ -1171,6 +1171,59 @@ export function wouldCycle(snapshot: TreeSnapshot, id: string, requires: readonl
 }
 
 // -----------------------------------------------------------------
+// THE WRAP-UP — the round before a stop must land what it read
+// -----------------------------------------------------------------
+//
+// ARTEX's settlement prompt (\`agent/wrapup.go\`) exists because a run cut short leaves work on the table: when
+// \`MaxTurns\` or \`MaxDuration\` fires, the SDK injects "land what you have identified before you end". The same
+// loss happens here with no SDK involved — the plateau stops the run, and whatever the model read in its last
+// round but did not record is simply gone.
+//
+// So the round BEFORE the stop says so. It is a warning, not a truncation: the round is an ordinary round, and
+// a productive one resets the counter. What it adds is the knowledge that this is the last chance to write
+// something down, plus the two things that still count: a finding, or an observation.
+
+/**
+ * The wrap-up block, when a stop is ONE unproductive round away.
+ *
+ * Two signals, because a run can stop for two different reasons:
+ *   * the plateau — \`plateauWindow - 1\` unproductive rounds have already accumulated;
+ *   * the round cap — this is the last round \`maxRounds\` allows.
+ *
+ * Empty otherwise; an empty string is "no warning", which is different from "no room to write it".
+ */
+export function renderWrapUp(loop: AuditLoopState | null | undefined): string {
+  // TAKES THE LOOP, NOT THE SNAPSHOT. The snapshot's loop is the state BEFORE this tick settled a round, so a
+  // check against it fired one round late — the warning has to be computed from the state the dispatch is
+  // being decided on, which is `current`.
+  if (!loop) return "";
+  const roundsLeft = loop.maxRounds > 0 ? loop.maxRounds - loop.round : Number.POSITIVE_INFINITY;
+  const stallsLeft = loop.plateauWindow - loop.stallRounds;
+  const lastRound = roundsLeft <= 1;
+  const oneAway = stallsLeft <= 1;
+  if (!lastRound && !oneAway) return "";
+
+  const why = lastRound
+    ? `这是本次运行的**最后一轮**（轮数上限 ${loop.maxRounds}）`
+    : `**再一轮没有产出，这个运行就停了**（已连续 ${loop.stallRounds} 个空轮，上限 ${loop.plateauWindow}）`;
+
+  const lines: string[] = [];
+  lines.push("--- WRAP-UP ---");
+  lines.push(`  ${why}。`);
+  lines.push("");
+  lines.push("**这一轮结束前，把已经读到的东西落地。** 没写下来的东西，随着这一轮一起消失 —— 下一轮不存在。");
+  lines.push("");
+  lines.push("两种都算落地，不要因为「还没完全证实」就什么都不写：");
+  lines.push("  - **`sec_finding`** —— 有物证的一跳就够立一条（`file:line` 或摘录）；部分链也可以记，");
+  lines.push("    剩下的用 `assumptions` 标 `[假设]`，报告会把它算作「未证实」而不是当成结论。");
+  lines.push("  - **`sec_observe`** —— 这一轮读到的事实，哪怕没结论。下一轮用不上，但**人**能用上。");
+  lines.push("");
+  lines.push("如果这个运行有目标，现在检查一遍：`sec_update` 不能替你封目标，但一条满足条件的 finding 会。");
+  lines.push("--- END WRAP-UP ---");
+  return lines.join("\n");
+}
+
+// -----------------------------------------------------------------
 // GOALS — the finish line, computed rather than claimed
 // -----------------------------------------------------------------
 //
@@ -1252,6 +1305,9 @@ export function allGoalsSettled(states: readonly GoalState[]): boolean {
 
 /** A one-line tally for the summary and the report: `2/3 goals met, 1 abandoned`. */
 export function goalTally(states: readonly GoalState[]): string {
+  // ZERO GOALS IS NOT "0/0 REACHED" — it is a run that never declared what it was for, and saying "0/0"
+  // makes that look like a complete tally of nothing.
+  if (states.length === 0) return "尚未声明目标";
   const met = states.filter((st) => st.met).length;
   const abandoned = states.filter((st) => !st.met && st.goal.state === "abandoned").length;
   return `${met}/${states.length} 目标达成` + (abandoned > 0 ? `，${abandoned} 个放弃` : "");
@@ -1469,7 +1525,22 @@ export function recordConstraint(projectRoot: string, input: ConstraintInput, at
 //
 // What differs is that these goals are CHECKED MECHANICALLY afterwards (\`goalStates\`), so the brief can say
 // exactly what will satisfy each one — which is more useful than "make sure it really is done".
-export function renderSecGoalBrief(snapshot: TreeSnapshot, objective: string, round: number): string {
+/** Prepend the wrap-up warning to a brief, after its first line (the round banner). */
+function withWrapUp(brief: string, warning?: string): string {
+  const w = warning;
+  if (!w) return brief;
+  const nl = brief.indexOf("\n");
+  if (nl < 0) return brief + "\n\n" + w;
+  return brief.slice(0, nl + 1) + "\n" + w + "\n" + brief.slice(nl + 1);
+}
+
+export function renderSecGoalBrief(
+  snapshot: TreeSnapshot,
+  objective: string,
+  round: number,
+  /** The loop the DISPATCH is being decided on — `snapshot.loop` is one settle behind it. */
+  loop: AuditLoopState | null | undefined = snapshot.loop,
+): string {
   const lines: string[] = [];
   const declared = snapshot.loop?.goals ?? [];
   const constraints = snapshot.loop?.constraints ?? [];
@@ -1478,6 +1549,17 @@ export function renderSecGoalBrief(snapshot: TreeSnapshot, objective: string, ro
   lines.push(`Objective: ${objective}`);
   lines.push("");
   lines.push("这一轮**不分析代码**。这一轮决定「**什么算完**」——之后每一轮都朝这里走，跑完也按这个收尾。");
+  // A REPEATED DECLARATION ROUND IS A DEADLOCK SOMEBODY SHOULD SEE. The loop cannot leave this phase until a
+  // goal exists, so a model that keeps reading code instead of declaring burns rounds — and the plateau would
+  // eventually stop it with a reason about the project, when the truth is that it never said what it was for.
+  // THE LIVE LOOP, not the snapshot: the settle that just advanced the stall counter happened in this same
+  // tick, so reading the snapshot would report the count from before it.
+  const declarationStalls = loop?.stallRounds ?? 0;
+  if (declarationStalls >= 1) {
+    lines.push("");
+    lines.push("**这个运行还没有任何目标，已经连续 " + declarationStalls + " 轮没有产出。** 没有目标就没有终点线，循环不会离开这一轮。");
+    lines.push("现在只需要一件事：用 `sec_goal` 写下「什么算完成」。不确定就先写最接近的那条 —— 之后可以 `abandon`。");
+  }
   lines.push("");
   lines.push("--- 目标 = 最终可核验的结果 ---");
   lines.push("**目标不是过程。**以下内容**禁止**作为目标：");
@@ -4265,17 +4347,21 @@ export function secRoundBrief(
   round: number,
   opts: SecBriefOptions = {},
 ): string {
+  // THE WRAP-UP GOES FIRST, on every kind of round: if a stop is one unproductive round away, the model needs
+  // to know BEFORE it spends the round reading something it will never get to write down.
+  const wrapUp = renderWrapUp(opts.loop ?? snapshot.loop);
+
   // A GOAL RUN DECLARES BEFORE IT EXPLORES. `goals` present-and-empty is the declaration round; once a goal
   // exists the run behaves exactly like a sweep, with the goals as its finish line.
   if (Array.isArray(snapshot.loop?.goals) && snapshot.loop!.goals!.length === 0) {
-    return renderSecGoalBrief(snapshot, objective, round);
+    return withWrapUp(renderSecGoalBrief(snapshot, objective, round, opts.loop ?? snapshot.loop), wrapUp);
   }
   // THE RECON PHASE IS COUNTED IN SECTIONS — see `reconSections`. The brief is told which round
   // of the phase it is by the number of sections already recorded, so a run that recorded nothing
   // gets round 1 again rather than moving on with an empty ceiling.
   const reconRounds = opts.reconRounds ?? 1;
   if (!reconPhaseOver(snapshot, reconRounds)) {
-    return renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds);
+    return withWrapUp(renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds), wrapUp);
   }
   // DEPTH OUTRANKS THE WORK LIST. A finding that came out of a breakthrough is one step from the
   // objective, and finishing it is what converts a lead into a result — so it is deepened before
@@ -4283,11 +4369,13 @@ export function secRoundBrief(
   // (`pursuitAllowed`, see `depthAllowed`) so the sweep cannot be starved.
   const pursuitTarget = nextPursuit(snapshot, opts.pursuitBudget ?? 0, opts.probesAllowed === true);
   const depthBlocked = pursuitTarget !== null && opts.pursuitAllowed === false;
-  if (pursuitTarget && !depthBlocked) return renderSecPursuitBrief(snapshot, objective, round, pursuitTarget, opts);
+  if (pursuitTarget && !depthBlocked) {
+    return withWrapUp(renderSecPursuitBrief(snapshot, objective, round, pursuitTarget, opts), wrapUp);
+  }
   // A COMBINE ROUND SITS BETWEEN DEPTH AND THE WORK LIST: a gate to open outranks it (that is a
   // specific finding one hop from the objective), and the plan sits below it (a pair that reaches
   // further is worth more than the next item's turn).
-  if (shouldCombine(snapshot)) return renderSecCombineBrief(snapshot, objective, round);
+  if (shouldCombine(snapshot)) return withWrapUp(renderSecCombineBrief(snapshot, objective, round), wrapUp);
   const item = nextOpenSurface(snapshot, opts.digBudget ?? SEC_DIG_BUDGET);
   // A DEEP RUN WITH AN EMPTY LIST IS NOT A SWEEP SHORT OF PLACES — it is a deep run that needs its
   // next sub-questions. Same round kind, opposite instruction, so the branch lives here rather than
@@ -4300,12 +4388,12 @@ export function secRoundBrief(
   // A BLOCKED DEPTH TARGET IS SAID OUT LOUD, not silently dropped. Without this line the model
   // cannot tell "there is nothing worth deepening" from "the ratio cap is holding it", and the
   // second one must not read as the first: the finding keeps its budget and comes back.
-  if (!depthBlocked) return brief;
-  return [
+  if (!depthBlocked) return withWrapUp(brief, wrapUp);
+  return withWrapUp([
     `(DEPTH QUEUED, NOT DROPPED: ${pursuitTarget!.id} still has ${(opts.pursuitBudget ?? 0) - (pursuitTarget!.pursuitSpent ?? 0)} depth round(s)`,
     " left, but the run's share of depth rounds is used up for now — the sweep goes first, and this",
     " finding is picked again once it has caught up. Do not close it.)",
     "",
     brief,
-  ].join("\n");
+  ].join("\n"), wrapUp);
 }
