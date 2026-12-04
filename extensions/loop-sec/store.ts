@@ -1669,7 +1669,8 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
   const id = typeof o.id === "string" ? o.id.trim() : "";
   const text = typeof o.text === "string" ? o.text.trim() : "";
   if (!/^G-\d+$/.test(id) || text === "") return null;
-  const state = o.state === "met" || o.state === "abandoned" ? o.state : "open";
+  const state =
+    o.state === "met" || o.state === "abandoned" || o.state === "blocked" ? o.state : "open";
   const count = typeof o.count === "number" && Number.isFinite(o.count) ? Math.max(1, Math.floor(o.count)) : 1;
   const metBy = Array.isArray(o.metBy)
     ? (o.metBy as unknown[]).filter((x): x is string => typeof x === "string" && !!x)
@@ -1684,6 +1685,7 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
     ...(o.requireReproduced === true ? { requireReproduced: true } : {}),
     state,
     ...(metBy.length > 0 ? { metBy } : {}),
+    ...(typeof o.blockedReason === "string" && o.blockedReason ? { blockedReason: o.blockedReason } : {}),
     ...(typeof o.metAt === "string" && o.metAt ? { metAt: o.metAt } : {}),
     ...(typeof o.abandonedReason === "string" && o.abandonedReason ? { abandonedReason: o.abandonedReason } : {}),
   };

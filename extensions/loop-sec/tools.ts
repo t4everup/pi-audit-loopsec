@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, escalateItem, goalStates, goalTally, recordConstraint, recordGoal, recallRecords, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, escalateItem, goalStates, goalTally, recordConstraint, recordGoal, recallRecords, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 
@@ -887,10 +887,32 @@ export function registerSecTools(pi: ExtensionAPI): void {
             }),
           ),
           abandon: Type.Optional(Type.String({ description: "The goal id to give up, e.g. G-0001." })),
+          block: Type.Optional(
+            Type.String({
+              description:
+                "The goal id to BLOCK, e.g. G-0001 — it cannot advance without something only the operator can provide (a live instance, a credential, a decision). Not a failure: the run pauses and names what is needed, and resume unblocks it.",
+            }),
+          ),
           reason: Type.Optional(Type.String({ description: "Why it is unreachable. Required with `abandon`, 20+ chars." })),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           const root = projectRootOf(ctx);
+          if (params.block) {
+            const blocked = blockGoal(root, params.block, params.reason ?? "");
+            if (!blocked.ok) {
+              return text(`Block REJECTED:\n${blocked.errors.map((e) => `  - ${e}`).join("\n")}`);
+            }
+            return text(
+              [
+                `${blocked.value.id} BLOCKED — the run will pause once nothing else can advance.`,
+                `  needs: ${blocked.value.blockedReason}`,
+                "",
+                "This is not a failure: provide it and `/goalsec resume` unblocks the goal.",
+                ...(blocked.warnings.length > 0 ? ["", ...blocked.warnings.map((w) => `NOTE: ${w}`)] : []),
+              ].join("\n"),
+              { goalId: blocked.value.id, state: "blocked" },
+            );
+          }
           if (params.abandon) {
             const given = abandonGoal(root, params.abandon, params.reason ?? "");
             if (!given.ok) {

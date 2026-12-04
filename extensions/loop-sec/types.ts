@@ -1213,7 +1213,18 @@ export interface SecGoal {
    * 可复现 — the operator asked for proof.
    */
   requireReproduced?: boolean;
-  state: "open" | "met" | "abandoned";
+  /**
+   * `blocked` is NOT `abandoned`. Taken from opencode's goal reviewer, which separates "blocked: what the
+   * assistant needs from the user" from a failure and adds "slow progress is not a blocker".
+   *
+   * The distinction is the difference between "I cannot get there" and "I need one thing from you". Without
+   * it the only honest way to stop asking is to ABANDON the goal, which records a failure the operator never
+   * caused — so a run that needs a live instance, a credential or a decision either burns the plateau or
+   * lies about the outcome. A blocked goal PAUSES the run and names what is needed.
+   */
+  state: "open" | "met" | "abandoned" | "blocked";
+  /** What the operator has to provide. Required to block. */
+  blockedReason?: string;
   /** The findings that satisfied it. */
   metBy?: string[];
   metAt?: string;

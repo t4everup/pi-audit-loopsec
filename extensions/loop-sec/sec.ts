@@ -920,6 +920,33 @@ export function recordObservation(
   const validated = validateObservation(input);
   if (!validated.ok) return { ok: false, errors: validated.errors };
   const snapshot = loadSec(projectRoot).snapshot;
+
+  // A DUPLICATE OBSERVATION IS NOT PROGRESS.
+  //
+  // This used to accept anything, and `evaluateRound` counts progress as "the observation count went up" —
+  // so a model with nothing to say could re-record the same note every round and the PLATEAU would never
+  // fire. The same fact written twice also inflates the log the next round has to fold and read.
+  //
+  // Refusing it here (with the id it already has) answers the model usefully and lets the round be scored
+  // honestly: nothing was added, so nothing was produced. opencode's goal reviewer treats "the same reason
+  // as the round before" as a STALL for the same reason.
+  const existing = snapshot.observations.find(
+    (o) =>
+      o.text.trim() === validated.value.text.trim() &&
+      (o.location?.file ?? "") === (validated.value.location?.file ?? "") &&
+      (o.location?.line ?? 0) === (validated.value.location?.line ?? 0),
+  );
+  if (existing) {
+    return {
+      ok: true,
+      value: existing,
+      warnings: [
+        `Already recorded as ${existing.id} (round ${existing.round}) — nothing new was written, so this round did not advance the record.`,
+        `If you meant to add a fact, say what is DIFFERENT about it; if you meant to correct it, that is not the tool for it.`,
+      ],
+    };
+  }
+
   const observation: SecObservation = {
     id: nextObservationId(snapshot),
     at,
@@ -1300,8 +1327,33 @@ export function goalStates(snapshot: TreeSnapshot, goals: readonly SecGoal[]): G
  */
 export function allGoalsSettled(states: readonly GoalState[]): boolean {
   if (states.length === 0) return false;
+  // `blocked` is NOT settled: the goal still needs the operator, and completing there would report success on
+  // something nobody reached.
   return states.every((st) => st.met || st.goal.state === "abandoned");
 }
+
+/**
+ * Is every goal either done, given up, or WAITING ON THE OPERATOR?
+ *
+ * The pause condition, taken from opencode's `blocked` verdict. One blocked goal among others that are still
+ * open is normal — keep working the open ones. But when nothing else can advance, the run should stop and ASK
+ * rather than spend its plateau on something it cannot do.
+ */
+export function allGoalsBlockedOrSettled(states: readonly GoalState[]): boolean {
+  if (states.length === 0) return false;
+  if (states.some((st) => st.met)) return false;
+  const blocked = states.filter((st) => !st.met && st.goal.state === "blocked");
+  if (blocked.length === 0) return false;
+  return states.every((st) => st.goal.state === "abandoned" || st.goal.state === "blocked");
+}
+
+/** What the operator has to provide, one line per blocked goal. */
+export function blockedNeeds(states: readonly GoalState[]): string[] {
+  return states
+    .filter((st) => !st.met && st.goal.state === "blocked")
+    .map((st) => `${st.goal.id}: ${st.goal.blockedReason ?? "(no reason recorded)"}`);
+}
+
 
 /** A one-line tally for the summary and the report: `2/3 goals met, 1 abandoned`. */
 export function goalTally(states: readonly GoalState[]): string {
@@ -1361,7 +1413,9 @@ export function validateGoalInput(input: GoalInput, id: string): Result<GoalInpu
   const errors: string[] = [];
   const warnings: string[] = [];
   const text = asText(input?.text).trim();
-  if (text.length < 10) errors.push("text is required — one sentence describing the RESULT you are after");
+  // SIX, not ten. The point is to exclude junk ("x", "done"), not to enforce prose — and a complete Chinese
+  // goal is often six to eight characters ("读出一个受限文件"). Same lesson as the observation threshold.
+  if (text.length < 6) errors.push("text is required — one sentence describing the RESULT you are after");
   const impact = asText(input?.impact).trim();
   if (!(FINDING_IMPACTS as readonly string[]).includes(impact)) {
     errors.push(
@@ -1386,7 +1440,8 @@ export function validateConstraintInput(input: ConstraintInput): Result<Constrai
   const warnings: string[] = [];
   if (input?.kind !== "allow" && input?.kind !== "deny") errors.push('kind must be "allow" or "deny"');
   const text = asText(input?.text).trim();
-  if (text.length < 8) errors.push("text is required — say what may or may not be done");
+  // Likewise: "不碰数据库" is a complete constraint.
+  if (text.length < 6) errors.push("text is required — say what may or may not be done");
   // SELF-CONTAINED: a deictic boundary is a boundary that expires.
   if (/\b当前|当前目标|这个目标|该目标|current target|the target\b/i.test(text) && !CONCRETE.test(text)) {
     warnings.push(
@@ -1490,6 +1545,62 @@ export function abandonGoal(projectRoot: string, id: string, reason: string, at 
     value: next,
     warnings: [
       "A goal given up is still SETTLED — the run may finish — but the report prints this reason as the outcome, not a result.",
+    ],
+  };
+}
+
+/**
+ * A goal that cannot move without the OPERATOR — not a failure, and not the same as abandoning it.
+ *
+ * opencode's goal reviewer has a `blocked` verdict for exactly this, with the rule "slow progress is not a
+ * blocker". Without the distinction, the only honest way to stop asking is to ABANDON the goal, which records
+ * a failure the operator never caused: a run that needs a live instance, a credential or a decision either
+ * burns its plateau to the stop or lies about the outcome.
+ *
+ * A blocked goal PAUSES the run and names what is needed. `resume` clears the block — the operator resuming is
+ * the operator saying "you have it now" — so no separate unblock verb is needed.
+ */
+export function blockGoal(projectRoot: string, id: string, reason: string, at = nowIso()): Result<SecGoal> {
+  const key = asText(id).trim().toUpperCase();
+  const text = asText(reason).trim();
+  const snapshot = loadSec(projectRoot).snapshot;
+  const goal = (snapshot.loop?.goals ?? []).find((g) => g.id === key);
+  if (!goal) {
+    const known = (snapshot.loop?.goals ?? []).map((g) => g.id).join(", ") || "(none declared)";
+    return { ok: false, errors: [`${key || "(no id)"} is not a goal of this run. Declared: ${known}`] };
+  }
+  if (text.length < 20) {
+    return {
+      ok: false,
+      errors: [
+        `reason must be at least 20 characters (got ${text.length}). Say WHAT YOU NEED: ` +
+          `"需要一个挂着 /api 的实例，以及一个普通用户账号，才能验证这条链的最后一跳" — not "stuck".`,
+      ],
+    };
+  }
+  if (goal.state === "met") return { ok: false, errors: [`${key} is met — nothing is blocked`] };
+  if (goal.state === "abandoned") return { ok: false, errors: [`${key} is abandoned — nothing is blocked`] };
+  // `met` is COMPUTED from the findings, not stored on the goal, so the stored state above cannot see it —
+  // without this a model could block a goal it had already satisfied and pause the run for nothing.
+  const satisfaction = goalStates(snapshot, [goal])[0];
+  if (satisfaction?.met) {
+    return {
+      ok: false,
+      errors: [
+        `${key} is ALREADY satisfied by ${satisfaction.matched.join(", ")} — nothing is blocked. ` +
+          `If the evidence does not hold, fix the finding instead (sec_update), do not block.`,
+      ],
+    };
+  }
+  const next: SecGoal = { ...goal, state: "blocked", blockedReason: text };
+  if (!appendSecEvent(projectRoot, { type: "goal_updated", at, id: key, goal: next })) {
+    return { ok: false, errors: ["the goal could not be written to the log"] };
+  }
+  return {
+    ok: true,
+    value: next,
+    warnings: [
+      "The run will PAUSE and name this, rather than burning rounds on something it cannot do. Resume after you provide it.",
     ],
   };
 }
