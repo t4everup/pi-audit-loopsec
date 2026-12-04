@@ -151,6 +151,15 @@ export interface SecStrings {
   contractNote: string;
   /** Counts: how many findings reached the bar, and how many have unverified hops. */
   contractRows: (reached: number, total: number, withAssumptions: number, unassessed: number) => string;
+  /** A /goalsec run's goal section: what was asked for, and what happened to each one. */
+  goalsTitle: (tally: string) => string;
+  goalsNote: string;
+  goalMetLine: (id: string, text: string, evidence: string) => string;
+  goalOpenLine: (id: string, text: string, condition: string) => string;
+  goalAbandonedLine: (id: string, text: string, reason: string) => string;
+  constraintsTitle: string;
+  constraintsNote: string;
+  constraintLine: (kind: "allow" | "deny", text: string) => string;
 
   verifyConfirmed: string;
   verifyNotConfirmed: string;
@@ -335,6 +344,15 @@ const SEC_ZH: SecStrings = {
   contractTitle: "## 验收标准（本次运行按这个算结果）",
   contractNote:
     "起点是**未持有任何有效会话/口令/token**；路径不限跳数；**每一跳必须由上一跳的产物驱动**（并列不算链）；终点是**任意服务账户执行攻击者指定的命令** —— 仅文件读 / 仅盲注 / 仅固定命令 / 仅 DB 超级用户 **不算**。全文在 `.pi-loopsec/contract.md`，可改。",
+  goalsTitle: (tally) => `## 目标（${tally}）`,
+  goalsNote:
+    "这次运行开始时就声明了要拿到什么，**达成与否由记录的字段算出来**，不是由模型宣称。一个没达成的目标仍然是结果：它说明这条路走到了哪里。",
+  goalMetLine: (id, text, evidence) => `- ✅ **${id}** ${text}\n  - 达成物证：${evidence}`,
+  goalOpenLine: (id, text, condition) => `- ○ **${id}** ${text}\n  - **未达成** —— 达成条件是 ${condition}，没有任何发现满足它`,
+  goalAbandonedLine: (id, text, reason) => `- ⊘ **${id}** ${text}\n  - **放弃**：${reason}`,
+  constraintsTitle: "## 操作约束（这次运行应遵守的边界）",
+  constraintsNote: "来自目标的明确要求，已注入每一轮简报。边界被越过的部分是**这次审计的可信度问题**，不是漏洞。",
+  constraintLine: (kind, text) => `- **${kind === "allow" ? "允许" : "禁止"}**：${text}`,
   contractRows: (reached, total, withAssumptions, unassessed) =>
     `**达到【终点】: ${reached}/${total}** 条发现。` +
     (withAssumptions > 0 ? ` 其中 ${withAssumptions} 条带 [假设]，**不计入**。` : "") +
@@ -509,6 +527,16 @@ const SEC_EN: SecStrings = {
   contractTitle: "## Acceptance bar (what counted as a result)",
   contractNote:
     "The start point is **no valid session / password / token**; the path is unbounded in hops; **each hop must be driven by the previous hop's product** (parallel bugs are not a chain); the end point is **arbitrary command execution under any service account** — file read only, blind injection only, a fixed command only, or DB superuser only **do not count**. Full text, editable: `.pi-loopsec/contract.md`.",
+  goalsTitle: (tally) => `## Goals (${tally})`,
+  goalsNote:
+    "The run declared what it was after before it started, and whether each one was reached is COMPUTED from the recorded fields — not claimed. A goal that was not reached is still a result: it says how far the road went.",
+  goalMetLine: (id, text, evidence) => `- ✅ **${id}** ${text}\n  - met by: ${evidence}`,
+  goalOpenLine: (id, text, condition) => `- ○ **${id}** ${text}\n  - **NOT REACHED** — the condition was ${condition}, and no finding satisfies it`,
+  goalAbandonedLine: (id, text, reason) => `- ⊘ **${id}** ${text}\n  - **abandoned**: ${reason}`,
+  constraintsTitle: "## Operation constraints (the boundary this run was given)",
+  constraintsNote:
+    "Stated in the objective and injected into every briefing. Crossing one is a credibility problem for the audit, not a vulnerability.",
+  constraintLine: (kind, text) => `- **${kind === "allow" ? "allowed" : "denied"}**: ${text}`,
   contractRows: (reached, total, withAssumptions, unassessed) =>
     `**Reached the bar: ${reached}/${total}** finding(s).` +
     (withAssumptions > 0 ? ` ${withAssumptions} carry [assumption] hops and are NOT counted.` : "") +

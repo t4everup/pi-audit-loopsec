@@ -76,6 +76,8 @@ import {
   type SecFindingPatch,
   type SecObservation,
   type SecLoopDeep,
+  type SecGoal,
+  type SecConstraint,
   type SecFindingStep,
   type SecSurface,
   type SecSurfaceKind,
@@ -668,6 +670,12 @@ export type TreeEvent =
   | { type: "finding_updated"; at: string; id: string; patch: SecFindingPatch }
   /** The `/loopSEC` recon note. Latest wins. */
   | { type: "sec_recon_submitted"; at: string; note: string }
+  /** A `/goalsec` goal: a final verifiable result. Append-only. */
+  | { type: "goal_recorded"; at: string; goal: SecGoal }
+  /** Latest wins, keyed by id — abandoning a goal is a decision, not an appended fact. */
+  | { type: "goal_updated"; at: string; id: string; goal: SecGoal }
+  /** An operation constraint the objective declared. Append-only. */
+  | { type: "constraint_recorded"; at: string; constraint: SecConstraint }
   /** What a round OBSERVED. Append-only; searchable from later rounds with `sec_recall`. */
   | { type: "observation_recorded"; at: string; observation: SecObservation }
   /** One item on the `/loopSEC` attack surface. Append-only, never windowed. */
@@ -861,6 +869,21 @@ function normalizeEvent(raw: Record<string, unknown>): TreeEvent | null {
     case "sec_recon_submitted": {
       if (typeof raw.note !== "string") return null;
       return { type: "sec_recon_submitted", at, note: raw.note };
+    }
+    case "goal_recorded": {
+      const goal = normalizeSecGoal(raw.goal);
+      if (!goal) return null;
+      return { type: "goal_recorded", at, goal };
+    }
+    case "goal_updated": {
+      const goal = normalizeSecGoal(raw.goal);
+      if (!goal || typeof raw.id !== "string") return null;
+      return { type: "goal_updated", at, id: raw.id, goal };
+    }
+    case "constraint_recorded": {
+      const constraint = normalizeSecConstraint(raw.constraint);
+      if (!constraint) return null;
+      return { type: "constraint_recorded", at, constraint };
     }
     case "observation_recorded": {
       const observation = normalizeObservation(raw.observation);
@@ -1633,6 +1656,48 @@ function normalizeContract(value: unknown): CompletionContract | null {
   };
 }
 
+/**
+ * Round-trip one goal.
+ *
+ * EVERY FIELD VIA AN ALLOWLIST, for the reason this file has learned twelve times: a field a new record
+ * carries but this function does not copy is erased on reload, and the record then says something the run
+ * did not mean. `state` defaults to "open" because a goal read back without a state is unfinished, not met.
+ */
+function normalizeSecGoal(value: unknown): SecGoal | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const o = value as Record<string, unknown>;
+  const id = typeof o.id === "string" ? o.id.trim() : "";
+  const text = typeof o.text === "string" ? o.text.trim() : "";
+  if (!/^G-\d+$/.test(id) || text === "") return null;
+  const state = o.state === "met" || o.state === "abandoned" ? o.state : "open";
+  const count = typeof o.count === "number" && Number.isFinite(o.count) ? Math.max(1, Math.floor(o.count)) : 1;
+  const metBy = Array.isArray(o.metBy)
+    ? (o.metBy as unknown[]).filter((x): x is string => typeof x === "string" && !!x)
+    : [];
+  return {
+    id,
+    at: typeof o.at === "string" ? o.at : "",
+    text,
+    impact: typeof o.impact === "string" ? o.impact : "",
+    ...(typeof o.preAuth === "boolean" ? { preAuth: o.preAuth } : {}),
+    count,
+    ...(o.requireReproduced === true ? { requireReproduced: true } : {}),
+    state,
+    ...(metBy.length > 0 ? { metBy } : {}),
+    ...(typeof o.metAt === "string" && o.metAt ? { metAt: o.metAt } : {}),
+    ...(typeof o.abandonedReason === "string" && o.abandonedReason ? { abandonedReason: o.abandonedReason } : {}),
+  };
+}
+
+function normalizeSecConstraint(value: unknown): SecConstraint | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const o = value as Record<string, unknown>;
+  const id = typeof o.id === "string" ? o.id.trim() : "";
+  const text = typeof o.text === "string" ? o.text.trim() : "";
+  if (!/^C-\d+$/.test(id) || text === "") return null;
+  return { id, kind: o.kind === "allow" ? "allow" : "deny", text };
+}
+
 function normalizeSecLoopDeep(value: unknown): SecLoopDeep | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
@@ -1675,6 +1740,12 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
     maxRounds: num(o.maxRounds),
     ...(Array.isArray(o.focus) && o.focus.some((f) => typeof f === "string" && !!f)
       ? { focus: (o.focus as unknown[]).filter((f): f is string => typeof f === "string" && !!f) }
+      : {}),
+    // AN EMPTY ARRAY IS PRESERVED for `goals`: it is the declaration round's state, and dropping it would
+    // turn "this is a goal run, nothing declared yet" into "a plain sweep".
+    ...(Array.isArray(o.goals) ? { goals: (o.goals as unknown[]).map(normalizeSecGoal).filter((g): g is SecGoal => g !== null) } : {}),
+    ...(Array.isArray(o.constraints)
+      ? { constraints: (o.constraints as unknown[]).map(normalizeSecConstraint).filter((c): c is SecConstraint => c !== null) }
       : {}),
     // THE DEEP-RUN MARKER, round-tripped through its own allowlist. Every field that governs how a
     // round behaves has to survive this function or the run silently stops being the run it was
@@ -2070,6 +2141,38 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
       }
       case "sec_recon_submitted": {
         secNote = event.note;
+        if (event.at) updatedAt = event.at;
+        break;
+      }
+      case "goal_recorded": {
+        // `goals` is PRESENT-or-absent on the loop, and this event is what makes it present: a goal run is
+        // one whose loop carries the array, and the declaration round is an empty one.
+        if (loop) {
+          const goals: SecGoal[] = Array.isArray(loop.goals) ? loop.goals : [];
+          if (!goals.some((g) => g.id === event.goal.id)) {
+            const base: AuditLoopState = loop;
+            loop = { ...base, goals: [...goals, event.goal] };
+          }
+        }
+        if (event.at) updatedAt = event.at;
+        break;
+      }
+      case "goal_updated": {
+        if (loop && Array.isArray(loop.goals)) {
+          const base: AuditLoopState = loop;
+          loop = { ...base, goals: loop.goals.map((g) => (g.id === event.id ? event.goal : g)) };
+        }
+        if (event.at) updatedAt = event.at;
+        break;
+      }
+      case "constraint_recorded": {
+        if (loop) {
+          const list: SecConstraint[] = Array.isArray(loop.constraints) ? loop.constraints : [];
+          if (!list.some((c) => c.id === event.constraint.id)) {
+            const base: AuditLoopState = loop;
+            loop = { ...base, constraints: [...list, event.constraint] };
+          }
+        }
         if (event.at) updatedAt = event.at;
         break;
       }

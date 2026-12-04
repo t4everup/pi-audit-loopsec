@@ -1181,6 +1181,65 @@ export interface SecLoopDeep {
   directive?: string;
 }
 
+/**
+ * A GOAL: a final, verifiable deliverable — not a process.
+ *
+ * The law is ARTEX's (`agent/goals.go`), and it is the reason this type exists rather than a free-text
+ * objective: "信息收集、侦察、漏洞分析与验证过程、攻击步骤" are NOT goals, because none of them can be
+ * verified as DONE. A goal that cannot be checked by the record is a wish, and a run measured against
+ * wishes never ends honestly.
+ *
+ * For a code audit the deliverable is a finding, so the check is mechanical over the finding's own fields:
+ * `impact` (what the attacker gets), `preAuth` (from where), no `assumptions`, no `blockers`. The model
+ * records findings; THE LOOP decides whether a goal is met. There is deliberately no "prove the goal" tool —
+ * ARTEX has one and guards it fail-closed; not having one at all is stronger.
+ */
+export interface SecGoal {
+  id: string;
+  at: string;
+  /** One sentence, phrased as a RESULT. */
+  text: string;
+  /** What the attacker gets — the check's first clause. */
+  impact: FindingImpact;
+  /** Required authentication position, when the goal names one. */
+  preAuth?: boolean;
+  /** How many findings must match. Default 1. */
+  count: number;
+  /**
+   * Require a REPRODUCED verification.
+   *
+   * Default false: a static case with an artifact is a result, and requiring a probe would make the goal
+   * unreachable in a project that forbids them. Auto-set to true when the goal's own text says 复现 / PoC /
+   * 可复现 — the operator asked for proof.
+   */
+  requireReproduced?: boolean;
+  state: "open" | "met" | "abandoned";
+  /** The findings that satisfied it. */
+  metBy?: string[];
+  metAt?: string;
+  /** Why it was given up. Required to abandon. */
+  abandonedReason?: string;
+}
+
+/**
+ * An OPERATION CONSTRAINT the objective declared: a boundary, not a goal and not a step.
+ *
+ * ARTEX extracts these FIRST and injects them above every exploration heuristic, "so a declared boundary
+ * wins the tug-of-war against chase-another-entry-surface". Kept as allow/deny because the two reinforce
+ * differently: a deny list is a prohibition, an allow list is a scope.
+ */
+export interface SecConstraint {
+  id: string;
+  kind: "allow" | "deny";
+  /**
+   * Self-contained: written with the concrete target, never a deictic like "当前目标".
+   *
+   * ARTEX learned this: "只允许测试当前目标" survives into a later round as a sentence that points at
+   * nothing. The validator refuses one without a path, a host, or a quoted literal.
+   */
+  text: string;
+}
+
 export interface AuditLoopState {
   kind: AuditLoopKind;
   objective: string;
@@ -1209,6 +1268,17 @@ export interface AuditLoopState {
    * filter would make exactly that chain unfindable.
    */
   focus?: string[];
+  /**
+   * Present (even as an empty array) ONLY on a goal run: `/goalsec`.
+   *
+   * EMPTY ARRAY IS MEANINGFUL — it is "this is a goal run and the goals have not been declared yet",
+   * which is exactly round 1. Absent means a plain `/loopsec` sweep with no finish line beyond the
+   * plateau. The distinction cannot be made by `goals.length > 0`, or the declaration round would look
+   * like an ordinary sweep and the run would never ask for goals.
+   */
+  goals?: SecGoal[];
+  /** The operation constraints the objective declared. Injected into every brief. */
+  constraints?: SecConstraint[];
   /**
    * Present only on a DEEP run: the finding this run was opened to work on.
    *
@@ -1428,7 +1498,9 @@ export type RoundKind =
   /** `/loopSEC`: work ONE item on that list, all the way down. */
   | "analyze"
   /** `/loopSEC`: spend one round asking whether two recorded findings form a chain. */
-  | "combine";
+  | "combine"
+  /** `/goalsec`: the declaration round — decompose the objective into verifiable goals + constraints. */
+  | "goal";
 
 export const ROUND_KINDS: readonly RoundKind[] = [
   "recon",
@@ -1442,6 +1514,7 @@ export const ROUND_KINDS: readonly RoundKind[] = [
   "surface",
   "analyze",
   "combine",
+  "goal",
 ];
 
 export interface RoundRecord {

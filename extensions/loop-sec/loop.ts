@@ -58,6 +58,7 @@ import {
   loopCommandName,
   type AuditLoopState,
   type SecLoopDeep,
+  type SecGoal,
   type CompletionContract,
   type Hypothesis,
   type HypothesisStatus,
@@ -132,12 +133,16 @@ import { acquireTurnLock, releaseTurnLock } from "./lock.js";
 import { contractPath, ensureContractFile, renderContractDigest, renderContractFull } from "./contract.js";
 import {
   SEC_DIG_BUDGET,
+  renderGoalBlock,
   appendSecLedger,
   nextOpenSurface,
   secCoverage,
   gatesOfFinding,
   nextPursuit,
   objectiveHits,
+  allGoalsSettled,
+  goalStates,
+  goalTally,
   shouldCombine,
   deepObjectiveOf,
   renderDeepSeedNote,
@@ -385,6 +390,14 @@ export interface StartLoopOptions {
   focus?: string[];
   /** Set only by `/loopsec deep`. See AuditLoopState.deep. */
   deep?: SecLoopDeep;
+  /**
+   * Set only by `/goalsec`: the goal list, PRESENT AND EMPTY.
+   *
+   * Empty is the entire point — it means "this run has a finish line, and nobody has said what it is yet",
+   * which is the declaration round. Passing it through here rather than mutating the loop afterwards keeps
+   * the run from ever existing in a state where it looks like a sweep and then acquires goals.
+   */
+  goals?: SecGoal[];
   at?: string;
 }
 
@@ -481,6 +494,7 @@ export function startLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Sta
     stallRounds: 0,
     ...(opts.focus && opts.focus.length > 0 ? { focus: [...opts.focus] } : {}),
     ...(opts.deep ? { deep: { ...opts.deep } } : {}),
+    ...(Array.isArray(opts.goals) ? { goals: [...opts.goals] } : {}),
     pausedMs: 0,
     pausedAt: null,
     endedAt: null,
@@ -1432,6 +1446,24 @@ function judgeRound(snapshot: TreeSnapshot, record: RoundRecord): RoundOutcome {
   // down. "I looked at every pair and they do not combine" is a real result and it is recorded with
   // `sec_observe`, so it counts; a round that asked the question and wrote nothing counts against the
   // plateau, which is what stops the pass from running every six rounds forever.
+  // THE DECLARATION ROUND, judged on whether anything was DECLARED — the one thing it is for.
+  if (record.kind === "goal") {
+    const declared = snapshot.loop?.goals?.length ?? 0;
+    const constraints = snapshot.loop?.constraints?.length ?? 0;
+    const detail =
+      declared > 0
+        ? `${declared} goal(s) declared` + (constraints > 0 ? `, ${constraints} constraint(s)` : "") + " — recon is next"
+        : "nothing was declared — the run has no finish line yet, so this round asks again";
+    return {
+      round: record.round,
+      kind: record.kind,
+      verdictReached: false,
+      evidenceAdded: declared > 0,
+      detail,
+      produced: declared > 0,
+    };
+  }
+
   if (record.kind === "combine") {
     const added = snapshot.findings.length - (record.findingCountAtStart ?? 0);
     const observed =
@@ -1717,7 +1749,12 @@ export function withBriefExtras(
   const readSide =
     "**可检索：** sec_recall <关键词> 查历轮观察/发现/clearance · sec_show <id> 取完整记录 · sec_observe 写一条可定位的事实";
 
-  const withRead = afterBanner(withContract, readSide);
+  // THE GOALS RIDE ALONG, like the contract: a run must never need to remember what it was asked for. The
+  // block also prints the SATISFACTION CONDITION for each open goal — the rule said once in round 1 is a rule
+  // the model has to recall by round 20, and this puts it where the work is.
+  const goalBlock = renderGoalBlock(snapshot);
+  const withGoals = goalBlock ? afterBanner(withContract, goalBlock) : withContract;
+  const withRead = afterBanner(withGoals, readSide);
 
   return withNotes(`${withRead}\n${languageNote}`, snapshot);
 }
@@ -1757,6 +1794,23 @@ export interface TickOptions {
   evaluateOnly?: boolean;
   at?: string;
 }
+
+/**
+ * The marker each round kind puts in BOTH its brief's first line and its summary's first line.
+ *
+ * THREE CRASHES AND MISLABELS CAME FROM A KIND THAT ONE OF THE TWO TABLES DID NOT KNOW: a `combine` summary
+ * fell through to the analyze branch and dereferenced a null assignment; a `goal` summary announced
+ * "enumerate the attack surface" while the brief was a declaration round. Listing the markers in ONE place,
+ * and asserting brief↔summary agreement in a test, is what stops the fourth.
+ */
+export const ROUND_KIND_MARKER: Readonly<Record<string, string>> = {
+  goal: "GOAL DECLARATION",
+  recon: "RECON",
+  surface: "SURFACE",
+  pursue: "PURSUE",
+  combine: "COMBINE",
+  analyze: "ANALYZE",
+};
 
 export interface TickResult {
   action: "sent" | "paused" | "stopped" | "complete" | "idle";
@@ -1896,6 +1950,35 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     return { action: "paused", reason: spent.pausedReason!, round: current.round, previous };
   }
 
+  // 2b-ter. A GOAL RUN IS COMPLETE WHEN ITS GOALS ARE SETTLED.
+  //
+  // BEFORE the plateau, because completion is the goal — a run that reached everything it was asked for must
+  // not be stopped by "the well looks dry" first. Recomputed from the findings every tick (`goalStates`), so
+  // a withdrawn finding un-settles its goal; only `abandoned` is read, because giving up is a decision the
+  // record cannot contradict.
+  //
+  // AN EMPTY GOAL LIST IS NOT SETTLED: that is the declaration round, and completing there would finish the
+  // run before it said what it was for.
+  if (Array.isArray(current.goals)) {
+    const states = goalStates(snapshot, current.goals);
+    if (allGoalsSettled(states)) {
+      const met = states.filter((st) => st.met);
+      const abandoned = states.filter((st) => !st.met);
+      const done: AuditLoopState = {
+        ...current,
+        status: "complete",
+        endedAt: at,
+        awaitingRound: null,
+        stopReason:
+          `goal reached — ${goalTally(states)}` +
+          (met.length > 0 ? `: ${met.map((st) => `${st.goal.id} ← ${st.matched.join(", ")}`).join("; ")}` : "") +
+          (abandoned.length > 0 ? `; abandoned: ${abandoned.map((st) => st.goal.id).join(", ")}` : ""),
+      };
+      writeLoop(projectRoot, done, at);
+      return { action: "complete", reason: done.stopReason!, round: current.round, previous };
+    }
+  }
+
   // 2c. THE ENVIRONMENT FAILING IS NOT THE PROJECT RUNNING DRY.
   //
   // A round with no tool call at all is what an exhausted quota, a dead network and a killed session all
@@ -1931,7 +2014,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         endedAt: at,
         stopReason:
         `plateau — ${current.stallRounds} consecutive round(s) produced no verdict and no new evidence ` +
-        `(window ${current.plateauWindow}); the well looks dry`,    };
+        `(window ${current.plateauWindow}); the well looks dry` +
+          // A goal run stopped by the plateau FAILED to reach its goals. Saying so is the difference
+          // between "an audit that finished" and "an audit that ran out of road".
+          (Array.isArray(current.goals) && current.goals.length > 0
+            ? ` — ${goalTally(goalStates(snapshot, current.goals))}, the rest were not reached`
+            : ""),    };
     writeLoop(projectRoot, stopped, at);
     return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };
   }
@@ -2032,14 +2120,19 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // A COMBINE ROUND IS SCHEDULED, not left to the model's spare attention. Between depth (a specific
     // finding one hop from the objective) and the plan (the next item's turn) — a pair that reaches
     // further is worth more than another item, and less than finishing the gate you are already inside.
+    // THE DECLARATION ROUND COMES FIRST — before recon, because the recon should know what it is for.
+    // Same predicate as the brief (`goals` present and empty), so the label and the brief cannot disagree.
+    const declaringGoals = Array.isArray(snapshot.loop?.goals) && snapshot.loop!.goals!.length === 0;
     const combineDue = !inReconPhase && !pursuitTarget && shouldCombine(snapshot);
-    const kindForRound: RoundKind = inReconPhase
-      ? "recon"
-      : pursuitTarget
-        ? "pursue"
-        : combineDue
-          ? "combine"
-          : secKind;
+    const kindForRound: RoundKind = declaringGoals
+      ? "goal"
+      : inReconPhase
+        ? "recon"
+        : pursuitTarget
+          ? "pursue"
+          : combineDue
+            ? "combine"
+            : secKind;
     // MEMOISED: the walk reads the project tree and its output goes only into the report, so paying it on
     // every tick spent a full tree walk per round on a number no decision reads.
     const coverageReport = secCoverage(snapshot, projectRoot);
@@ -2079,7 +2172,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       ...standingLines,
       ...(kindForRound === "recon"
         ? [
-            `SEC ROUND ${round} — reconnaissance ${reconSections(snapshot) + 1}/${reconRounds}`,
+            `SEC ROUND ${round} — RECON ${reconSections(snapshot) + 1}/${reconRounds}`,
             reconSections(snapshot) + 1 === 1
               ? "Nothing can be analysed before the project has been read. This round maps it."
               : "Reading the request lifecycle and the auth wiring — what pre-auth findings turn on.",
@@ -2092,8 +2185,13 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
                 "一个子问题是一个动作能回答的疑问；不是一句结论。",
               ]
             : [
-                `SEC ROUND ${round} — enumerate the attack surface`,
+                `SEC ROUND ${round} — SURFACE`,
                 `${progress.total} item(s) on the list, all examined — enumerate what the analysis revealed.`,
+              ]
+          : kindForRound === "goal"
+            ? [
+                `SEC ROUND ${round} — GOAL DECLARATION`,
+                "这一轮决定「什么算完」：把目标拆成可核验的结果，并抽出操作约束。",
               ]
           : kindForRound === "pursue"
             ? [
@@ -2114,7 +2212,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
                 ]
               : assigned
                 ? [
-                    `SEC ROUND ${round} — analyse ${assigned.id}`,
+                    `SEC ROUND ${round} — ANALYZE ${assigned.id}`,
                     `${assigned.kind}: ${assigned.title}` +
                       (assigned.location ? ` (${assigned.location.file}:${assigned.location.line})` : ""),
                     `${progress.examined}/${progress.total} examined · ${snapshot.findings.length} finding(s) so far`,

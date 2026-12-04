@@ -114,47 +114,14 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
   // found outside them is still recorded.
   const verbs = LOOP_VERBS;
   const kind: AuditLoopKind = "sec";
-    pi.registerCommand(loopCommandName(kind), {
-      description:
-        'Dig for bugs in a codebase: /loopsec "<objective>" [maxRounds=0] [plateau=8]. Round 1 reads the project; round 2 enumerates the attack surface; every later round digs ONE item from that list and records findings with sec_finding — each one carrying an artifact (a file:line or an evidence excerpt). With allowCommandProbes on, findings can be VERIFIED by running their PoC. The report is a triage list and says so. State lives in .pi-loopsec/. Subcommands: status | pause | resume | stop | next | tree | log | report | note | context | notes | config | dismiss | show | help.',
-      getArgumentCompletions: (prefix: string) =>
-        verbs
-          .filter((v) => v.startsWith((prefix ?? "").trim()))
-          .map((v) => ({
-            value: v + " ",
-            label: v,
-            description:
-              v === "status"
-                ? "the run, the surface progress, and the findings"
-                : v === "next"
-                  ? "run one round now instead of waiting for the turn to end"
-                  : v === "log"
-                    ? "the per-round journal"
-                    : v === "report"
-                      ? "regenerate and print the SEC report (the deliverable)"
-                      : v === "note"
-                        ? "give the running audit information it should use in the NEXT round only"
-                        : v === "context"
-                          ? "give the running audit a standing fact it should use in EVERY round"
-                          : v === "notes"
-                            ? "show what operator input has been recorded and what has been delivered"
-                      : v === "tree"
-                      ? "list the findings (this mode has no tree)"
-                      : v === "config"
-                      ? "show or set project settings (allowCommandProbes, reportLanguage, …)"
-                      : v === "deep"
-                        ? "deep <F-id> [maxRounds] [说明] | deep end — work ONE finding in its own folder under .pi-loopsec/runs/"
-                      : v === "start"
-                        ? "start an audit, or resume the paused one if there is one"
-                        : v === "dismiss"
-                          ? "close the widget panel (the audit and its report are kept)"
-                          : v === "hide" || v === "close"
-                            ? "same as dismiss"
-                            : v === "show"
-                              ? "bring a closed widget back"
-                              : `the ${loopCommandName(kind)} ${v}`,
-          })),
-      handler: async (args: string, ctx: ExtensionCommandContext) => {
+  /**
+   * The command handler, shared by /loopsec and /goalsec.
+   *
+   * `goalMode` is the whole difference: a goal run starts with `goals: []` — present and empty, which is
+   * the declaration round — and therefore has a FINISH LINE (its goals). Everything else (rounds, the work
+   * list, depth, combine, escalation, the report) is the same engine.
+   */
+  const runAuditCommand = async (args: string, ctx: ExtensionCommandContext, goalMode: boolean): Promise<void> => {
         const parsed = parseArgs(args ?? "");
         const { positional, flags } = parsed;
         const first = (positional[0] ?? "").toLowerCase();
@@ -391,6 +358,14 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 `  /${loopCommandName(kind)} deep <F-id> [max] [说明]  work ONE finding in its own folder`,
                 `  /${loopCommandName(kind)} deep status         the deep run, its sub-questions, its budget`,
                 `  /${loopCommandName(kind)} deep end            stop the deep run (the others keep running)`,
+                "",
+                "  /goalsec \"<objective>\" [plateau=12]   the same engine with a FINISH LINE:",
+                "                                      round 1 declares GOALS + CONSTRAINTS; the run",
+                "                                      COMPLETES when every goal is met or abandoned,",
+                "                                      and a plateau stop is reported as a FAILURE.",
+                "                                      Goals are checked mechanically (impact + preAuth +",
+                "                                      no assumptions + no blockers) — nothing is sealed",
+                "                                      by asserting it. sec_goal / sec_constraint.",
                 "",
                 "The REPORT is the deliverable: findings grouped by severity, each with its",
                 "怎么打 / 调用链 / 链子分析 / 物证 — plus the surface list and what was never read.",
@@ -980,6 +955,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           // Re-read through the new claim, so the loop state and the first round land in the NEW run
           // rather than in whichever run answered a moment ago.
           started = startLoop(cwd, loadSec(cwd).snapshot, {
+          ...(goalMode ? { goals: [] } : {}),
             kind,
             objective: rest.trim(),
             ...(flags.maxRounds !== undefined && Number.isInteger(Number(flags.maxRounds)) ? { maxRounds: Number(flags.maxRounds) } : {}),
@@ -1036,8 +1012,67 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           "info",
         );
         runRound();
-      },
+  };
+
+    pi.registerCommand(loopCommandName(kind), {
+      description:
+        'Dig for bugs in a codebase: /loopsec "<objective>" [maxRounds=0] [plateau=8]. Round 1 reads the project; round 2 enumerates the attack surface; every later round digs ONE item from that list and records findings with sec_finding — each one carrying an artifact (a file:line or an evidence excerpt). With allowCommandProbes on, findings can be VERIFIED by running their PoC. The report is a triage list and says so. State lives in .pi-loopsec/. Subcommands: status | pause | resume | stop | next | tree | log | report | note | context | notes | config | dismiss | show | help.',
+      getArgumentCompletions: (prefix: string) =>
+        verbs
+          .filter((v) => v.startsWith((prefix ?? "").trim()))
+          .map((v) => ({
+            value: v + " ",
+            label: v,
+            description:
+              v === "status"
+                ? "the run, the surface progress, and the findings"
+                : v === "next"
+                  ? "run one round now instead of waiting for the turn to end"
+                  : v === "log"
+                    ? "the per-round journal"
+                    : v === "report"
+                      ? "regenerate and print the SEC report (the deliverable)"
+                      : v === "note"
+                        ? "give the running audit information it should use in the NEXT round only"
+                        : v === "context"
+                          ? "give the running audit a standing fact it should use in EVERY round"
+                          : v === "notes"
+                            ? "show what operator input has been recorded and what has been delivered"
+                      : v === "tree"
+                      ? "list the findings (this mode has no tree)"
+                      : v === "config"
+                      ? "show or set project settings (allowCommandProbes, reportLanguage, …)"
+                      : v === "deep"
+                        ? "deep <F-id> [maxRounds] [说明] | deep end — work ONE finding in its own folder under .pi-loopsec/runs/"
+                      : v === "start"
+                        ? "start an audit, or resume the paused one if there is one"
+                        : v === "dismiss"
+                          ? "close the widget panel (the audit and its report are kept)"
+                          : v === "hide" || v === "close"
+                            ? "same as dismiss"
+                            : v === "show"
+                              ? "bring a closed widget back"
+                              : `the ${loopCommandName(kind)} ${v}`,
+          })),
+      handler: (args: string, ctx: ExtensionCommandContext) => runAuditCommand(args, ctx, false),
     });
+
+  // ---- /goalsec: the same engine, with a finish line ---------------------------------------------
+  //
+  // A separate command because the OPERATOR's decision is different: "/loopsec X" means "sweep X until the
+  // plateau", "/goalsec X" means "I want X, and I want to be told whether I got it". The report leads with
+  // goals; the round count is metadata.
+  pi.registerCommand("goalsec", {
+    description:
+      '/goalsec "<objective>" [plateau=12] — the same audit engine with a FINISH LINE. Round 1 declares GOALS (final verifiable results, with operation constraints extracted first); every later round is an ordinary audit round; the run COMPLETES when every goal is met or abandoned, and a plateau stop is reported as a FAILURE with the tally. Goals are checked MECHANICALLY against findings (impact + preAuth + no assumptions + no blockers) — nothing can be sealed by asserting it. Everything else is identical to /loopsec: status | pause | resume | stop | next | log | report | note | context | notes | config | deep | ls | use | help.',
+    getArgumentCompletions: (prefix: string) => {
+      const goalVerbs = ["start", "status", "pause", "resume", "stop", "next", "log", "report", "note", "context", "config", "deep", "ls", "use", "help"];
+      return goalVerbs
+        .filter((v) => v.startsWith((prefix ?? "").trim()))
+        .map((v) => ({ value: v + " ", label: v, description: `the /goalsec ${v}` }));
+    },
+    handler: (args: string, ctx: ExtensionCommandContext) => runAuditCommand(args, ctx, true),
+  });
 
 
   // ---------------------------------------------------------------

@@ -79,6 +79,8 @@ import {
   type SecSurface,
   type SecSurfaceKind,
   type SecSurfacePatch,
+  type SecGoal,
+  type SecConstraint,
   type SecVerification,
   FINDING_IMPACTS,
   verdictOf,
@@ -1166,6 +1168,409 @@ export function wouldCycle(snapshot: TreeSnapshot, id: string, requires: readonl
     if (hit) return hit;
   }
   return null;
+}
+
+// -----------------------------------------------------------------
+// GOALS — the finish line, computed rather than claimed
+// -----------------------------------------------------------------
+//
+// ARTEX's goal system, transplanted. Its law is that a goal is a FINAL VERIFIABLE RESULT — "recon",
+// "analysis", "exploitation steps" are explicitly forbidden as goals because none of them can be checked
+// as done. Its `prove_goal` tool is guarded fail-closed: a fact proves a goal only when it is VERIFIED and
+// its confidence is "observed", and an unverified capability leaves the goal open.
+//
+// loopsec goes one step further and removes the tool. The model records FINDINGS; whether a goal is met is
+// computed here from the finding's own fields. A model cannot seal a goal by asserting it, which is a
+// stronger guarantee than a guarded tool — there is nothing to call.
+
+/**
+ * Is this finding enough to satisfy the goal?
+ *
+ * EVERY CLAUSE IS A MEASURED FAILURE MODE, not a preference:
+ *
+ *   impact        a goal of "command execution" is not met by an arbitrary file read
+ *   preAuth       a post-auth RCE is not a pre-auth RCE
+ *   assumptions   the contract's 纪律: a chain resting on a [假设] hop is not a conclusion
+ *   blockers      a gated finding is a NEAR MISS — "real but not yet reachable" — and reaching the goal is
+ *                 exactly the thing the gate prevents
+ *   count         one goal may ask for more than one instance
+ *   reproduced    only when the goal itself asked for proof
+ */
+export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean): boolean {
+  if (f.impact !== goal.impact) return false;
+  if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
+  if ((f.assumptions ?? []).length > 0) return false;
+  if ((f.blockers ?? []).length > 0) return false;
+  if (requireReproduced && f.verification?.verdict !== "reproduced") return false;
+  return true;
+}
+
+/** The findings that satisfy this goal, in record order. */
+export function goalMatches(snapshot: TreeSnapshot, goal: SecGoal): SecFinding[] {
+  const requireReproduced = goal.requireReproduced === true;
+  return snapshot.findings.filter((f) => goalSatisfiedBy(goal, f, requireReproduced));
+}
+
+export interface GoalState {
+  goal: SecGoal;
+  /** Met as of the CURRENT record — recomputed, never read from `goal.metBy`. */
+  met: boolean;
+  /** The findings that satisfy it now. */
+  matched: string[];
+  /** How many more would be needed. */
+  shortBy: number;
+}
+
+/**
+ * The state of every goal, recomputed from the findings.
+ *
+ * RECOMPUTED, NOT READ, and that is the same rule as the verification verdict: an abandoned or reopened
+ * finding must be able to UNSET a goal it no longer satisfies. Reading `goal.metBy` would make a goal met
+ * forever once stated, and a run whose evidence was withdrawn would still report success.
+ *
+ * \`abandoned\` is the one state that IS read, because giving up is a decision the record cannot contradict —
+ * there is no evidence that "un-abandons" a goal, and inventing one would let the loop silently resume it.
+ */
+export function goalStates(snapshot: TreeSnapshot, goals: readonly SecGoal[]): GoalState[] {
+  return goals.map((goal) => {
+    const matched = goalMatches(snapshot, goal).map((f) => f.id);
+    const met = goal.state === "abandoned" ? false : matched.length >= Math.max(1, goal.count);
+    return { goal, met, matched, shortBy: Math.max(0, Math.max(1, goal.count) - matched.length) };
+  });
+}
+
+/**
+ * Has every goal been settled — met, or abandoned with a reason?
+ *
+ * An empty list is NOT settled: that is the declaration round, where nothing has been asked for yet. Treating
+ * it as settled would complete the run before it declared what it was for.
+ */
+export function allGoalsSettled(states: readonly GoalState[]): boolean {
+  if (states.length === 0) return false;
+  return states.every((st) => st.met || st.goal.state === "abandoned");
+}
+
+/** A one-line tally for the summary and the report: `2/3 goals met, 1 abandoned`. */
+export function goalTally(states: readonly GoalState[]): string {
+  const met = states.filter((st) => st.met).length;
+  const abandoned = states.filter((st) => !st.met && st.goal.state === "abandoned").length;
+  return `${met}/${states.length} 目标达成` + (abandoned > 0 ? `，${abandoned} 个放弃` : "");
+}
+
+// -----------------------------------------------------------------
+// DECLARING GOALS AND CONSTRAINTS — round 1 of a \`/goalsec\` run
+// -----------------------------------------------------------------
+//
+// ARTEX does this in a separate LLM stage with its own editable prompt, and its rules are the valuable part:
+//
+//   * A GOAL IS A FINAL VERIFIABLE RESULT. "Information gathering, reconnaissance, endpoint scanning,
+//     vulnerability analysis and verification processes, attack steps, result verification steps" are
+//     FORBIDDEN as goals — none can be checked as done.
+//   * CONSTRAINTS ARE EXTRACTED FIRST AND SEPARATELY (allow / deny), must be SELF-CONTAINED (a concrete
+//     target, never "current target"), and must never be invented.
+//
+// Ported as a round with a tool, not as a separate model call: one conversation, one model, one turn. What
+// makes it safe is that the goals are CHECKED MECHANICALLY afterwards (\`goalStates\`) — the model cannot
+// declare a goal it can then seal by assertion, because the sealing is computed from findings.
+
+/** Words that describe PROCESS. A goal containing one of these and no result word reads like a step. */
+const PROCESS_WORDS = /侦察|扫描|枚举|信息收集|分析|验证|测试|利用过程|recon|scan|enumerat|analyz|assess|verif|test the|exploit step/i;
+/** Words that describe an OUTCOME, which is what a goal must be. */
+const RESULT_WORDS = /完整链|命令执行|执行命令|拿到|读取|写入|绕过|提升|接管|泄露|RCE|code execution|read|write|bypass|escalat|takeover|leak|achiev/i;
+
+export interface GoalInput {
+  text: string;
+  impact: string;
+  preAuth?: boolean;
+  count?: number;
+  /** Mentioning 复现 / PoC / 可复现 in the goal makes proof a requirement. */
+  requireReproduced?: boolean;
+}
+
+export interface ConstraintInput {
+  kind: "allow" | "deny";
+  text: string;
+}
+
+/**
+ * A constraint must name something concrete.
+ *
+ * ARTEX's rule, and it earns its place: "只允许测试当前目标" survives into a later round as a sentence that
+ * points at nothing — the reader no longer knows what "current" was. A path, a host, a quoted literal or a
+ * class word is the minimum that keeps the boundary meaningful.
+ */
+const CONCRETE = /\/[A-Za-z0-9_.\-/]*|\b[a-z0-9-]+\.(?:[a-z]{2,}|local|internal)\b|["'\u201c][^"'\u201d]{2,}["'\u201d]|\b(?:sql|rce|xss|ssrf|admin|db|database|prod|production|write|delete|爆破|端口|数据库|生产)\b/i;
+
+export function validateGoalInput(input: GoalInput, id: string): Result<GoalInput> {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const text = asText(input?.text).trim();
+  if (text.length < 10) errors.push("text is required — one sentence describing the RESULT you are after");
+  const impact = asText(input?.impact).trim();
+  if (!(FINDING_IMPACTS as readonly string[]).includes(impact)) {
+    errors.push(
+      `impact must be one of ${FINDING_IMPACTS.join("|")} — it is what the goal is CHECKED against, so it cannot be free text`,
+    );
+  }
+  // A PROCESS is not a goal: it can never be checked as done, which is the whole point of a goal.
+  if (text.length > 0 && PROCESS_WORDS.test(text) && !RESULT_WORDS.test(text)) {
+    warnings.push(
+      `"${clip(text, 60)}" 读起来像**过程**而不是结果。目标是「什么算交付」——「完整链 / 拿到 X / 绕过 Y」，` +
+        `不是「侦察 / 扫描 / 分析 / 验证」。它仍被记录了，但不会因为「做过」而达成。`,
+    );
+  }
+  void id;
+  return errors.length === 0
+    ? { ok: true, value: { ...input, text, impact }, warnings }
+    : { ok: false, errors };
+}
+
+export function validateConstraintInput(input: ConstraintInput): Result<ConstraintInput> {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  if (input?.kind !== "allow" && input?.kind !== "deny") errors.push('kind must be "allow" or "deny"');
+  const text = asText(input?.text).trim();
+  if (text.length < 8) errors.push("text is required — say what may or may not be done");
+  // SELF-CONTAINED: a deictic boundary is a boundary that expires.
+  if (/\b当前|当前目标|这个目标|该目标|current target|the target\b/i.test(text) && !CONCRETE.test(text)) {
+    warnings.push(
+      `"${clip(text, 60)}" 用了指示词。一轮之后没人知道「当前」指的是什么 —— 把具体路径 / 主机 / 类名写进去。`,
+    );
+  }
+  if (text.length > 0 && !CONCRETE.test(text)) {
+    warnings.push(`"${clip(text, 60)}" 没有具体的路径 / 主机 / 类名，这条边界很难被遵守或核对。`);
+  }
+  return errors.length === 0 ? { ok: true, value: { ...input, text }, warnings } : { ok: false, errors };
+}
+
+function nextGoalId(goals: readonly SecGoal[]): string {
+  let max = 0;
+  for (const g of goals) {
+    const m = /^G-(\d+)$/.exec(g.id);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return `G-${String(max + 1).padStart(4, "0")}`;
+}
+
+function nextConstraintId(list: readonly SecConstraint[]): string {
+  let max = 0;
+  for (const c of list) {
+    const m = /^C-(\d+)$/.exec(c.id);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return `C-${String(max + 1).padStart(4, "0")}`;
+}
+
+/**
+ * Record one goal.
+ *
+ * THE GOAL RUN MUST ALREADY BE DECLARING — \`loop.goals\` present. A plain \`/loopsec\` sweep has no finish
+ * line, so accepting a goal there would attach a contract to a run that was started without one, and the
+ * operator would watch a sweep complete on a goal they never asked for.
+ */
+export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso()): Result<SecGoal> {
+  const snapshot = loadSec(projectRoot).snapshot;
+  const loop = snapshot.loop;
+  if (!loop) return { ok: false, errors: ["no run in this project — start one with /goalsec \"<objective>\""] };
+  if (!Array.isArray(loop.goals)) {
+    return {
+      ok: false,
+      errors: [
+        "this run has no goals — it is a /loopsec sweep, which has no finish line beyond the plateau.",
+        "Start it with `/goalsec \"<objective>\"` if you want goals to define the finish.",
+      ],
+    };
+  }
+  const id = nextGoalId(loop.goals);
+  const validated = validateGoalInput(input, id);
+  if (!validated.ok) return { ok: false, errors: validated.errors };
+  const text = validated.value.text;
+  // A goal that asks for proof says so in its own words; that is the only signal available, and requiring a
+  // probe unconditionally would make a goal unreachable in a project that forbids them.
+  const requireReproduced =
+    input.requireReproduced === true || /复现|可复现|PoC|poc|reproduc|proof/i.test(text);
+  const goal: SecGoal = {
+    id,
+    at,
+    text,
+    impact: validated.value.impact,
+    ...(typeof input.preAuth === "boolean" ? { preAuth: input.preAuth } : {}),
+    count: typeof input.count === "number" && Number.isFinite(input.count) ? Math.max(1, Math.floor(input.count)) : 1,
+    ...(requireReproduced ? { requireReproduced: true } : {}),
+    state: "open",
+  };
+  if (!appendSecEvent(projectRoot, { type: "goal_recorded", at, goal })) {
+    return { ok: false, errors: ["the goal could not be written to the log"] };
+  }
+  return { ok: true, value: goal, warnings: validated.warnings };
+}
+
+/** Give a goal up, with a reason. The reason is what the report prints instead of a result. */
+export function abandonGoal(projectRoot: string, id: string, reason: string, at = nowIso()): Result<SecGoal> {
+  const key = asText(id).trim().toUpperCase();
+  const text = asText(reason).trim();
+  const snapshot = loadSec(projectRoot).snapshot;
+  const goal = (snapshot.loop?.goals ?? []).find((g) => g.id === key);
+  if (!goal) {
+    const known = (snapshot.loop?.goals ?? []).map((g) => g.id).join(", ") || "(none declared)";
+    return { ok: false, errors: [`${key || "(no id)"} is not a goal of this run. Declared: ${known}`] };
+  }
+  if (text.length < 20) {
+    return {
+      ok: false,
+      errors: [
+        `reason must be at least 20 characters (got ${text.length}). Say WHY the goal is unreachable: ` +
+          `"整条导出路径在构建时被剔除，源码里不存在这条链" — not "done".`,
+      ],
+    };
+  }
+  if (goal.state === "abandoned") return { ok: false, errors: [`${key} is already abandoned`] };
+  const next: SecGoal = { ...goal, state: "abandoned", abandonedReason: text };
+  if (!appendSecEvent(projectRoot, { type: "goal_updated", at, id: key, goal: next })) {
+    return { ok: false, errors: ["the goal could not be written to the log"] };
+  }
+  return {
+    ok: true,
+    value: next,
+    warnings: [
+      "A goal given up is still SETTLED — the run may finish — but the report prints this reason as the outcome, not a result.",
+    ],
+  };
+}
+
+/** Record one constraint. Injected into every brief and printed in the report. */
+export function recordConstraint(projectRoot: string, input: ConstraintInput, at = nowIso()): Result<SecConstraint> {
+  const snapshot = loadSec(projectRoot).snapshot;
+  if (!snapshot.loop) return { ok: false, errors: ["no run in this project"] };
+  const validated = validateConstraintInput(input);
+  if (!validated.ok) return { ok: false, errors: validated.errors };
+  const constraint: SecConstraint = {
+    id: nextConstraintId(snapshot.loop.constraints ?? []),
+    kind: validated.value.kind,
+    text: validated.value.text,
+  };
+  if (!appendSecEvent(projectRoot, { type: "constraint_recorded", at, constraint })) {
+    return { ok: false, errors: ["the constraint could not be written to the log"] };
+  }
+  return { ok: true, value: constraint, warnings: validated.warnings };
+}
+
+// -----------------------------------------------------------------
+// THE GOAL DECLARATION ROUND — round 1 of a \`/goalsec\` run
+// -----------------------------------------------------------------
+//
+// The rules are ARTEX's (\`agent/goals.go\`), and the phrasing is kept close on purpose — it is the part that
+// took them a rewrite to get right:
+//
+//   * A GOAL IS A FINAL VERIFIABLE RESULT.
+//   * NOT goals: information gathering, reconnaissance, endpoint scanning; vulnerability analysis and
+//     verification processes; attack steps and exploitation means; result verification steps.
+//   * CONSTRAINTS ARE EXTRACTED FIRST AND SEPARATELY, self-contained, never invented.
+//
+// What differs is that these goals are CHECKED MECHANICALLY afterwards (\`goalStates\`), so the brief can say
+// exactly what will satisfy each one — which is more useful than "make sure it really is done".
+export function renderSecGoalBrief(snapshot: TreeSnapshot, objective: string, round: number): string {
+  const lines: string[] = [];
+  const declared = snapshot.loop?.goals ?? [];
+  const constraints = snapshot.loop?.constraints ?? [];
+  lines.push(`[SEC ROUND ${round} — GOAL DECLARATION]`);
+  lines.push("");
+  lines.push(`Objective: ${objective}`);
+  lines.push("");
+  lines.push("这一轮**不分析代码**。这一轮决定「**什么算完**」——之后每一轮都朝这里走，跑完也按这个收尾。");
+  lines.push("");
+  lines.push("--- 目标 = 最终可核验的结果 ---");
+  lines.push("**目标不是过程。**以下内容**禁止**作为目标：");
+  lines.push("  - 信息收集、侦察、端点扫描");
+  lines.push("  - 漏洞分析与验证过程");
+  lines.push("  - 攻击步骤、利用手段");
+  lines.push("  - 结果验证步骤");
+  lines.push("");
+  lines.push("一条目标要能被**记录在案的东西**判定为完成。在这个模式里，判据是发现的三个字段：");
+  lines.push("  - `impact` —— 攻击者得到什么（`rce-arbitrary` / `auth-bypass` / `file-read` …）");
+  lines.push("  - `preAuth` —— 从不认证的位置算起吗");
+  lines.push("  - 没有 `assumptions`（[假设] 的跳不算）、没有 `blockers`（被门挡住的不算达成）");
+  lines.push("");
+  lines.push("所以目标要写成**那个结果**，然后给出同口径的 impact：");
+  lines.push("```");
+  lines.push('sec_goal text="找到一条从无认证入口到任意命令执行的完整链"  impact="rce-arbitrary" preAuth=true');
+  lines.push('sec_goal text="读出一个受限文件（任意路径，任意内容）"           impact="file-read"');
+  lines.push('sec_goal text="认证前拿到管理员权限"                          impact="auth-bypass" preAuth=true count=1');
+  lines.push("```");
+  lines.push("");
+  lines.push("**不臆造**：用户没提到的目标不要加。一个目标达成不了就如实写，之后可以用");
+  lines.push("`sec_goal abandon=G-0001 reason=\"<为什么够不到>\"` 关掉它 —— 它会作为**未达成**印在报告里，");
+  lines.push("而不是被悄悄删掉。");
+  lines.push("");
+  lines.push("--- 操作约束（先抽，再拆目标）---");
+  lines.push("从目标里找出操作者对「**可以做什么 / 不可以做什么**」的明确规定：");
+  lines.push("  - `kind=deny` —— 禁止的操作（\"不得对生产库做写操作\"、\"禁止爆破\"、\"不碰 /admin 以外的接口\"）");
+  lines.push("  - `kind=allow` —— 明确允许 / 限定的范围（\"只测 /api 前缀\"、\"只看源码，不跑 PoC\"）");
+  lines.push("");
+  lines.push("**必须自包含**：写死具体路径 / 主机 / 类名。不许写「当前目标」「该接口」—— 一轮之后没人知道");
+  lines.push("那指的是什么。目标里**确实没有**约束就跳过，**不许编**。");
+  lines.push("");
+  lines.push("```");
+  lines.push('sec_constraint kind=deny  text="不得对目标数据库执行写操作"');
+  lines.push('sec_constraint kind=allow text="只测 /admin 和 /api 两个前缀"');
+  lines.push("```");
+  lines.push("");
+  lines.push("约束会进入**每一轮简报的顶部**，并且印在报告里 —— 声明的边界要能压过「再看一个入口」的冲动。");
+  lines.push("");
+  if (declared.length > 0 || constraints.length > 0) {
+    lines.push("--- 已声明 ---");
+    for (const g of declared) {
+      lines.push(`  ${g.id} [${g.state}] ${g.impact}${g.preAuth === true ? " · 认证前" : ""}${g.count > 1 ? ` · ${g.count} 条` : ""} — ${g.text}`);
+    }
+    for (const c of constraints) lines.push(`  ${c.id} ${c.kind}: ${c.text}`);
+    lines.push("");
+    lines.push("**再声明完（或已经够了）就结束这一轮** —— 下一轮会开始真正的侦察，目标已经在那里等着。");
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+/** The compact goal + constraint block carried by every later brief. */
+export function renderGoalBlock(snapshot: TreeSnapshot): string {
+  const goals = snapshot.loop?.goals;
+  if (!Array.isArray(goals)) return "";
+  const constraints = snapshot.loop?.constraints ?? [];
+  const states = goalStates(snapshot, goals);
+  const lines: string[] = [];
+  lines.push(`--- 目标（${goalTally(states)}）---`);
+  if (states.length === 0) {
+    lines.push("  （一个都没声明 —— 这一轮是声明轮：`sec_goal` / `sec_constraint`）");
+  }
+  for (const st of states) {
+    const g = st.goal;
+    const tag = st.met ? "✅ met" : g.state === "abandoned" ? "⊘ abandoned" : "open";
+    const where =
+      st.met && st.matched.length > 0
+        ? ` —— 由 ${st.matched.join(", ")} 达成`
+        : g.state === "abandoned"
+          ? ` —— ${clip(g.abandonedReason ?? "", 80)}`
+          : st.shortBy > 0 && g.count > 1
+            ? ` —— 还差 ${st.shortBy} 条`
+            : "";
+    lines.push(`  ${g.id} [${tag}]  ${g.impact}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
+    lines.push(`      ${clip(g.text, 110)}`);
+    // What would satisfy it, said at the point of use rather than in a rule the model read in round 1.
+    if (!st.met && g.state === "open") {
+      lines.push(
+        `      达成条件：一条 finding 满足 impact=${g.impact}` +
+          (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
+          "、**无 assumptions**、**无 blockers**" +
+          (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
+      );
+    }
+  }
+  if (constraints.length > 0) {
+    lines.push("");
+    lines.push("--- 操作约束（最高优先级，压过下面一切「再看一个入口」的冲动）---");
+    for (const c of constraints) lines.push(`  ${c.kind === "allow" ? "允许" : "禁止"}: ${c.text}`);
+  }
+  lines.push("");
+  return lines.join("\n");
 }
 
 // -----------------------------------------------------------------
@@ -3184,6 +3589,50 @@ export function renderSecReport(
   }
   lines.push("");
 
+  // ---- GOALS, WHEN THERE ARE ANY ------------------------------------------------
+  //
+  // FIRST, before the contract and before the findings, because a goal run was started for a RESULT — the
+  // findings are evidence toward it, not the deliverable itself. The one question the operator asked is
+  // answered at the top: did it get what it went for.
+  if (Array.isArray(snapshot.loop?.goals)) {
+    const states = goalStates(snapshot, snapshot.loop!.goals);
+    if (states.length > 0) {
+      lines.push(t.goalsTitle(goalTally(states)));
+      lines.push("");
+      lines.push(t.goalsNote);
+      lines.push("");
+      for (const st of states) {
+        const g = st.goal;
+        if (st.met) {
+          lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
+        } else if (g.state === "abandoned") {
+          lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? "(no reason recorded)"));
+        } else {
+          lines.push(
+            t.goalOpenLine(
+              g.id,
+              g.text,
+              `impact=${g.impact}` +
+                (g.preAuth !== undefined ? `, preAuth=${g.preAuth}` : "") +
+                ", 无 assumptions, 无 blockers" +
+                (g.requireReproduced ? ", 已复现" : ""),
+            ),
+          );
+        }
+      }
+      lines.push("");
+    }
+    const constraints = snapshot.loop?.constraints ?? [];
+    if (constraints.length > 0) {
+      lines.push(t.constraintsTitle);
+      lines.push("");
+      lines.push(t.constraintsNote);
+      lines.push("");
+      for (const c of constraints) lines.push(t.constraintLine(c.kind, c.text));
+      lines.push("");
+    }
+  }
+
   // ---- THE ACCEPTANCE BAR, STATED ------------------------------------------------
   //
   // Before the findings, and with a COUNT, because the whole point of the contract is that a list of
@@ -3816,6 +4265,11 @@ export function secRoundBrief(
   round: number,
   opts: SecBriefOptions = {},
 ): string {
+  // A GOAL RUN DECLARES BEFORE IT EXPLORES. `goals` present-and-empty is the declaration round; once a goal
+  // exists the run behaves exactly like a sweep, with the goals as its finish line.
+  if (Array.isArray(snapshot.loop?.goals) && snapshot.loop!.goals!.length === 0) {
+    return renderSecGoalBrief(snapshot, objective, round);
+  }
   // THE RECON PHASE IS COUNTED IN SECTIONS — see `reconSections`. The brief is told which round
   // of the phase it is by the number of sections already recorded, so a run that recorded nothing
   // gets round 1 again rather than moving on with an empty ceiling.

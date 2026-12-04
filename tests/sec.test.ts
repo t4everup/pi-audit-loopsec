@@ -37,7 +37,7 @@ import {
 } from "../extensions/loop-sec/store.ts";
 import { DEPTH_RATIO_WINDOW, MAX_CONSECUTIVE_DEPTH, MAX_DEPTH_RATIO, depthAllowed, renderFocus } from "../extensions/loop-sec/loop.ts";
 import { evaluateRound, pauseAfterRounds, pauseLoop, resumeLoop, startLoop, stopLoop, tickLoop } from "../extensions/loop-sec/loop.ts";
-import { advanceRuns, endDeepRun, parkOnSendFailure, pickNextRun, startDeepRun, withBriefExtras } from "../extensions/loop-sec/loop.ts";
+import { ROUND_KIND_MARKER, advanceRuns, endDeepRun, parkOnSendFailure, pickNextRun, startDeepRun, withBriefExtras } from "../extensions/loop-sec/loop.ts";
 import { loadSettings, saveSettings } from "../extensions/loop-sec/settings.ts";
 import { LOOP_VERBS, parseArgs, tailAfterVerb } from "../extensions/loop-sec/args.ts";
 import { noteSecToolCall, secToolCallCount } from "../extensions/loop-sec/activity.ts";
@@ -51,7 +51,7 @@ import { acquireTurnLock, releaseTurnLock, turnLockDir } from "../extensions/loo
 // language tag" failed with `got "bash"` — the test was correct and the assertion was reading a file
 // outside the test.
 process.env.PI_LOOPSC_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-home-"));
-import { loopCommandName, reachesTheBar, verdictOf, type SecFindingStep } from "../extensions/loop-sec/types.ts";
+import { clip, loopCommandName, reachesTheBar, verdictOf, type SecFindingStep, type SecGoal } from "../extensions/loop-sec/types.ts";
 import {
   appendSecLedger,
   SEC_DIG_BUDGET,
@@ -82,6 +82,14 @@ import {
   SEC_IMPLICIT_AUTH_GATE,
   depthReasons,
   gatesOfFinding,
+  goalMatches,
+  goalSatisfiedBy,
+  goalStates,
+  goalTally,
+  abandonGoal,
+  allGoalsSettled,
+  recordConstraint,
+  recordGoal,
   COMBINE_COOLDOWN,
   deepWrapUp,
   escalateItem,
@@ -509,9 +517,9 @@ test("the round summary says how much of the surface has been examined", () => {
   // The ledger is written when the round is PREPARED, so it carries the round's
   // assignment and the progress at that moment — which is how a reader can see the
   // analysis advancing rather than only the findings appearing.
-  assert.match(ledger, /SEC ROUND 1 — analyse S-0001/);
+  assert.match(ledger, /SEC ROUND 1 — ANALYZE S-0001/);
   assert.match(ledger, /0\/2 examined/);
-  assert.match(ledger, /SEC ROUND 2 — analyse S-0002/);
+  assert.match(ledger, /SEC ROUND 2 — ANALYZE S-0002/);
   assert.match(ledger, /1\/2 examined/, "the second round knows the first one cleared an item");
 });
 
@@ -5015,7 +5023,7 @@ test("an empty work list with NO combine due falls back to surface, also without
   recordFinding(cwd, { title: "only", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e" });
   const ticked = tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)!.kind, "surface");
-  assert.match(ticked.summary!.join("\n"), /enumerate the attack surface/);
+  assert.match(ticked.summary!.join("\n"), /SEC ROUND \d+ — SURFACE/);
 });
 
 test("a lock left by a DEAD process is taken over at once, not after the TTL", () => {
@@ -5441,6 +5449,9 @@ test("no tool function throws on hostile input — it returns a Result", () => {
     call(`showRecord(${JSON.stringify(junk)})`, () => showRecord(loadSec(cwd).snapshot, j));
     call(`recallRecords(${JSON.stringify(junk)})`, () => recallRecords(loadSec(cwd).snapshot, j, j));
     call(`submitSecRecon(${JSON.stringify(junk)})`, () => submitSecRecon(cwd, j));
+    call(`recordGoal(${JSON.stringify(junk)})`, () => recordGoal(cwd, { text: j, impact: j, preAuth: j, count: j, requireReproduced: j }));
+    call(`abandonGoal(${JSON.stringify(junk)})`, () => abandonGoal(cwd, j, j));
+    call(`recordConstraint(${JSON.stringify(junk)})`, () => recordConstraint(cwd, { kind: j, text: j }));
     call(`submitDeepSeed(${JSON.stringify(junk)})`, () => submitDeepSeed(cwd, j));
     call(`verifyFinding(${JSON.stringify(junk)})`, () => verifyFinding(cwd, f.value.id, { command: j, expect: j, expectOutput: j, expectExit: j, precondition: j, preconditionHeld: j }));
     call(`pauseLoop(${JSON.stringify(junk)})`, () => pauseLoop(cwd, loadSec(cwd).snapshot, j));
@@ -5451,5 +5462,383 @@ test("no tool function throws on hostile input — it returns a Result", () => {
     call(`verdictOf(${JSON.stringify(junk)})`, () => verdictOf({ exitCode: j as never, timedOut: j as never, expectExit: j as never, output: j as never }));
   }
 
+  // A GOAL RUN's loop must survive the same junk: the goal list can be present-and-empty (the declaration
+  // round) and the constraint list can be absent, and neither is a crash.
+  for (const loopJunk of [
+    { goals: [] },
+    { goals: [], constraints: [] },
+    { goals: [], constraints: [{ id: "C-0001", kind: "deny", text: "x" }] },
+  ]) {
+    const cwdG = seeded();
+    call(`loop with ${JSON.stringify(loopJunk)}`, () => {
+      startLoop(cwdG, loadSec(cwdG).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, ...(loopJunk as never) });
+      return tickLoop(cwdG, loadSec(cwdG).snapshot);
+    });
+  }
   assert.deepEqual(failures, [], `${failures.length} throw(s):\n${failures.slice(0, 12).join("\n")}`);
+});
+
+// =================================================================
+// GOALS — a finish line computed from the record, never claimed
+// =================================================================
+//
+// ARTEX's law, transplanted: a goal is a final VERIFIABLE result. Its `prove_goal` tool is guarded
+// fail-closed (a fact proves a goal only when verified and observed). loopsec removes the tool entirely —
+// whether a goal is met is computed here from the finding's own fields, so nothing can be sealed by
+// asserting it.
+
+function goalFixture(overrides: Partial<SecGoal> = {}): SecGoal {
+  return {
+    id: "G-0001",
+    at: new Date().toISOString(),
+    text: "找到一条从无认证入口到任意命令执行的完整链",
+    impact: "rce-arbitrary",
+    preAuth: true,
+    count: 1,
+    state: "open",
+    ...overrides,
+  };
+}
+
+test("a goal is met by a finding with the SAME impact, from the SAME auth position", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  const f = recordFinding(cwd, {
+    title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 9, evidence: "exec(x)",
+    preAuth: true, impact: "rce-arbitrary",
+  });
+  if (!f.ok) return assert.fail("must record");
+  const states = goalStates(loadSec(cwd).snapshot, [goalFixture()]);
+  assert.equal(states[0]!.met, true);
+  assert.deepEqual(states[0]!.matched, ["F-0001"]);
+});
+
+test("the SIX ways a finding does NOT satisfy a goal — one test per clause", () => {
+  // Each clause exists because of a way a run could otherwise claim a result it did not have.
+  const cases: Array<{ why: string; finding: Partial<Parameters<typeof recordFinding>[1]>; expectMet: boolean }> = [
+    { why: "wrong impact — a file read is not command execution", finding: { impact: "file-read" }, expectMet: false },
+    { why: "post-auth is not pre-auth", finding: { preAuth: false }, expectMet: false },
+    { why: "unassessed auth is not pre-auth (tri-state)", finding: { preAuth: undefined }, expectMet: false },
+    { why: "a chain resting on a [假设] hop is not a conclusion", finding: { assumptions: ["队列会被消费"] }, expectMet: false },
+    { why: "a GATED finding is a near miss — the gate is what prevents reaching it", finding: { blockers: ["需要管理员会话"] }, expectMet: false },
+    { why: "requireReproduced and never run", finding: { impact: "rce-arbitrary" }, expectMet: false },
+    { why: "the control: everything satisfied", finding: {}, expectMet: true },
+  ];
+  for (const c of cases) {
+    const cwd = seeded();
+    withSurface(cwd, 1);
+    const r = recordFinding(cwd, {
+      title: "x", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e",
+      preAuth: true, impact: "rce-arbitrary", ...c.finding,
+    });
+    if (!r.ok) return assert.fail(`must record: ${r.errors.join("; ")}`);
+    const goal = goalFixture({ requireReproduced: c.why.includes("requireReproduced") });
+    const states = goalStates(loadSec(cwd).snapshot, [goal]);
+    assert.equal(states[0]!.met, c.expectMet, c.why);
+  }
+});
+
+test("count is honoured — a goal asking for two is not met by one", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordFinding(cwd, { title: "a", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", preAuth: true, impact: "rce-arbitrary" });
+  const one = goalStates(loadSec(cwd).snapshot, [goalFixture({ count: 2 })]);
+  assert.equal(one[0]!.met, false);
+  assert.equal(one[0]!.shortBy, 1, "and it says how many more are needed");
+  recordFinding(cwd, { title: "b", category: "rce", severity: "high", file: "b.py", line: 2, evidence: "e", preAuth: true, impact: "rce-arbitrary" });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goalFixture({ count: 2 })])[0]!.met, true);
+});
+
+test("a goal is RECOMPUTED, so withdrawing the evidence unsets it", () => {
+  // The same rule as the verification verdict: reading a stored \`metBy\` would make a goal met forever once
+  // stated, and a run whose evidence was withdrawn would still report success.
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  const f = recordFinding(cwd, { title: "x", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", preAuth: true, impact: "rce-arbitrary" });
+  if (!f.ok) return assert.fail("must record");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goalFixture()])[0]!.met, true);
+  // The finding is corrected to post-auth — it no longer satisfies a pre-auth goal.
+  updateFinding(cwd, f.value.id, { preAuth: false });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goalFixture()])[0]!.met, false, "the goal went back to open");
+});
+
+test("an ABANDONED goal is settled but not met, and abandonment is read, not recomputed", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  const abandoned = goalFixture({ state: "abandoned", abandonedReason: "整条导出路径在构建时被剔除" });
+  const states = goalStates(loadSec(cwd).snapshot, [abandoned]);
+  assert.equal(states[0]!.met, false, "abandoned is not met");
+  assert.equal(allGoalsSettled(states), true, "but the run may finish — a goal given up with a reason is settled");
+  // Even a matching finding does not turn an abandoned goal into a met one: giving up is a decision.
+  recordFinding(cwd, { title: "x", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", preAuth: true, impact: "rce-arbitrary" });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [abandoned])[0]!.met, false);
+});
+
+test("an EMPTY goal list is NOT settled — that is the declaration round", () => {
+  // Treating it as settled would complete the run before it declared what it was for.
+  assert.equal(allGoalsSettled(goalStates(seeded() && loadSec(seeded()).snapshot, [])), false);
+});
+
+test("allGoalsSettled needs EVERY goal, and goalTally counts what happened", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1);
+  recordFinding(cwd, { title: "x", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", preAuth: true, impact: "rce-arbitrary" });
+  const goals = [
+    goalFixture({ id: "G-0001" }),
+    goalFixture({ id: "G-0002", text: "认证绕过", impact: "auth-bypass" }),
+    goalFixture({ id: "G-0003", text: "文件读取", impact: "file-read", state: "abandoned", abandonedReason: "路径不存在" }),
+  ];
+  const states = goalStates(loadSec(cwd).snapshot, goals);
+  assert.equal(allGoalsSettled(states), false, "G-0002 is still open");
+  assert.match(goalTally(states), /1\/3 目标达成/);
+  assert.match(goalTally(states), /1 个放弃/);
+});
+
+// =================================================================
+// THE BRIEF / SUMMARY INVARIANT — one marker per kind, in one table
+// =================================================================
+//
+// Three separate defects came from a round kind that ONE of the two tables did not know:
+//   * a `combine` summary fell through to the analyze branch and dereferenced a null assignment;
+//   * a `combine` kind was missing from `ROUND_KINDS`, so the log recorded it as "verify";
+//   * a `goal` summary announced "enumerate the attack surface" while the brief was a declaration round.
+//
+// This test asks the invariant directly: for every kind the sec loop can dispatch, the brief's first line and
+// the summary's first line must carry the SAME marker.
+
+test("the brief's first line and the summary's first line agree, for every kind the loop dispatches", () => {
+  const cases: Array<{ kind: string; setup: (cwd: string) => void; goalRun?: boolean }> = [
+    {
+      kind: "goal",
+      goalRun: true,
+      setup: () => {},
+    },
+    {
+      kind: "recon",
+      setup: (cwd) => {
+        startSec(cwd, "x", 99, 1);
+      },
+    },
+    {
+      kind: "surface",
+      setup: (cwd) => {
+        startSec(cwd, "x", 99, 1);
+        submitSecRecon(cwd, NOTE);
+      },
+    },
+    {
+      kind: "pursue",
+      setup: (cwd) => {
+        startSec(cwd, "x", 99, 1);
+        saveSettings(cwd, { allowCommandProbes: false });
+        submitSecRecon(cwd, NOTE);
+        recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
+        recordFinding(cwd, {
+          title: "gated", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e", preAuth: false,
+        });
+      },
+    },
+    {
+      kind: "combine",
+      setup: (cwd) => {
+        startSec(cwd, "x", 99, 1);
+        saveSettings(cwd, { allowCommandProbes: false });
+        submitSecRecon(cwd, NOTE);
+        recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
+        clearSurface(cwd, "S-0001", "守卫在 s.py:1 之前执行，这条路径不在公开路由表里", { file: "s.py", line: 1 });
+        recordFinding(cwd, { title: "a", category: "ssrf", severity: "high", file: "a.py", line: 1, evidence: "e" });
+        recordFinding(cwd, { title: "b", category: "path-traversal", severity: "high", file: "b.py", line: 2, evidence: "e" });
+      },
+    },
+    {
+      kind: "analyze",
+      setup: (cwd) => {
+        startSec(cwd, "x", 99, 1);
+        saveSettings(cwd, { allowCommandProbes: false });
+        submitSecRecon(cwd, NOTE);
+        recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
+      },
+    },
+  ];
+
+  const failures: string[] = [];
+  for (const c of cases) {
+    const cwd = seeded();
+    try {
+      if (c.goalRun) {
+        saveSettings(cwd, { reconRounds: 1 });
+        startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, goals: [] });
+      } else {
+        c.setup(cwd);
+      }
+      const r = tickLoop(cwd, loadSec(cwd).snapshot);
+      const rec = loadSec(cwd).snapshot.roundRecords.at(-1);
+      const marker = ROUND_KIND_MARKER[c.kind];
+      assert.ok(marker, `no marker registered for ${c.kind}`);
+      assert.equal(rec?.kind, c.kind, `${c.kind}: the log recorded ${rec?.kind}`);
+      const briefFirst = r.brief?.split("\n")[0] ?? "";
+      const summaryFirst = r.summary?.[r.summary.length - 1] ?? r.summary?.[0] ?? "";
+      const allSummary = (r.summary ?? []).join("\n");
+      if (!briefFirst.includes(marker)) failures.push(`${c.kind}: brief says "${clip(briefFirst, 60)}"`);
+      if (!allSummary.includes(marker)) {
+        failures.push(`${c.kind}: summary says "${clip((r.summary ?? []).join(" | "), 100)}"`);
+      }
+    } catch (error) {
+      failures.push(`${c.kind}: THREW ${(error as Error).message}`);
+    }
+  }
+  assert.deepEqual(failures, [], failures.join("\n"));
+});
+
+// =================================================================
+// /goalsec — the same engine with a finish line
+// =================================================================
+
+function goalRun(cwd: string): void {
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+  const started = startLoop(cwd, loadSec(cwd).snapshot, {
+    kind: "sec", objective: "认证前 0click RCE", plateauWindow: 99, goals: [],
+  });
+  assert.equal(started.ok, true);
+}
+
+test("a goal run declares BEFORE it explores, and its brief says so", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  const r = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)!.kind, "goal");
+  assert.match(r.brief!.split("\n")[0]!, /GOAL DECLARATION/);
+  assert.match(r.brief!, /目标不是过程/, "the ARTEX rule, stated");
+  assert.match(r.brief!, /sec_goal/, "and the tool to declare with");
+  assert.match(r.summary!.join("\n"), /GOAL DECLARATION/, "the summary agrees with the brief (see the invariant test)");
+});
+
+test("the run is NOT complete while a goal is still open, and IS complete when every goal is settled", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration round
+  recordGoal(cwd, { text: "找到一条从无认证入口到任意命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  const second = recordGoal(cwd, { text: "认证前拿到管理员权限", impact: "auth-bypass", preAuth: true });
+  if (!second.ok) return assert.fail("must declare");
+
+  submitSecRecon(cwd, NOTE);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordSurface(cwd, { title: "S1", kind: "sink", file: "a.py", line: 1 });
+  recordFinding(cwd, {
+    title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 42, evidence: "exec(x)",
+    preAuth: true, impact: "rce-arbitrary",
+  });
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", "one goal met is not the finish");
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
+
+  abandonGoal(cwd, second.value.id, "这个应用没有管理员角色，权限模型只有 user 一种，认证前提权不存在");
+  const done = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(done.action, "complete");
+  assert.match(done.reason, /goal reached/);
+  assert.match(done.reason, /G-0001 ← F-0001/, "and it names the evidence");
+  assert.match(done.reason, /abandoned: G-0002/);
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "complete");
+});
+
+test("a goal run stopped by the PLATEAU reports what it did not reach", () => {
+  // A plateau stop is a FAILURE to reach the goals, not an ending — the difference between "an audit that
+  // finished" and "an audit that ran out of road".
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 2, goals: [] });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条从无认证入口到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  let last: { action: string; reason: string } | null = null;
+  for (let i = 0; i < 12; i++) {
+    modelActed();
+    const r = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (r.action !== "sent") {
+      last = { action: r.action, reason: r.reason };
+      break;
+    }
+  }
+  assert.ok(last, "it stopped");
+  assert.equal(last!.action, "stopped", "STOPPED, not complete");
+  assert.match(last!.reason, /plateau/);
+  assert.match(last!.reason, /0\/1 目标达成/, "and it says nothing was reached");
+  assert.match(last!.reason, /not reached/);
+});
+
+test("the goal block rides on EVERY later brief, with the satisfaction condition spelled out", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条从无认证入口到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /--- 目标（0\/1 目标达成）---/);
+  assert.match(brief, /达成条件：一条 finding 满足 impact=rce-arbitrary、preAuth=true/);
+  assert.match(brief, /无 assumptions/);
+});
+
+test("constraints are recorded, injected at the TOP of every brief, and printed in the report", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  const c = recordConstraint(cwd, { kind: "deny", text: "不得对目标数据库执行写操作" });
+  assert.equal(c.ok, true, c.ok ? "" : c.errors.join("; "));
+  assert.equal(c.value.kind, "deny");
+  submitSecRecon(cwd, NOTE);
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /操作约束/, "in the brief");
+  assert.match(brief, /不得对目标数据库执行写操作/);
+  const s = loadSec(cwd).snapshot;
+  const report = renderSecReport(s, s.loop);
+  assert.match(report, /操作约束（这次运行应遵守的边界）/);
+  assert.match(report, /禁止.*不得对目标数据库执行写操作/);
+});
+
+test("a PROCESS described as a goal is recorded with a WARNING, never refused", () => {
+  // ARTEX's rule is that recon / analysis / exploitation steps are not goals. Refusing would drop the record
+  // over wording — this mode does not destroy evidence for a label.
+  const cwd = seeded();
+  goalRun(cwd);
+  const g = recordGoal(cwd, { text: "侦察所有入口并分析认证流程", impact: "other" });
+  assert.equal(g.ok, true, "recorded");
+  assert.match(g.warnings.join(" "), /像\*\*过程\*\*而不是结果/, "with a warning that says why");
+});
+
+test("a goal cannot be declared in a plain /loopsec sweep — that run has no finish line", () => {
+  const cwd = seeded();
+  withSurface(cwd, 1); // a plain sweep: no goals array
+  const g = recordGoal(cwd, { text: "找到一条从无认证入口到命令执行的完整链", impact: "rce-arbitrary" });
+  assert.equal(g.ok, false);
+  assert.match(g.ok ? "" : g.errors.join(" "), /no goals/);
+  assert.match(g.ok ? "" : g.errors.join(" "), /\/goalsec/, "and it names the command that would");
+});
+
+test("a constraint must be SELF-CONTAINED — a deictic boundary gets a warning", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  const vague = recordConstraint(cwd, { kind: "allow", text: "只允许测试当前目标" });
+  assert.equal(vague.ok, true, "recorded, not refused");
+  assert.match(vague.warnings.join(" "), /指示词/, "but told that it expires");
+  const concrete = recordConstraint(cwd, { kind: "allow", text: "只测 /admin 和 /api 两个前缀" });
+  assert.equal(concrete.ok, true);
+  assert.equal(concrete.warnings.length, 0, "a concrete one needs no warning");
+});
+
+test("goals and constraints survive the log round trip", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  const g = recordGoal(cwd, {
+    text: "找到一条从无认证入口到命令执行的完整链", impact: "rce-arbitrary", preAuth: true, count: 2, requireReproduced: true,
+  });
+  if (!g.ok) return assert.fail("must declare");
+  recordConstraint(cwd, { kind: "deny", text: "不得对目标数据库执行写操作" });
+  const s = loadSec(cwd).snapshot;
+  assert.deepEqual(s.loop?.goals?.[0], g.value, "the goal comes back whole");
+  assert.equal(s.loop?.constraints?.[0]?.kind, "deny");
+  assert.equal(s.loop?.constraints?.[0]?.text, "不得对目标数据库执行写操作");
+  // and an EMPTY goals array survives, because that is the declaration round
+  const cwd2 = seeded();
+  goalRun(cwd2);
+  assert.equal(Array.isArray(loadSec(cwd2).snapshot.loop?.goals), true, "present and empty");
+  assert.equal(loadSec(cwd2).snapshot.loop?.goals?.length, 0);
 });

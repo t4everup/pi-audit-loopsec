@@ -148,6 +148,66 @@ IT IS ENFORCED, not just printed. Two finding fields make the bar checkable:
 The report's header states it and counts: `**达到【终点】: 1/3** 条发现`, plus how many are excluded by
 assumptions and how many have no `impact` at all.
 
+## /goalsec — the same engine with a finish line
+
+```text
+/loopsec "<objective>"     sweep until the plateau. No finish line of its own.
+/goalsec "<objective>"     declare GOALS; the run COMPLETES when they are settled.
+```
+
+Round 1 of a goal run **declares** rather than explores, and the rules are ARTEX's
+(`agent/goals.go`), kept close because they took a rewrite to get right:
+
+> **A goal is a final verifiable result.** NOT goals: information gathering, reconnaissance,
+> endpoint scanning; vulnerability analysis and verification processes; attack steps and
+> exploitation means; result verification steps — none of those can be checked as done.
+
+```text
+sec_goal text="找到一条从无认证入口到任意命令执行的完整链" impact="rce-arbitrary" preAuth=true
+sec_goal text="认证前拿到管理员权限"                     impact="auth-bypass" preAuth=true
+sec_goal abandon=G-0002 reason="这个应用没有管理员角色，权限模型只有 user 一种"
+```
+
+### The check is computed, not claimed
+
+There is no "prove the goal" tool. ARTEX has `prove_goal` and guards it fail-closed (a fact
+proves a goal only when verified and observed); this goes one step further and has nothing to
+call — the model records **findings**, and whether a goal is met is computed from their own
+fields on every tick:
+
+| clause | why |
+|---|---|
+| `impact` matches | a goal of command execution is not met by a file read |
+| `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
+| no `assumptions` | the contract's 纪律: a chain resting on a `[假设]` hop is not a conclusion |
+| no `blockers` | a gated finding is a **near miss** — the gate is what prevents reaching it |
+| `count` met | a goal asking for two is not met by one |
+| `requireReproduced` | only when the goal itself asked for proof (its text says 复现 / PoC) |
+
+It is **recomputed**, so withdrawing a finding un-settles its goal; only `abandoned` is read,
+because giving up is a decision the record cannot contradict.
+
+### Constraints — extracted first, injected above everything
+
+```text
+sec_constraint kind=deny  text="不得对目标数据库执行写操作"
+sec_constraint kind=allow text="只测 /admin 和 /api 两个前缀"
+```
+
+Self-contained with a concrete target — a boundary written as "只允许测试当前目标" gets a warning,
+because a round later nobody knows what "current" was. They are injected at the top of every brief
+and printed in the report, so a declared boundary can win against "chase one more entry surface".
+
+### Stopping
+
+| outcome | meaning |
+|---|---|
+| `complete` | every goal met or abandoned — the report leads with the tally and names the finding that met each |
+| `stopped` (plateau) | **failed** to reach them: `plateau … — 0/3 目标达成, the rest were not reached` |
+
+An empty goal list is **not** settled: that is the declaration round, and completing there would
+finish the run before it said what it was for.
+
 ## The command
 
 ```text

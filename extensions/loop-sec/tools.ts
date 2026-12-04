@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { escalateItem, recallRecords, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, escalateItem, goalStates, goalTally, recordConstraint, recordGoal, recallRecords, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 
@@ -844,6 +844,136 @@ export function registerSecTools(pi: ExtensionAPI): void {
         },
       }),
     );
+    // ---------------------------------------------------------------
+    // GOALS — the finish line of a /goalsec run
+    // ---------------------------------------------------------------
+    //
+    // There is NO "prove the goal" tool, and that is the design. ARTEX has `prove_goal` guarded fail-closed
+    // (a fact proves a goal only when verified and observed); here the model records FINDINGS and the loop
+    // computes whether a goal is met from the finding's own fields. Nothing can be sealed by asserting it.
+    pi.registerTool(
+      defineTool({
+        name: "sec_goal",
+        label: "Declare or abandon a goal",
+        description:
+          "Declare ONE goal for a /goalsec run, or abandon one with a reason. A goal is a FINAL VERIFIABLE RESULT — not reconnaissance, not analysis, not an attack step, not a verification step: none of those can be checked as done. It is met MECHANICALLY by a finding with the same `impact`, from the same auth position, with no `assumptions` and no `blockers`; you cannot seal it by asserting it. Pass `abandon` + `reason` to give one up — that is recorded as an outcome, not deleted.",
+        promptSnippet: "sec_goal — what counts as done",
+        promptGuidelines: [
+          "A goal is the RESULT, not the process. '找到一条从无认证入口到命令执行的完整链' is a goal; '侦察入口' is not.",
+          "`impact` is the check: pick the one the goal would be satisfied by, not a wish.",
+          "Never invent a goal the operator did not ask for, and never add one to look productive.",
+          "A goal you cannot reach is ABANDONED with a reason — the report prints it as unmet, which is an honest result.",
+        ],
+        parameters: Type.Object({
+          text: Type.Optional(
+            Type.String({
+              description: "One sentence describing the RESULT, e.g. '找到一条从无认证入口到任意命令执行的完整链'.",
+            }),
+          ),
+          impact: Type.Optional(
+            Type.String({
+              description:
+                "What the goal is CHECKED against: rce-arbitrary | rce-via-component | rce-scheduled | auth-bypass | file-read | file-write | blind-injection | fixed-command | db-superuser | info-disclosure | other.",
+            }),
+          ),
+          preAuth: Type.Optional(
+            Type.Boolean({ description: "Must the finding be reachable without authentication? Omit to accept either." }),
+          ),
+          count: Type.Optional(Type.Number({ description: "How many findings must match. Default 1." })),
+          requireReproduced: Type.Optional(
+            Type.Boolean({
+              description:
+                "Require a REPRODUCED verification. Auto-set when the goal's text says 复现 / PoC / 可复现; set it explicitly if you want proof.",
+            }),
+          ),
+          abandon: Type.Optional(Type.String({ description: "The goal id to give up, e.g. G-0001." })),
+          reason: Type.Optional(Type.String({ description: "Why it is unreachable. Required with `abandon`, 20+ chars." })),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          const root = projectRootOf(ctx);
+          if (params.abandon) {
+            const given = abandonGoal(root, params.abandon, params.reason ?? "");
+            if (!given.ok) {
+              return text(`Abandon REJECTED:\n${given.errors.map((e) => `  - ${e}`).join("\n")}`);
+            }
+            return text(
+              [
+                `${given.value.id} abandoned: ${given.value.text}`,
+                `  reason: ${given.value.abandonedReason}`,
+                "",
+                "It is SETTLED — the run may finish — but the report prints this reason as the outcome, not a result.",
+                ...(given.warnings.length > 0 ? ["", ...given.warnings.map((w) => `NOTE: ${w}`)] : []),
+              ].join("\n"),
+              { goalId: given.value.id, state: given.value.state },
+            );
+          }
+          const recorded = recordGoal(root, {
+            text: params.text ?? "",
+            impact: params.impact ?? "",
+            ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
+            ...(typeof params.count === "number" ? { count: params.count } : {}),
+            ...(typeof params.requireReproduced === "boolean" ? { requireReproduced: params.requireReproduced } : {}),
+          });
+          if (!recorded.ok) {
+            return text(`Goal REJECTED — nothing was recorded:\n${recorded.errors.map((e) => `  - ${e}`).join("\n")}`);
+          }
+          const g = recorded.value;
+          const states = goalStates(loadSec(root).snapshot, loadSec(root).snapshot.loop?.goals ?? []);
+          return text(
+            [
+              `Declared ${g.id}: ${g.text}`,
+              `  达成条件：impact=${g.impact}` +
+                (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
+                "、无 assumptions、无 blockers" +
+                (g.requireReproduced ? "、且已复现" : ""),
+              `  现在：${goalTally(states)}`,
+              "",
+              ...recorded.warnings.map((w) => `NOTE: ${w}`),
+            ]
+              .filter((l) => l !== undefined)
+              .join("\n"),
+            { goalId: g.id, total: states.length },
+          );
+        },
+      }),
+    );
+
+    pi.registerTool(
+      defineTool({
+        name: "sec_constraint",
+        label: "Record an operation constraint",
+        description:
+          "Record an OPERATION CONSTRAINT the objective declared — what may (allow) or may not (deny) be done. It is not a goal and not an attack step: it is a boundary. It is injected at the TOP of every brief and printed in the report, so a declared boundary can win against the urge to chase one more entry surface. Write it SELF-CONTAINED with the concrete target — '只测 /admin 前缀', never '只测当前目标', because a round later nobody knows what 'current' was.",
+        promptSnippet: "sec_constraint — a boundary the objective declared",
+        promptGuidelines: [
+          "Extract constraints BEFORE goals, as ARTEX does: they bound the whole run.",
+          "Self-contained with a concrete path / host / class name. A deictic boundary expires.",
+          "Never invent one. If the objective states no boundary, do not call this.",
+        ],
+        parameters: Type.Object({
+          kind: Type.String({ description: '"allow" (explicitly permitted scope) or "deny" (forbidden).' }),
+          text: Type.String({
+            description: "The boundary, self-contained: '不得对目标数据库执行写操作', '只测 /admin 前缀'.",
+          }),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          const root = projectRootOf(ctx);
+          const recorded = recordConstraint(root, { kind: params.kind as never, text: params.text ?? "" });
+          if (!recorded.ok) {
+            return text(`Constraint REJECTED:\n${recorded.errors.map((e) => `  - ${e}`).join("\n")}`);
+          }
+          return text(
+            [
+              `${recorded.value.id} recorded: ${recorded.value.kind === "allow" ? "允许" : "禁止"} ${recorded.value.text}`,
+              "",
+              "它进入每一轮简报顶部，并印在报告里。",
+              ...(recorded.warnings.length > 0 ? ["", ...recorded.warnings.map((w) => `NOTE: ${w}`)] : []),
+            ].join("\n"),
+            { constraintId: recorded.value.id },
+          );
+        },
+      }),
+    );
 }
 
 /** The tool names a /loopsec brief may name, for the brief builders in loop.ts. */
@@ -853,6 +983,8 @@ export const SEC_TOOL_NAMES = [
   "sec_recall",
   "sec_show",
   "sec_escalate",
+  "sec_goal",
+  "sec_constraint",
   "sec_surface",
   "sec_finding",
   "sec_clear",
