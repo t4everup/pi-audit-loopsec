@@ -37,9 +37,9 @@ test("EVERY category gets a ladder — absence of knowledge is not absence of a 
 });
 
 test("a class with no curated ladder falls back rather than returning nothing", () => {
-  // `dependency-risk` is deliberately not curated.
-  assert.equal(LADDERS["dependency-risk"], undefined);
-  const fallback = ladderFor("dependency-risk");
+  // `other` is the catch-all and the only class left on the fallback — see the coverage test below.
+  assert.equal(LADDERS["other"], undefined);
+  const fallback = ladderFor("other");
   assert.ok(fallback.axes.length >= 3);
   assert.match(fallback.keyAxis, /WHAT IT DEPENDS ON/);
 });
@@ -78,13 +78,17 @@ test("the curated ladders cover the pre-auth high-severity classes", () => {
 
 test("only the three classes that genuinely need a fallback use it", () => {
   // A curated ladder is not decoration: it is the difference between asking "is this
-  // exploitable?" and asking the six questions that decide it. The classes left on the
-  // fallback are the ones where a generic "what does it depend on" is honest — CSRF and
-  // dependency risk are not source-flow questions, and `other` is the catch-all.
+  // exploitable?" and asking the six questions that decide it.
+  //
+  // TIGHTENED, not loosened. It used to allow three fallbacks, with the argument that CSRF and
+  // dependency risk "are not source-flow questions". That was wrong in the way that matters: both
+  // have a decisive question (does anything verify the token; is the resolved version the vulnerable
+  // one), and leaving them generic meant an item enumerated with either class was analysed at the depth
+  // of a shrug. Only the catch-all is left, so the assertion below is now stronger than before.
   const curated = HYPOTHESIS_CATEGORIES.filter((c) => (LADDERS as Record<string, unknown>)[c]);
-  assert.equal(curated.length, HYPOTHESIS_CATEGORIES.length - 3, `curated: ${curated.join(", ")}`);
+  assert.equal(curated.length, HYPOTHESIS_CATEGORIES.length - 1, `curated: ${curated.join(", ")}`);
   const fallback = HYPOTHESIS_CATEGORIES.filter((c) => !(LADDERS as Record<string, unknown>)[c]);
-  assert.deepEqual([...fallback].sort(), ["csrf", "dependency-risk", "other"]);
+  assert.deepEqual([...fallback].sort(), ["other"]);
 });
 
 test("a curated ladder has at least four axes and a decisive one", () => {

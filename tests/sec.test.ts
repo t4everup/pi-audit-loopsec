@@ -40,6 +40,8 @@ import { evaluateRound, pauseAfterRounds, pauseLoop, resumeLoop, startLoop, stop
 import { ROUND_KIND_MARKER, advanceRuns, endDeepRun, parkOnSendFailure, pickNextRun, startDeepRun, withBriefExtras } from "../extensions/loop-sec/loop.ts";
 import { loadSettings, saveSettings } from "../extensions/loop-sec/settings.ts";
 import { LOOP_VERBS, parseArgs, tailAfterVerb } from "../extensions/loop-sec/args.ts";
+import { ladderFor } from "../extensions/loop-sec/ladders.ts";
+import { HYPOTHESIS_CATEGORIES } from "../extensions/loop-sec/types.ts";
 import { noteSecToolCall, secToolCallCount } from "../extensions/loop-sec/activity.ts";
 import { acquireTurnLock, releaseTurnLock, turnLockDir } from "../extensions/loop-sec/lock.ts";
 
@@ -6467,4 +6469,78 @@ test("the report prints EACH class's own guard, not one line for a place cleared
   const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
   assert.match(report, /\[类别 sqli\][^]*?m\.py:20/, "the sql guard is openable");
   assert.match(report, /\[类别 auth-bypass\][^]*?router\.py:8/, "so is the auth guard");
+});
+
+
+// =================================================================
+// The depth axes: sent ONCE per item, and complete for the classes that matter
+// =================================================================
+
+test("the depth axes go out ONCE per item, not verbatim every round", () => {
+  // Measured before this: an item with two classes produced an 8111-character brief of which 5849 (72%)
+  // was the same two axis blocks, re-sent unchanged on every round on that item. The most valuable text in
+  // the brief was the least read, because nothing about it ever changed.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /save", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli", "ssrf"] });
+
+  const first = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.equal((first.match(/### The depth axes for /g) ?? []).length, 2, "the first look gets both stacks in full");
+  assert.match(first, /REAL PARAMETERIZATION/, "with the decisive axis spelled out");
+  assert.match(first, /ECHO CHANNEL/);
+
+  const second = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.equal((second.match(/### The depth axes for /g) ?? []).length, 0, "and never again verbatim");
+  assert.match(second, /- \*\*sqli\*\* — REAL PARAMETERIZATION/, "but the axis that decides it is still there");
+  assert.match(second, /- \*\*ssrf\*\* — ECHO CHANNEL/);
+  assert.ok(second.length < first.length, `the repeat is smaller (${second.length} vs ${first.length})`);
+  assert.match(second, /完整版在你第一次拿到这个条目的那一轮/, "and says where the full set lives");
+});
+
+test("a DIFFERENT item gets its own full stack — the digest is per item, not per run", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli"] });
+  recordSurface(cwd, { title: "POST /b", kind: "entrypoint", file: "b.py", line: 1, categories: ["xxe"] });
+  const r1 = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(r1, /### The depth axes for sqli/);
+  modelActed();
+  clearSurface(cwd, "S-0001", "查询走参数绑定，没有拼接", { file: "a.py", line: 9 }, ["sqli"]);
+  const r2 = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(r2, /### The depth axes for xxe/, "the second item has never been looked at, so it gets the full stack");
+  assert.doesNotMatch(r2, /### The depth axes for sqli/);
+});
+
+test("every class the vocabulary names has axes — a class without them is one the tool cannot be deep about", () => {
+  // `ladderFor` falls back to four generic questions that are true of everything and decisive about nothing.
+  // An item enumerated with an uncurated class was therefore analysed at the depth of a shrug.
+  const generic = ladderFor("other" as never).keyAxis;
+  const uncovered = HYPOTHESIS_CATEGORIES.filter((c) => c !== "other" && ladderFor(c as never).keyAxis === generic);
+  assert.deepEqual(uncovered, [], "these fall through to the generic ladder");
+
+  // The pre-auth classes this mode is FOR, each with its own decisive question.
+  for (const [category, marker] of [
+    ["prototype-pollution", /MERGE SINK/],
+    ["jwt", /WHO CHOOSES THE ALGORITHM/],
+    ["request-smuggling", /MESSAGE BOUNDARY/],
+    ["default-credentials", /SHIPPED DEFAULT/],
+    ["archive-extraction", /LEAVES THE TARGET DIRECTORY/],
+    ["graphql", /PER-RESOLVER OR PER-SCHEMA/],
+    ["websocket", /HANDSHAKE AUTH/],
+    ["parameter-pollution", /TWO READERS/],
+    ["mass-assignment", /WHITELIST OR BIND-ALL/],
+    ["oauth", /redirect_uri IS MATCHED/],
+    ["cache-poisoning", /UNKEYED INPUT/],
+    ["xpath-injection", /STRING-BUILT XPATH/],
+    ["csrf", /TOKEN OR NO TOKEN/],
+    ["dependency-risk", /THE EXACT VERSION THAT SHIPS/],
+  ] as const) {
+    const ladder = ladderFor(category as never);
+    assert.match(ladder.keyAxis, marker, `${category} must carry its own decisive axis`);
+    assert.ok(ladder.axes.length >= 4, `${category} needs real axes, got ${ladder.axes.length}`);
+  }
 });

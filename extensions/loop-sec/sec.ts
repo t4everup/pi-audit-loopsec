@@ -3260,6 +3260,15 @@ export interface SecBriefOptions {
    * round stale, which is exactly the number the line exists to communicate.
    */
   loop?: AuditLoopState | null;
+  /**
+   * Is this the FIRST round this place / finding has ever been given?
+   *
+   * It decides whether the depth axes go in full or as a digest. Measured before this existed: an item
+   * carrying two classes produced a 8111-character brief of which 5849 (72%) was the same two axis blocks,
+   * re-sent verbatim every round on the same item. The axes are the most valuable text in the brief and
+   * they were the least read, because nothing about them changed from one round to the next.
+   */
+  firstLook?: boolean;
 }
 
 /**
@@ -3400,9 +3409,16 @@ function renderNonGateDepth(lines: string[], finding: SecFinding): void {
  * that fits — settle each one, and an axis you cannot settle is where to keep
  * digging rather than a question mark to move past.
  */
-function renderSecLadder(category: string): string {
+function renderSecLadder(category: string, full = true): string {
   const ladder = ladderFor(category);
   const lines: string[] = [];
+  if (!full) {
+    // A DIGEST, not the whole thing. The axes do not change between rounds on the same item, so repeating
+    // them is the one part of the brief the model can skip and the one part it therefore stops reading.
+    // The key axis is what survives: one line, still true, still the thing to check first.
+    lines.push(`- **${category}** — ${clip(ladder.keyAxis, 240)}`);
+    return lines.join("\n");
+  }
   lines.push(`### The depth axes for ${category}`);
   lines.push("");
   lines.push('Settle EACH one by reading code — "no" is as useful an answer as "yes".');
@@ -3682,8 +3698,9 @@ export function renderSecPursuitBrief(
   } else {
     renderNonGateDepth(lines, finding);
   }
+  // Same rule as the analyze brief: the axes do not change from one pursuit round to the next.
   lines.push("--- THE DEPTH AXES FOR THIS KIND OF PROBLEM ---");
-  lines.push(renderSecLadder("auth-bypass"));
+  lines.push(renderSecLadder("auth-bypass", opts.firstLook ?? true));
   lines.push("");
   lines.push("--- HOW THIS ROUND CAN END ---");
   lines.push("**The gate opened** → record the ENABLING thing as its own finding (`sec_finding`, with its own");
@@ -3808,7 +3825,11 @@ export function renderSecAnalyzeBrief(
   // there; the model has to know the rest is reachable, or a truncated record is a lost record and the
   // round re-reads a file somebody already covered.
   for (const category of item.categories ?? []) {
-    lines.push(renderSecLadder(category));
+    lines.push(renderSecLadder(category, opts.firstLook ?? true));
+    lines.push("");
+  }
+  if (!(opts.firstLook ?? true) && (item.categories ?? []).length > 0) {
+    lines.push("_(深度轴的完整版在你第一次拿到这个条目的那一轮；这里只留每类的决定性一条。)_");
     lines.push("");
   }
   // ---- WHAT IS STILL NOT EXAMINED ------------------------------------------------
@@ -4831,8 +4852,18 @@ export function secRoundBrief(
   // (`pursuitAllowed`, see `depthAllowed`) so the sweep cannot be starved.
   const pursuitTarget = nextPursuit(snapshot, opts.pursuitBudget ?? 0, opts.probesAllowed === true);
   const depthBlocked = pursuitTarget !== null && opts.pursuitAllowed === false;
+  // FULL AXES ONCE, DIGEST AFTER — decided HERE rather than threaded from the loop, because this function
+  // already looks the target up and the caller should not have to know how the brief is laid out. An
+  // explicit `opts.firstLook` still wins, for a caller that knows better.
+  const firstLookFor = (spent: number): boolean => opts.firstLook ?? spent === 0;
   if (pursuitTarget && !depthBlocked) {
-    return withWrapUp(renderSecPursuitBrief(snapshot, objective, round, pursuitTarget, opts), wrapUp);
+    return withWrapUp(
+      renderSecPursuitBrief(snapshot, objective, round, pursuitTarget, {
+        ...opts,
+        firstLook: firstLookFor(pursuitTarget.pursuitSpent ?? 0),
+      }),
+      wrapUp,
+    );
   }
   // A COMBINE ROUND SITS BETWEEN DEPTH AND THE WORK LIST: a gate to open outranks it (that is a
   // specific finding one hop from the objective), and the plan sits below it (a pair that reaches
@@ -4843,7 +4874,7 @@ export function secRoundBrief(
   // next sub-questions. Same round kind, opposite instruction, so the branch lives here rather than
   // being inferred by the loop.
   const brief = item
-    ? renderSecAnalyzeBrief(snapshot, objective, round, item, opts)
+    ? renderSecAnalyzeBrief(snapshot, objective, round, item, { ...opts, firstLook: firstLookFor(item.attempts ?? 0) })
     : snapshot.loop?.deep
       ? renderSecDeepQuestionBrief(snapshot, objective, round)
       : renderSecSurfaceBrief(snapshot, objective, round);

@@ -351,6 +351,206 @@ export const LADDERS: Partial<Record<HypothesisCategory, Ladder>> = {
       "CHAIN — does it unlock a further step?",
     ],
   },
+  /*
+   * ---- THE CLASSES ADDED FOR PRE-AUTH 0DAY WORK ------------------------------------------------
+   *
+   * The first twenty-five covered the classic web classes. These are the ones a pre-auth hunt
+   * actually meets on modern targets and that had no axes at all — so an item enumerated with
+   * `categories: ["prototype-pollution"]` fell through to `ladderFor`'s generic four questions,
+   * which are true of everything and decisive about nothing. A class without axes is a class the
+   * tool cannot be deep about.
+   *
+   * Each is written as the ONE question that decides it, then the checks in the order worth making.
+   */
+  "prototype-pollution": {
+    keyAxis:
+      "THE MERGE SINK, NOT THE INPUT — does anything merge a request-derived key path into an object (deepMerge / merge / assign / set / qs / unflatten / lodash.set)? `__proto__` and `constructor.prototype` are the two spellings that matter.",
+    axes: [
+      "SINK — which helper merges an attacker-shaped object into a shared one? Object spread does not pollute; a recursive merge does.",
+      "KEY REACHABILITY — is the key path attacker-shaped (`a[__proto__][x]`, a dotted path, a JSON body flattened)? A denylist is only as good as its spellings (unicode escapes, `constructor[prototype]`, case).",
+      "ORDER — does the merge happen BEFORE the guard reads its config (feature flags, `isAdmin`, allowlists stored on a plain object)?",
+      "GADGET — after pollution, WHO reads the polluted property? That is where this becomes RCE: child_process `options.shell`/`env`, template engine options/cache keys, `execArgv`, YAML/EJS rendering, a serializer's `toJSON`.",
+      "CLIENT SIDE — does the same code run in a browser (query-string parsing, `location.hash` → merge), i.e. is it DOM XSS instead?",
+      "PRE-AUTH — is the merging endpoint reachable without a session? Most pollution bugs are, because it happens while parsing the request.",
+    ],
+  },
+  jwt: {
+    keyAxis:
+      "WHO CHOOSES THE ALGORITHM — is `alg` taken from the header the attacker supplied (none / HS256-signed-with-the-public-key / RS256→HS256 confusion), or pinned server-side?",
+    axes: [
+      "ALG PINNING — is the algorithm whitelisted in code, or read from the token? Check every library call, including the ones in middleware you did not write.",
+      "KEY SOURCE — is the HMAC secret a shipped default, a short string, or the public key (the classic confusion)? Does `kid` index a file path or a database row the attacker can influence?",
+      "SIGNATURE — is `verify` actually called, and is its RESULT checked? A decoded-but-unverified payload used for identity is a full bypass with a hand-written token.",
+      "CLAIMS — `exp`, `nbf`, `aud`, `iss`: is each checked, and is an expired token only soft-rejected (the field read but not enforced)?",
+      "TOKEN IN PLACES — the same token in a cookie, an `Authorization` header, a query parameter, a websocket subprotocol: does every reader verify it the same way?",
+      "PRE-AUTH — a forged token needs no account, so this class is pre-auth by definition once the signature check is broken.",
+    ],
+  },
+  oauth: {
+    keyAxis:
+      "HOW redirect_uri IS MATCHED — exact string, prefix, subdomain, path traversal, or registered-but-ignored? Anything weaker than exact match hands the code to the attacker.",
+    axes: [
+      "redirect_uri MATCHING — exact vs prefix vs wildcard vs suffix. `https://good.example.com.evil.tld`, `https://good.example.com/../evil`, and an extra path segment all pass a naive check.",
+      "STATE / PKCE — is `state` required and verified per session, and is PKCE enforced for public clients? Without them, login CSRF and code injection are open.",
+      "CODE BINDING — is the code bound to the client_id and the exact redirect_uri it was issued for, and is it single-use?",
+      "IMPLICIT / HYBRID — is a token ever returned in the fragment, or does the flow allow `response_type=token`?",
+      "ACCOUNT LINKING — is a new identity bound to an existing account by an unverified email or an attacker-supplied `sub`?",
+      "PRE-AUTH — the entire flow is unauthenticated by design; the question is only which step is unchecked.",
+    ],
+  },
+  "request-smuggling": {
+    keyAxis:
+      "THE TWO PARSERS DISAGREE ON THE MESSAGE BOUNDARY — does the front end and the back end resolve `Content-Length` vs `Transfer-Encoding` (and repeated or obfuscated headers) the same way?",
+    axes: [
+      "TOPOLOGY — is there a proxy/CDN/load balancer in front (nginx→gunicorn, HAProxy→Tomcat, CloudFront→ALB)? No second parser, no smuggling.",
+      "TE HANDLING — `Transfer-Encoding: chunked` reaching the backend: rejected, stripped, or honoured? CL.TE and TE.CL are the two shapes.",
+      "HEADER OBFUSCATION — `Transfer-Encoding: xchunked`, `Transfer-encoding: chunked`, a space before the colon, a duplicate TE header: does one layer normalise and the other not?",
+      "HTTP/2 DOWNGRADE — does an H2 front end synthesise `Content-Length` for a body that also carries `Transfer-Encoding` when it converts to H1?",
+      "WHAT IT BUYS — which request is smuggled, and does it reach a path behind authentication (the prefix of the victim's next request is attacker-chosen)?",
+      "PRE-AUTH — smuggling is a pre-auth primitive by construction; it needs no account, only a socket.",
+    ],
+  },
+  "parameter-pollution": {
+    keyAxis:
+      "SAME NAME, TWO READERS — does the guard read one source (query, first value) while the code acting on it reads another (body, last value)?",
+    axes: [
+      "SOURCE MISMATCH — validation on `request.args` but use of `request.json` (or `getParameter` vs `@RequestBody`): the same name arriving twice with different values.",
+      "HPP ORDER — with `?a=1&a=2`, does the framework hand over the first, the last, or an array? Whichever the check reads is not necessarily whichever the sink uses.",
+      "ARRAY FLATTENING — does `a[]=x` collapse to a string, become a list, or get concatenated (`a=1&a[]=2`)?",
+      "PATH VS QUERY — the same name in the route template and in the query string, with the router preferring one and the handler the other.",
+      "ENCODING VARIANTS — `a`, `A`, `a%00`, `a.` — does one layer normalise and the other not?",
+      "PRE-AUTH — this is a bypass of a check, so the question is whether the endpoint itself needs a session first.",
+    ],
+  },
+  "mass-assignment": {
+    keyAxis:
+      "WHITELIST OR BIND-ALL — is the request body copied field-by-field, or bound wholesale onto the entity (BeanUtils.copyProperties / populate / fill / model binding / `{...body}`)?",
+    axes: [
+      "BINDING MODE — explicit assignment, a whitelist, or reflection over every field the body names?",
+      "SENSITIVE FIELDS — `role`, `isAdmin`, `ownerId`, `tenantId`, `balance`, `passwordHash`, `verified`, `enabled`, `id`: is each one writable through this endpoint?",
+      "NESTED / COLLECTIONS — does a nested object or a list of child records bind too (`permissions: [...]`, `roles: [{id:1}]`)?",
+      "READ-ONLY BY CONVENTION — a field the UI never sends is not a field the binder ignores.",
+      "UPDATE VS CREATE — the create path often has a stricter DTO than the update path; check both.",
+      "PRE-AUTH — usually post-auth, and the escalation (self → admin) is the point.",
+    ],
+  },
+  graphql: {
+    keyAxis:
+      "PER-RESOLVER OR PER-SCHEMA — is authorization enforced once for the whole schema, or written by hand in every resolver (and every field), where one omission is an unauthenticated read or write?",
+    axes: [
+      "INTROSPECTION — is it disabled in production? Disabled introspection is not authorization; the schema may be public elsewhere.",
+      "FIELD-LEVEL AUTH — a type the user may query does not mean every field on it is theirs. The classic is a nested edge that returns another tenant's object.",
+      "RESOLVER COVERAGE — list every resolver and check which has no guard. A missing one is invisible until you enumerate them.",
+      "BATCH / ALIAS ABUSE — many aliases or a batch endpoint turn one request into thousands: rate limits and lockouts are per-request, not per-operation.",
+      "DEPTH / COMPLEXITY — is there a depth or cost limit? A self-referential type without one is a free DoS.",
+      "MUTATIONS — the write side gets less attention than queries and usually less testing. Same question, higher impact.",
+    ],
+  },
+  websocket: {
+    keyAxis:
+      "HANDSHAKE AUTH, NOT MESSAGE AUTH — identity is checked once at `Upgrade`; does every later message and every channel/topic subscription check it again, for THIS object?",
+    axes: [
+      "AUTH SOURCE — cookie, query token, first message? A token in the URL lands in logs and Referer.",
+      "ORIGIN CHECK — is the `Origin` header validated on the handshake? Without it, any page can open a socket as the victim (CSWSH).",
+      "SUBSCRIBE AUTHORIZATION — can a connection subscribe to a channel it never authenticated for (a room id, a tenant id, a user id in the subscribe frame)?",
+      "MESSAGE-LEVEL IDOR — is the object id in each frame checked against the session's identity, or trusted because the socket is authenticated?",
+      "REPLAY / ORDERING — is a nonce or sequence required, or can a captured frame be re-sent?",
+      "PRE-AUTH — many servers accept the socket before auth and authenticate on the first message; that window is the target.",
+    ],
+  },
+  "archive-extraction": {
+    keyAxis:
+      "THE ENTRY NAME LEAVES THE TARGET DIRECTORY — is the extracted path joined and then checked, or checked and then joined (zip-slip / tar traversal / absolute path / symlink entry)?",
+    axes: [
+      "PATH CONSTRUCTION — `join(dest, entry.name)` with no normalisation: `../../etc/cron.d/x` writes outside the tree.",
+      "ABSOLUTE PATHS / DRIVE LETTERS — `/etc/passwd`, `C:\\`, a UNC path: most extractors honour them if nobody strips them.",
+      "SYMLINK AND HARDLINK ENTRIES — a tar entry that is a symlink followed by a write through it escapes the directory without any `..` at all.",
+      "SEPARATOR NORMALISATION — Windows extractors given `..\\..\\`; a check that looks only for `/`.",
+      "WHAT EXECUTES — does anything in the extraction directory later get parsed, included, or executed (a plugin dir, a template, a `.so`, an autoload path)?",
+      "PRE-AUTH — file upload endpoints are usually the entry, and often the only thing in front of them is a login.",
+    ],
+  },
+  "default-credentials": {
+    keyAxis:
+      "THE SHIPPED DEFAULT, STILL IN PLACE — the config, image, example profile or install script ships a password or key, and nothing forces a change on first use.",
+    axes: [
+      "WHERE THE DEFAULT LIVES — the config file, the image env, the install script, the example profile, the docs, the test fixture that reached production.",
+      "IS IT ENFORCED OUT — does the app refuse to start with the default, force a change, or silently accept it?",
+      "DEFAULT KEYS AND SALTS — a signing key, an encryption key, a JWT secret, a session salt: a shipped default there is an auth bypass with no password needed.",
+      "DEFAULT OFF SWITCHES — a feature that defaults to open (registration, admin API, debug route, actuator, `permitAll`) and is only closed by an operator who never reads the release notes.",
+      "EXAMPLE PROFILE IN PRODUCTION — `spring.profiles.active=dev`, `NODE_ENV` unset, docker-compose's demo admin left enabled.",
+      "PRE-AUTH — this is the purest pre-auth class here: if the default is live, no account is needed at all.",
+    ],
+  },
+  "cache-poisoning": {
+    keyAxis:
+      "UNKEYED INPUT DECIDES THE CACHED BODY — is any part of the response derived from a request header or parameter that is NOT part of the cache key (X-Forwarded-Host, X-Forwarded-Scheme, parameter order, a path normalisation difference)?",
+    axes: [
+      "IS THERE A CACHE — CDN, reverse proxy, framework page cache, `Cache-Control: public` on a response that varies. No cache, no poisoning.",
+      "UNKEYED HEADERS — `X-Forwarded-Host`, `X-Host`, `X-Original-URL`, `X-Rewrite-URL`, `Forwarded`: reflected into a redirect, a canonical link, a script src, or an error page?",
+      "CACHE KEY VS ROUTE — does the cache normalise a path the origin does not (`/a/../admin`, extra slashes, case, a trailing dot)? That is web cache deception, the mirror image.",
+      "WHO GETS POISONED — is the poisoned URL one an authenticated user will load (the landing page, a login callback, a JS asset)?",
+      "PURGE — does the response get cached long enough to outlive the victim's visit?",
+      "PRE-AUTH — the poisoner needs no account; only a request that gets cached.",
+    ],
+  },
+  "xpath-injection": {
+    keyAxis:
+      "STRING-BUILT XPATH — is the query concatenated with attacker input, and is the boolean or error difference observable?",
+    axes: [
+      "CONCATENATION — the username/password check, an id lookup, a document selector built with `+` or `format!`.",
+      "ECHO — does a false predicate return a distinguishable page, an error, or only timing?",
+      "AUTH BYPASS — `' or '1'='1`, and the XPath 1.0 trick `'] | //* | //*['` to read other nodes from the same document.",
+      "DOCUMENT REACH — can the query read nodes the caller should not see (other users, config), or `document()` into a local file?",
+      "PRE-AUTH — a login form is the usual entry, so it is pre-auth by definition.",
+    ],
+  },
+  "format-string": {
+    keyAxis:
+      "THE ATTACKER'S STRING IS THE FORMAT — is user data passed as the format argument (`printf(buf)`, `sprintf(user, ...)`, `NSString stringWithFormat:user`) instead of `printf(\"%s\", buf)`?",
+    axes: [
+      "LOCATE THE SINK — a logging or error path that formats a message with the user's string as the template.",
+      "READ — `%x`/`%s`/`%p` leak stack and memory; that alone is an info leak, and it is what defeats ASLR for the next step.",
+      "WRITE — `%n` writes a controlled count to an attacker-chosen pointer, which is the step to code execution.",
+      "POSITIONAL ARGUMENTS — `%7$s` and the ABI's register/stack split decide which offsets are readable.",
+      "REACH — is the vulnerable path reachable without authentication (a request field that ends up in a log or an error message)?",
+    ],
+  },
+  "integer-overflow": {
+    keyAxis:
+      "BOUNDS AFTER ARITHMETIC — is the length/offset checked before or after the add/multiply, and are both the allocation and the copy using the SAME variable?",
+    axes: [
+      "SIGNEDNESS — a signed length compared against a size_t bound, a negative offset accepted as an index.",
+      "TRUNCATION — `int` → `short`/`byte`/`uint16`, or a large value narrowing on cast after validation.",
+      "MULTIPLICATION — `count * size` for an allocation that overflows to a small number while the copy uses the real count.",
+      "VALIDATION AND USE — is the validation reading one variable while the copy reads another (a length field updated between the two)?",
+      "REACH — the value comes from a request length, a chunk size, a file header field.",
+    ],
+  },
+  csrf: {
+    keyAxis:
+      "TOKEN OR NO TOKEN — is a per-session (ideally per-request) token verified, and is the endpoint even reachable in a shape a browser can mint cross-site (simple form post, cookie sent on a cross-site request)?",
+    axes: [
+      "METHOD — is a state-changing action reachable by GET (an image tag, a prefetch, a link a logged-in user clicks)?",
+      "TOKEN BINDING — is the token tied to the session AND compared server-side, or only checked for presence? A token that is never validated is a hidden field.",
+      "SAMESITE / COOKIE FLAGS — `SameSite=Lax` blocks cross-site POST but not a top-level GET navigation; `Secure`, `HttpOnly`, domain scope.",
+      "EXEMPTED PATHS — login, password reset, JSON endpoints, file upload: each has its own filter chain and the exemption is where the token is missing.",
+      "CORS INTERACTION — a permissive `Access-Control-Allow-Origin` with credentials turns the whole class into a same-origin read, no token needed.",
+      "LOGIN CSRF — forcing a victim to log into the attacker's account (then the victim's data lands in the attacker's account) needs no token at all.",
+    ],
+  },
+  "dependency-risk": {
+    keyAxis:
+      "THE EXACT VERSION THAT SHIPS, NOT THE NAME — which pinned version is in the lockfile/image, and is a CVE for THAT version reachable from a pre-auth path in THIS deployment?",
+    axes: [
+      "RESOLVED VERSION — read the lockfile, the vendored copy, or the installed package. The manifest's range is not what runs, and a `^` can resolve to a patched patch release.",
+      "SHADED / VENDORED COPIES — a fat jar, a bundled `node_modules`, a static-linked library: the same component twice, at two versions, and the CVE may only apply to one.",
+      "TRANSITIVE — the vulnerable package is a dependency of a dependency, and no tool lists it unless you ask the lockfile.",
+      "IS IT ENABLED — the vulnerable feature/route/handler must be reachable and switched on in this configuration. A CVE in an unused module is not a finding.",
+      "REACHABILITY FROM PRE-AUTH — does any unauthenticated route drive the vulnerable code path? That is the difference between a finding and a note.",
+      "PATCH DIVERGENCE — the fix version, whether a backport exists in this distribution, and whether the operator can actually upgrade.",
+    ],
+  },
 };
 
 /**
