@@ -415,6 +415,7 @@ model's opinion of what the output means.
 | `allowDestructiveProbes` | **false** | may a probe MUTATE (DELETE / DROP / rm / …) |
 | `pursuitRounds` | 3 | depth rounds per finding, before `sec_escalate` can add more |
 | `reconRounds` | 2 | recon sections before the surface phase |
+| `surfaceRounds` | 2 | enumeration rounds before the first analysis; **0** disables the phase (list only when empty) |
 | `coverageEveryRounds` | 5 | how often the project walk runs |
 | `pauseOnSilentRounds` | 3 | silent rounds (no tool call at all) before the run PAUSES; 0 disables |
 | `lockTtlMs` | 1800000 | how long a round lock survives a dead process |

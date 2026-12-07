@@ -77,6 +77,7 @@ import {
   type SecFindingPatch,
   type SecObservation,
   type SecFindingStep,
+  type RoundRecord,
   type SecSurface,
   type SecClearedClass,
   type SecSurfaceKind,
@@ -2858,6 +2859,92 @@ export function secCoverage(snapshot: TreeSnapshot, projectRoot: string, opts: {
  * the work is DONE: nothing recorded keeps the run in recon (and the plateau stops it after its
  * window of empty rounds), and a model that records two sections in one round has finished early.
  */
+/**
+ * This run's round records.
+ *
+ * A local copy of the same filter loop.ts uses (a run that was RESTARTED must not read the previous run's
+ * round numbers), because sec.ts cannot import from loop.ts — loop.ts is the importer.
+ */
+function secRunRounds(snapshot: TreeSnapshot): RoundRecord[] {
+  const loop = snapshot.loop;
+  if (!loop) return snapshot.roundRecords;
+  return snapshot.roundRecords.filter((r) => r.at >= loop.startedAt);
+}
+
+/**
+ * How many ENUMERATION rounds this run has taken so far, counting only the ones at the FRONT.
+ *
+ * The phase has to be countable without extra state, and it has to be the phase that comes before the first
+ * analysis round: later in the run the list empties and a surface round happens again, and counting those
+ * would push the run back into "enumerate" every time the list drained.
+ */
+export function surfaceSections(snapshot: TreeSnapshot): number {
+  let n = 0;
+  for (const r of secRunRounds(snapshot)) {
+    if (r.kind === "surface") n += 1;
+    // The declaration and recon rounds precede the phase; they do not end it.
+    else if (r.kind === "recon" || r.kind === "goal") continue;
+    // The first real analysis round is where the phase ended.
+    else break;
+  }
+  return n;
+}
+
+/**
+ * The run's own pace, for the number the surface brief puts on the list.
+ *
+ * "Aim for 10-30" was a constant with no arithmetic behind it, and a constant cannot see the thing that
+ * actually ends the run: a list of items that yield NEITHER a finding nor a guard each burn one of
+ * `plateauWindow` consecutive stalls, and the run stops. Measured on the plainest case — 25 items, most of
+ * which produced nothing — the run stopped at round 9 having analysed 2.
+ *
+ * So the number comes from the run's own record: how often a round produced anything at all. With a
+ * productive rate `p`, an item has a `1-p` chance of being a dud, and the run dies after `plateauWindow`
+ * consecutive duds — the expected number of further items is the plateau over the dud rate.
+ *
+ * Deliberately labelled an estimate, computed from the per-round baselines the loop already records
+ * (finding / surface / observation / examined counts at prepare). It is a hint about the operator's compute,
+ * not a measurement, and the brief says so.
+ */
+export interface RunPace {
+  /** Rounds with an outcome to judge (records after the first, which has no predecessor to differ from). */
+  evaluated: number;
+  /** Of those, how many moved the record at all. */
+  productive: number;
+  /** productive / evaluated, 0 when there is no history. */
+  rate: number;
+  stallsUsed: number;
+  stallWindow: number;
+  /** Estimated further items before the plateau, or null when the pace says it will not fire. */
+  affordable: number | null;
+}
+
+export function runPace(snapshot: TreeSnapshot, stallWindow: number, stallsUsed: number): RunPace {
+  const recs = secRunRounds(snapshot);
+  let productive = 0;
+  let evaluated = 0;
+  for (let i = 1; i < recs.length; i += 1) {
+    const prev = recs[i - 1]!;
+    const cur = recs[i]!;
+    evaluated += 1;
+    // Any of the four baselines moving means the round before this one produced something.
+    if (
+      (cur.findingCountAtStart ?? 0) > (prev.findingCountAtStart ?? 0) ||
+      (cur.surfaceCountAtStart ?? 0) > (prev.surfaceCountAtStart ?? 0) ||
+      (cur.observationCountAtStart ?? 0) > (prev.observationCountAtStart ?? 0) ||
+      (cur.surfaceExaminedAtStart ?? 0) > (prev.surfaceExaminedAtStart ?? 0)
+    ) {
+      productive += 1;
+    }
+  }
+  const rate = evaluated > 0 ? productive / evaluated : 0;
+  const dud = Math.max(0.05, 1 - rate);
+  // Below four rounds there is no pace, only noise — and a number invented from noise is worse than none.
+  const affordable =
+    evaluated < 4 ? null : rate >= 0.95 ? null : Math.max(1, Math.round(stallWindow / dud));
+  return { evaluated, productive, rate, stallsUsed, stallWindow, affordable };
+}
+
 export function reconSections(snapshot: TreeSnapshot): number {
   if (snapshot.secNote === null) return 0;
   return (snapshot.secNote.match(/^## RECON ROUND \d+$/gm) ?? []).length;
@@ -3349,6 +3436,12 @@ export interface SecBriefOptions {
    */
   loop?: AuditLoopState | null;
   /**
+   * How many enumeration rounds the surface phase gets. Passed IN for the same reason `reconRounds` is: the
+   * phase predicate and the brief MUST read the same number, or a round gets a surface brief and an analyze
+   * label (or the reverse) and the plateau counts them differently.
+   */
+  surfaceRounds?: number;
+  /**
    * Is this the FIRST round this place / finding has ever been given?
    *
    * It decides whether the depth axes go in full or as a digest. Measured before this existed: an item
@@ -3592,9 +3685,18 @@ export function renderSecDeepQuestionBrief(snapshot: TreeSnapshot, objective: st
   return lines.join("\n");
 }
 
-export function renderSecSurfaceBrief(snapshot: TreeSnapshot, objective: string, round: number): string {
+export function renderSecSurfaceBrief(
+  snapshot: TreeSnapshot,
+  objective: string,
+  round: number,
+  opts: SecBriefOptions = {},
+): string {
   const lines: string[] = [];
-  lines.push(`[SEC ROUND ${round} — SURFACE]`);
+  const total = Math.max(1, opts.surfaceRounds ?? 0);
+  // WHICH ENUMERATION ROUND THIS IS. Counted from the records rather than passed in, so the label and the
+  // phase predicate in `secRoundBrief` cannot disagree — the same rule the recon phase follows.
+  const section = Math.min(total, surfaceSections(snapshot) + 1);
+  lines.push(total > 1 ? `[SEC ROUND ${round} — SURFACE ${section}/${total}]` : `[SEC ROUND ${round} — SURFACE]`);
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
@@ -3602,18 +3704,64 @@ export function renderSecSurfaceBrief(snapshot: TreeSnapshot, objective: string,
   lines.push(snapshot.secNote ?? "(no recon note was recorded)");
   lines.push("--- END OF NOTE ---");
   lines.push("");
-  lines.push("Now enumerate the ATTACK SURFACE: the places in this project that an attacker can");
-  lines.push("reach, and the places where something dangerous happens.");
-  lines.push("");
-  lines.push("  - **entrypoint** — a route, an RPC method, a CLI verb, a queue consumer, a");
-  lines.push("    scheduled job, a file that gets parsed. Anything reachable from outside.");
-  lines.push("  - **sink** — where something dangerous actually happens: an exec, a query, a");
-  lines.push("    file write, a deserialize, a template render, a path built from input.");
-  lines.push("  - **boundary** — where input crosses from unauthenticated to authenticated, and");
-  lines.push("    what the check actually inspects.");
-  lines.push("  - **file** — a source file worth reading closely even if you cannot yet say why.");
-  lines.push("");
+
   const listed = snapshot.surfaces.length;
+
+  if (total > 1 && section === 1) {
+    // ROUND 1 OF THE PHASE: THE SPINE, AND NOTHING ELSE.
+    //
+    // The point of splitting this is attention, not coverage. One turn asked for 20-30 coordinates gives each
+    // of them a twentieth of the turn; this round asks for the chain, which is the part that has to be read
+    // carefully, and the next round asks for everything else with that chain on the table.
+    lines.push(`枚举分 ${total} 轮。**这一轮只列「骨架」—— 攻击者从外面进来，一路走到危险动作的那条路。**`);
+    lines.push("");
+    lines.push("沿着一条真实的可达路径读，并把它拆成四段，每段都要能指出 `file:line`：");
+    lines.push("");
+    lines.push("  1. **入口** — 攻击者从哪里进来（路由、RPC、CLI、队列消费者、被解析的文件）");
+    lines.push("  2. **分发** — 谁把它交给处理器，中间经过哪一层");
+    lines.push("  3. **检查** — 路上的鉴权/校验**实际读的是什么**（哪个参数、哪个来源、哪个对象）");
+    lines.push("  4. **sink** — 危险真正发生在哪一行：exec、查询、写文件、反序列化、模板渲染、拼路径");
+    lines.push("");
+    lines.push("只列这条路径上的东西。**不要在这一轮列「可能有问题的文件」**——那是下一轮的事，而现在列它");
+    lines.push("只会挤掉读路径的时间。");
+    lines.push("");
+    lines.push(
+      `下一轮你会看到这份清单，然后补边界、补可疑文件，并把整个顺序**重排**成你那时候的判断。所以这一轮把`,
+    );
+    lines.push("力气花在**读**上：一条读出来的入口，胜过五条猜出来的。");
+  } else if (total > 1) {
+    // ROUND 2+: FILL THE GAPS, THEN RE-RANK WITH WHAT ROUND 1 TAUGHT.
+    lines.push(`这是枚举的第 ${section}/${total} 轮。前一轮列了 **${listed}** 条：`);
+    lines.push("");
+    for (const s of snapshot.surfaces.slice(0, 40)) {
+      const where = s.location ? ` — ${s.location.file}:${s.location.line}` : " — （无位置）";
+      lines.push(`  - ${s.id} [${s.kind}] ${s.title}${where}`);
+    }
+    if (listed > 40) lines.push(`  - … 还有 ${listed - 40} 条`);
+    lines.push("");
+    lines.push("这一轮做三件事，按这个顺序：");
+    lines.push("");
+    lines.push("  1. **补边界** — 每一处从「无认证」跨到「有认证」的地方，以及那个检查**实际读的是什么**。");
+    lines.push("     报告要能回答「这条链为什么在认证前可达」，靠的就是这些条目。");
+    lines.push("  2. **补可疑文件** — 说不清为什么、但一看就很吃重的（也就是这些轮里你读到却没记下来的东西）。");
+    lines.push("  3. **重排** — 你现在比第 1 轮多读了一些。把你认为最可能藏着目标结论的排到前面：");
+    lines.push("     `sec_update <id> priority=3`（越大越前），把被你高估的设回 `priority=0`。");
+    lines.push("");
+    lines.push("**重排是这一轮最重要的产物。** 计划顺序是第 1 轮那个还没读多少代码的你写的；");
+    lines.push(`现在你有 ${listed} 条坐标和一整轮的阅读，改它才是对的。`);
+  } else {
+    lines.push("Now enumerate the ATTACK SURFACE: the places in this project that an attacker can");
+    lines.push("reach, and the places where something dangerous happens.");
+    lines.push("");
+    lines.push("  - **entrypoint** — a route, an RPC method, a CLI verb, a queue consumer, a");
+    lines.push("    scheduled job, a file that gets parsed. Anything reachable from outside.");
+    lines.push("  - **sink** — where something dangerous actually happens: an exec, a query, a");
+    lines.push("    file write, a deserialize, a template render, a path built from input.");
+    lines.push("  - **boundary** — where input crosses from unauthenticated to authenticated, and");
+    lines.push("    what the check actually inspects.");
+    lines.push("  - **file** — a source file worth reading closely even if you cannot yet say why.");
+  }
+  lines.push("");
   // WHAT A ROUND COSTS, IN THE CURRENCY THE RUN STOPS ON.
   //
   // "Aim for 10-30" is a number with no arithmetic behind it, and it invites volume: 25 coordinates
@@ -3629,11 +3777,34 @@ export function renderSecSurfaceBrief(snapshot: TreeSnapshot, objective: string,
     lines.push(`Record each with \`sec_surface\`. **10-20 items is the range that pays.**`);
     if (plateau > 0) {
       lines.push("");
+      // THE NUMBER COMES FROM THIS RUN'S OWN RECORD, not from a constant.
+      //
+      // A constant cannot see the thing that ends the run: items that yield neither a finding nor a guard each
+      // burn one of `plateauWindow` consecutive stalls. So the estimate is derived from how often a round has
+      // actually produced anything so far, and it is LABELLED an estimate — a number invented from four rounds
+      // of noise would be worse than no number.
+      const pace = runPace(snapshot, plateau, snapshot.loop?.stallRounds ?? 0);
+      const stallsLeft = Math.max(0, plateau - pace.stallsUsed);
       lines.push(
-        `**This is not free.** 运行有 ${plateau} 次停滞预算：一条**既出不了发现、也给不出守卫**的条目就吃掉一次，` +
-          "连续 " + plateau + " 条就停。所以列的每一条都要能在**一轮内**被判定为「是」或「否」——",
+        `**This is not free.** 停滞预算 ${plateau} 次（已用 ${pace.stallsUsed}，剩 ${stallsLeft}）：` +
+          `一条**既出不了发现、也给不了守卫**的条目就吃掉一次，连续 ${plateau} 条就停。`,
       );
-      lines.push("写不出判定条件的那条，就不要录入；它一定成为上面那种条目。");
+      if (pace.evaluated >= 4) {
+        lines.push("");
+        lines.push(
+          `**按这个 run 自己的记录：** ${pace.evaluated} 轮里 ${pace.productive} 轮有产出` +
+            `（${Math.round(pace.rate * 100)}%）。` +
+            (pace.affordable === null
+              ? `照这个速率，停滞几乎不会触发 —— 上限是你的耐心，不是预算。`
+              : `按这个命中率，大约再 **${pace.affordable}** 条就会撞上停滞 —— 这就是本轮建议的上限。`),
+        );
+      } else {
+        lines.push("写不出判定条件的那条，就不要录入；它一定成为上面那种条目。");
+      }
+      lines.push("");
+      lines.push(
+        `所以每一条都要能在**一轮内**被判定为「是」或「否」：要么出发现，要么给出守卫位置。`,
+      );
     }
     lines.push("");
     lines.push("**每一条都带上它可以被打开的位置。** " +
@@ -4982,6 +5153,13 @@ export function secRoundBrief(
   const reconRounds = opts.reconRounds ?? 1;
   if (!reconPhaseOver(snapshot, reconRounds)) {
     return withWrapUp(renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds), wrapUp);
+  }
+  // THE ENUMERATION PHASE, on the SAME predicate the loop uses to label the round — `surfaceSections`
+  // counted against `surfaceRounds`. Two sides, one rule: a round labelled `surface` that carried an analyze
+  // brief would be counted by the plateau as something the model never had the chance to do.
+  const surfaceRounds = Math.max(0, opts.surfaceRounds ?? 0);
+  if (surfaceRounds > 0 && surfaceSections(snapshot) < surfaceRounds) {
+    return withWrapUp(renderSecSurfaceBrief(snapshot, objective, round, opts), wrapUp);
   }
   // DEPTH OUTRANKS THE WORK LIST. A finding that came out of a breakthrough is one step from the
   // objective, and finishing it is what converts a lead into a result — so it is deepened before

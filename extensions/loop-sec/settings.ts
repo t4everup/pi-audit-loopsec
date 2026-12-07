@@ -138,6 +138,19 @@ export interface HypothesisSettings {
    */
   reconRounds: number;
   /**
+   * How many rounds the ENUMERATION phase gets before the first analysis round.
+   *
+   * One round is one model turn, and asking it for 20-30 located coordinates in a single turn means each
+   * got a twentieth of the turn's attention — which is exactly how a work list fills with places nobody
+   * really looked at. Spread over two rounds the volume halves per round and the second round can RE-RANK
+   * with what the first one learned, which is the judgement the plan order is supposed to encode.
+   *
+   * 1 gives the phase one round (the spike); 0 DISABLES the phase entirely, which restores the old lazy
+   * enumeration — the run lists only when the work list is empty. Higher values (3) also build a sink
+   * catalogue. Each extra round is a full model turn.
+   */
+  surfaceRounds: number;
+  /**
    * How long a round lock may be held before another process takes it over.
    *
    * A process killed mid-round leaves the lock behind. Without a TTL the run would be blocked forever by
@@ -218,6 +231,7 @@ export const DEFAULT_SETTINGS: HypothesisSettings = {
   // to break. The model can always close early with `pursuitClosed` once it concludes.
   pursuitRounds: 3,
   reconRounds: 2,
+  surfaceRounds: 2,
   lockTtlMs: 1_800_000,
   allowDestructiveProbes: false,
   // zh by default: this extension's operating instructions are Chinese-first,
@@ -572,6 +586,9 @@ function applySettingsObject(o: Record<string, unknown>, settings: HypothesisSet
   // Capped at 5: past that the rounds are re-reading, not understanding, and the plateau
   // no longer protects the run because a re-read can still add a sentence.
   num("reconRounds", 1, 5);
+  // Zero is allowed and means "no phase": the work list is filled lazily, only when it empties — which is
+  // what every run did before the phase existed. Same ceiling reason as reconRounds otherwise.
+  num("surfaceRounds", 0, 4);
   num("lockTtlMs", 10_000, 3_600_000);
 
   return partial;

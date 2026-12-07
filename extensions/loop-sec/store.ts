@@ -1858,6 +1858,7 @@ function normalizeRoundRecord(value: unknown): RoundRecord | null {
     // took the earlier one. The symptom was a depth round still burning a plateau slot,
     // because the flag was never read back.
     ...(o.surfaceWasDigging === true ? { surfaceWasDigging: true } : {}),
+    ...(o.surfacePhase === true ? { surfacePhase: true } : {}),
     ...(typeof o.surfaceCountAtStart === "number" && Number.isFinite(o.surfaceCountAtStart)
       ? { surfaceCountAtStart: Math.max(0, Math.floor(o.surfaceCountAtStart)) }
       : {}),

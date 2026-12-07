@@ -155,6 +155,7 @@ import {
   secRoundBrief,
   updateFinding,
   surfaceProgress,
+  surfaceSections,
   updateSurface,
   writeSecReport,
 } from "./sec.js";
@@ -2049,7 +2050,11 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       // can land between prepare and settle, and in production a round can produce from what it already
       // read — either way the run is not silent, so counting a silence streak against it would be a lie.
       const silentStreak = previous.produced ? 0 : previous.silent ? (current.silentStreak ?? 0) + 1 : 0;
-      const counts = !previous.produced && (!previous.silent || silentStreak > 1);
+      // A SCHEDULED ENUMERATION ROUND IS NOT A STALL. The loop decides these, not the model, and they are
+      // bounded at `surfaceRounds` — counting one would spend plateau budget on the tool's own phase
+      // structure, for a round the model could not have filled if it was still reading.
+      const phaseRound = record.kind === "surface" && record.surfacePhase === true;
+      const counts = !previous.produced && !phaseRound && (!previous.silent || silentStreak > 1);
       current = {
         ...current,
         awaitingRound: null,
@@ -2299,7 +2304,22 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // is the same decision: how many rounds may one item cost on top of the round that found
     // it. `0` disables depth in both modes.
     const digBudget = pursueRoundsOf(projectRoot) || SEC_DIG_BUDGET;
-    const assigned = nextOpenSurface(snapshot, digBudget);
+    // THE RECON AND ENUMERATION PHASES OUTRANK AN ITEM, and both predicates live here so the round LABEL
+    // and the brief cannot disagree (`secRoundBrief` applies the same two).
+    //
+    // THE ENUMERATION PHASE IS MULTI-ROUND ON PURPOSE: one turn asked for 20-30 coordinates gives each of
+    // them a twentieth of the turn's attention, which is how a work list fills with places nobody really
+    // looked at. Spread over `surfaceRounds` the volume halves per round and the second round can RE-RANK
+    // with what the first one learned.
+    const reconRounds = reconRoundsOf(projectRoot);
+    const inReconPhase = !reconPhaseOver(snapshot, reconRounds);
+    const surfaceRounds = surfaceRoundsOf(projectRoot);
+    const inSurfacePhase =
+      !inReconPhase && surfaceRounds > 0 && surfaceSections(snapshot) < surfaceRounds;
+    // AN ENUMERATION ROUND DOES NOT SPEND AN ITEM. `attempts` is what the exhausted rule and the report
+    // read; incrementing it here would make enumerating look like analysing (and a phase round twice would
+    // exhaust an item nobody had looked at yet).
+    const assigned = inSurfacePhase ? null : nextOpenSurface(snapshot, digBudget);
     // A depth round is SPENT ON PREPARE, like a pursue: a crash or a stalled turn must not
     // hand out unlimited rounds on one item.
     const wasDigging = assigned?.status === "digging";
@@ -2340,7 +2360,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // counted as unproductive, and the plateau advanced for work that was done.
     const secKind: RoundKind =
       assigned ? "analyze" : snapshot.secNote === null ? "recon" : "surface";
-    const reconRounds = reconRoundsOf(projectRoot);
+    // (the surface phase already yields `assigned === null`, so the branch above is the phase)
     // THE PURSUIT COMES BEFORE THE PLAN. A finding that is real but GATED — a post-auth RCE on a
     // pre-auth objective, an RCE that needs one more controllable field — is one step from the
     // goal, and closing its gate converts it. Before this the finding's surface item was marked
@@ -2366,7 +2386,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // `reconPhaseOver` predicate, so a round can never get a recon brief with an `analyze` label
     // (or the reverse) — and the plateau counts those two kinds differently. Counted in SECTIONS,
     // so a run that recorded nothing stays in recon instead of enumerating from an empty note.
-    const inReconPhase = !reconPhaseOver(snapshot, reconRounds);
+    // (declared above, before the enumeration phase reads it)
     // A COMBINE ROUND IS SCHEDULED, not left to the model's spare attention. Between depth (a specific
     // finding one hop from the objective) and the plan (the next item's turn) — a pair that reaches
     // further is worth more than another item, and less than finishing the gate you are already inside.
@@ -2391,6 +2411,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       secRoundBrief(snapshot, current.objective, round, {
         digBudget,
         reconRounds,
+        surfaceRounds,
         pursuitBudget,
         pursuitBonusFor: (id: string) => snapshot.findings.find((f) => f.id === id)?.pursuitBonus ?? 0,
         probesAllowed,
@@ -2500,6 +2521,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       surfaceCountAtStart: snapshot.surfaces.length,
       surfaceExaminedAtStart: progress.examined,
       ...(wasDigging ? { surfaceWasDigging: true } : {}),
+      ...(inSurfacePhase ? { surfacePhase: true } : {}),
       summary,
     } as RoundRecord;
     if (!appendSecEvent(projectRoot, { type: "round_detail", at, record })) {
@@ -2570,6 +2592,20 @@ export function pursuitRoundsOf(projectRoot: string): number {
  * Falls back to 1 on a read failure, not 2: the setting widens the phase, and a settings file
  * that cannot be read must not silently spend extra rounds.
  */
+/**
+ * How many ENUMERATION rounds the surface phase gets.
+ *
+ * Falls back to 1 on a read failure, like `reconRoundsOf` and for the same reason: a settings file that
+ * cannot be read must not silently spend extra rounds.
+ */
+export function surfaceRoundsOf(projectRoot: string): number {
+  try {
+    return loadSettings(projectRoot).settings.surfaceRounds;
+  } catch {
+    return 1;
+  }
+}
+
 export function reconRoundsOf(projectRoot: string): number {
   try {
     return loadSettings(projectRoot).settings.reconRounds;

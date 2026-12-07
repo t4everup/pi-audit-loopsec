@@ -117,6 +117,8 @@ import {
   validateFinding,
   validateSurface,
   writeSecReport,
+  runPace,
+  surfaceSections,
 } from "../extensions/loop-sec/sec.ts";
 import { adoptableAssets, loadProjectAssets, projectAssetsPath, projectStamp, stampFresh } from "../extensions/loop-sec/assets.ts";
 
@@ -160,10 +162,10 @@ const NOTE = [
 ].join("\n\n");
 
 function startSec(cwd: string, objective = "挖掘认证前rce漏洞", plateauWindow = 99, reconRounds = 1, focus?: string[]) {
-  // PINNED to one recon round in the fixture: the tests that use this are about the surface and
-  // analyze rounds, and the recon phase is now more than one round by DEFAULT (see
-  // HypothesisSettings.reconRounds). The multi-round phase has its own tests, which pass 2+.
-  saveSettings(cwd, { reconRounds });
+  // PINNED to one recon AND one enumeration round in the fixture: the tests that use this are about the
+  // surface and analyze rounds, and BOTH phases are more than one round by DEFAULT (see
+  // HypothesisSettings.reconRounds / surfaceRounds). The multi-round phases have their own tests.
+  saveSettings(cwd, { reconRounds, surfaceRounds: 0 });
   const result = startLoop(cwd, loadSec(cwd).snapshot, {
     kind: "sec",
     objective,
@@ -570,7 +572,7 @@ test("a project can FORBID probes, and the refusal names the setting that forbid
   // effects has to be able to say "not here", and the refusal has to say which line said so.
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1 });
   if (!f.ok) return assert.fail("the finding must record");
   assert.equal(loadSettings(cwd).settings.allowCommandProbes, false, "the project forbade it");
@@ -583,7 +585,7 @@ test("a project can FORBID probes, and the refusal names the setting that forbid
 test("a run that matches the stated expectation is recorded as CONFIRMED", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1 });
   if (!f.ok) return assert.fail("the finding must record");
   const r = verifyFinding(cwd, f.value.id, { command: "echo HELLO", expect: "prints HELLO", expectOutput: "HELLO" });
@@ -600,7 +602,7 @@ test("a run that matches the stated expectation is recorded as CONFIRMED", () =>
 test("a run that does NOT match the expectation is recorded as a DISCONFIRMATION", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1 });
   if (!f.ok) return assert.fail("the finding must record");
   const r = verifyFinding(cwd, f.value.id, { command: "echo AAAA", expect: "should print BBBB", expectOutput: "BBBB" });
@@ -614,7 +616,7 @@ test("a run that does NOT match the expectation is recorded as a DISCONFIRMATION
 test("a hung command is KILLED by the time budget and not confirmed", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true, commandTimeoutMs: 700 });
+  saveSettings(cwd, { allowCommandProbes: true, commandTimeoutMs: 700, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1 });
   if (!f.ok) return assert.fail("the finding must record");
   const r = verifyFinding(cwd, f.value.id, { command: "node -e \"setTimeout(() => {}, 60000)\"", expect: "would hang" });
@@ -627,7 +629,7 @@ test("a hung command is KILLED by the time budget and not confirmed", () => {
 test("verify without an expectation is REFUSED — the verdict has to be judged against something", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1 });
   if (!f.ok) return assert.fail("the finding must record");
   const r = verifyFinding(cwd, f.value.id, { command: "echo x", expect: "   " });
@@ -643,7 +645,7 @@ test("a verification verdict is RECOMPUTED from the run, so a tampered one canno
   // itself, not from being invented.
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1 });
   if (!f.ok) return assert.fail("the finding must record");
   verifyFinding(cwd, f.value.id, { command: "echo AAAA", expect: "prints BBBB", expectOutput: "BBBB" });
@@ -708,7 +710,7 @@ test("FOUND SO FAR is bounded at TWELVE and says how many it hid", () => {
 test("the report shows the run, the expectation and the verdict, and counts them in the summary", () => {
   const cwd = seeded();
   withSurface(cwd, 1);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const ran = recordFinding(cwd, { title: "认证前命令执行", category: "rce", file: "src/a.c", line: 1, severity: "high" });
   if (!ran.ok) return assert.fail("the finding must record");
   const unrun = recordFinding(cwd, { title: "仅静态追踪的发现", category: "sqli", file: "src/b.c", line: 2, severity: "medium" });
@@ -851,7 +853,7 @@ test("a HIGH finding nobody ran is a depth target — but only when probes are A
   assert.equal(nextPursuit(loadSec(cwd).snapshot, 3, false), null);
 
   // And once it HAS been run, the reason is gone.
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   verifyFinding(cwd, "F-0001", { command: "echo ok", expect: "prints ok", expectOutput: "ok" });
   assert.deepEqual(depthReasons(loadSec(cwd).snapshot.findings[0]!, true), [], "a run finding is no longer 'unproven'");
 });
@@ -864,7 +866,7 @@ test("an ordinary HIGH finding with no gate, no deepen flag and probes off is NO
   // one — which is why this test says so instead of relying on the default.
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, { title: "plain high", category: "rce", severity: "high", file: "d.py", line: 4, evidence: "e" });
@@ -876,7 +878,7 @@ test("an ordinary HIGH finding with no gate, no deepen flag and probes off is NO
 test("the depth budget is per finding, and exhausting it returns the loop to the plan", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 2 });
+  saveSettings(cwd, { pursuitRounds: 2, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, { title: "deep one", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", deepen: true });
@@ -1027,7 +1029,7 @@ test("the report prints the implicit gate too, so a post-auth near miss is visib
 test("the pursuit budget is spent on prepare and then the loop returns to the plan", () => {
   const cwd = seeded();
   startSec(cwd, "挖掘认证前rce漏洞", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 2 });
+  saveSettings(cwd, { pursuitRounds: 2, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "a.py", line: 1 });
   recordSurface(cwd, { title: "S2", kind: "entrypoint", file: "b.py", line: 2 });
@@ -1055,7 +1057,7 @@ test("the pursuit budget is spent on prepare and then the loop returns to the pl
 test("opening the gate stops the pursuit — an empty blocker list MEANS the gate is open", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 3 });
+  saveSettings(cwd, { pursuitRounds: 3, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordFinding(cwd, {
     title: "gated rce", category: "rce", severity: "high", file: "a.py", line: 9, evidence: "e",
@@ -1073,7 +1075,7 @@ test("opening the gate stops the pursuit — an empty blocker list MEANS the gat
 test("closing the pursuit with a reason stops it, and the reason is recorded", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 3 });
+  saveSettings(cwd, { pursuitRounds: 3, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordFinding(cwd, {
     title: "gated rce", category: "rce", severity: "high", file: "a.py", line: 9, evidence: "e",
@@ -1087,7 +1089,7 @@ test("closing the pursuit with a reason stops it, and the reason is recorded", (
 test("only HIGH-or-worse RATED findings are pursued — the budget is the expensive kind of round", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 2 });
+  saveSettings(cwd, { pursuitRounds: 2, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   // medium → not pursued
   recordFinding(cwd, { title: "medium gated", category: "rce", severity: "medium", file: "a.py", line: 1, evidence: "e", blockers: ["需要会话"] });
@@ -1106,7 +1108,7 @@ test("only HIGH-or-worse RATED findings are pursued — the budget is the expens
 test("pursuitRounds=0 switches the mechanism off entirely", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 0 });
+  saveSettings(cwd, { pursuitRounds: 0, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "a.py", line: 1 });
   recordFinding(cwd, {
@@ -1121,7 +1123,7 @@ test("pursuitRounds=0 switches the mechanism off entirely", () => {
 test("a pursuit round is PROGRESS when the gate is refined — and not when nothing changed", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 3 });
+  saveSettings(cwd, { pursuitRounds: 3, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordFinding(cwd, {
     title: "gated rce", category: "rce", severity: "high", file: "a.py", line: 9, evidence: "e",
@@ -1154,7 +1156,7 @@ test("a pursuit round is PROGRESS when the gate is refined — and not when noth
 test("closing the pursuit in a round is progress even with no new finding", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 3 });
+  saveSettings(cwd, { pursuitRounds: 3, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordFinding(cwd, {
     title: "gated rce", category: "rce", severity: "high", file: "a.py", line: 9, evidence: "e",
@@ -1187,7 +1189,7 @@ test("a blocker list is validated: blank entries refused, and more than six is n
 test("the report shows the gate and the pursuit outcome, and counts the near misses", () => {
   const cwd = seeded();
   withSurface(cwd, 1);
-  saveSettings(cwd, { pursuitRounds: 2 });
+  saveSettings(cwd, { pursuitRounds: 2, surfaceRounds: 0 });
   const f = recordFinding(cwd, {
     title: "认证后可 RCE", category: "rce", severity: "high", file: "src/a.c", line: 42, evidence: "e",
     preAuth: false, blockers: ["需要一个有效的已认证会话"],
@@ -1296,11 +1298,11 @@ test("the report defaults to Chinese and follows reportLanguage when set", () =>
   assert.match(en, /## Summary/);
 
   // writeSecReport reads the setting itself, so a caller cannot forget it.
-  saveSettings(cwd, { reportLanguage: "en" });
+  saveSettings(cwd, { reportLanguage: "en", surfaceRounds: 0 });
   const written = writeSecReport(cwd, loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop);
   assert.equal(written.ok, true, written.ok ? "" : written.errors.join("; "));
   assert.match(fs.readFileSync(secReportPath(cwd), "utf-8"), /## READ THIS FIRST/);
-  saveSettings(cwd, { reportLanguage: "zh" });
+  saveSettings(cwd, { reportLanguage: "zh", surfaceRounds: 0 });
   writeSecReport(cwd, loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop);
   assert.match(fs.readFileSync(secReportPath(cwd), "utf-8"), /## 先读这一段/);
 });
@@ -1368,7 +1370,7 @@ test("every SecFinding field survives being written and read back", () => {
   // times in this file. So the round trip is asserted for `verification` too, and its verdict
   // is asserted to be REPRODUCIBLE from what was stored.
   assert.equal(back.verification, undefined, "silence stays silence");
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   verifyFinding(cwd, back.id, { command: "echo MARKER-OK", expect: "prints MARKER-OK", expectOutput: "MARKER-OK" });
   const after = loadSec(cwd).snapshot.findings[0]!.verification!;
   assert.equal(after.command, "echo MARKER-OK");
@@ -2182,10 +2184,10 @@ test("writeSecReport reads the setting itself, so a caller cannot forget it", ()
   const cwd = seeded();
   withSurface(cwd, 1);
   recordFinding(cwd, { title: "x", category: "rce", file: "src/a.c", line: 1, evidence: "system(cmd);" });
-  saveSettings(cwd, { fenceLanguage: "python" });
+  saveSettings(cwd, { fenceLanguage: "python", surfaceRounds: 0 });
   assert.equal(writeSecReport(cwd, loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop).ok, true);
   assert.match(fs.readFileSync(secReportPath(cwd), "utf-8"), /^```python$/m);
-  saveSettings(cwd, { fenceLanguage: "c" });
+  saveSettings(cwd, { fenceLanguage: "c", surfaceRounds: 0 });
   writeSecReport(cwd, loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop);
   assert.match(fs.readFileSync(secReportPath(cwd), "utf-8"), /^```c$/m);
 });
@@ -2193,7 +2195,7 @@ test("writeSecReport reads the setting itself, so a caller cannot forget it", ()
 test("the setting refuses a value that is not a language tag", () => {
   const cwd = seeded();
   // A tag is a token. Free text would end up on the fence line and break the block.
-  const result = saveSettings(cwd, { fenceLanguage: "c; rm -rf /" as never });
+  const result = saveSettings(cwd, { fenceLanguage: "c; rm -rf /" as never, surfaceRounds: 0 });
   const loaded = loadSettings(cwd).settings.fenceLanguage;
   assert.equal(loaded, "c", `the bad value must not have landed; got ${JSON.stringify(loaded)}`);
   void result;
@@ -2700,7 +2702,7 @@ test("the depth reflex has a GLOBAL bound: three in a row, then breadth goes fir
   // stop it, because a depth round that produces anything resets the stall counter.
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 9 });
+  saveSettings(cwd, { pursuitRounds: 9, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   for (let i = 0; i < 8; i++) {
     recordSurface(cwd, { title: `S${i}`, kind: "sink", file: `s${i}.py`, line: i + 1 });
@@ -2732,7 +2734,7 @@ test("the ratio cap holds the reflex even when no run of three happened", () => 
   // Alternating depth/analyze never trips the consecutive limit, so the RATIO has to catch it.
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 99 });
+  saveSettings(cwd, { pursuitRounds: 99, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   for (let i = 0; i < 20; i++) recordSurface(cwd, { title: `S${i}`, kind: "sink", file: `s${i}.py`, line: i + 1 });
   for (let i = 0; i < 9; i++) {
@@ -2760,7 +2762,7 @@ test("the ratio cap holds the reflex even when no run of three happened", () => 
 test("a depth target blocked by the cap is QUEUED, not dropped — and the brief says so", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 9 });
+  saveSettings(cwd, { pursuitRounds: 9, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, { title: "deep", category: "rce", severity: "high", file: "f.py", line: 1, evidence: "e", deepen: true });
@@ -3089,7 +3091,7 @@ test("a deep run inherits its parent's settings and overrides only what it sets"
   // a setting nobody changed and nobody could see.
   const cwd = seeded();
   withSweepFinding(cwd);
-  saveSettings(cwd, { allowCommandProbes: true, pursuitRounds: 4 });
+  saveSettings(cwd, { allowCommandProbes: true, pursuitRounds: 4, surfaceRounds: 0 });
   startDeepRun(cwd, "F-0001");
   const deepRun = listRuns(cwd).find((r) => r.deepOf === "F-0001")!;
   const deepSettings = path.join(cwd, ".pi-loopsec", deepRun.dir, "settings.json");
@@ -3994,7 +3996,7 @@ test("a round that PRODUCES resets the silent streak", () => {
 test("pauseOnSilentRounds=0 turns the pause off — the plateau is then the only stopper", () => {
   const cwd = seeded();
   startSec(cwd, "x", 2, 1);
-  saveSettings(cwd, { pauseOnSilentRounds: 0 });
+  saveSettings(cwd, { pauseOnSilentRounds: 0, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   let last = "";
@@ -4399,7 +4401,7 @@ test("read-only probes still pass the guard — the check is about verbs, not wo
 test("allowDestructiveProbes=true is the explicit way through", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowDestructiveProbes: true });
+  saveSettings(cwd, { allowDestructiveProbes: true, surfaceRounds: 0 });
   assert.equal(loadSettings(cwd).settings.allowDestructiveProbes, true);
   // The guard no longer fires; the command itself is then up to the timeout, which is not this test.
   assert.equal(looksDestructive("mysql -e 'drop table t'"), true, "still destructive — it is now permitted");
@@ -4687,7 +4689,7 @@ test("a GRANTED finding is exempt from the depth ratio — the grant is the poin
   // hand back with one hand what the grant gave with the other.
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { pursuitRounds: 3 });
+  saveSettings(cwd, { pursuitRounds: 3, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, {
@@ -4739,7 +4741,7 @@ test("the combine round is SCHEDULED, with the full findings list and what each 
   startSec(cwd, "挖掘认证前rce", 99, 1);
   // Probes off: an unproven HIGH finding is a PURSUIT target, and pursuit outranks combine by design
   // (finishing a gate you are inside beats looking for a pair). This test is about the combine slot.
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, {
@@ -4761,7 +4763,7 @@ test("the combine round is SCHEDULED, with the full findings list and what each 
 test("the combine round does not run every round — a cooldown keeps the plan moving", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   for (let i = 0; i < 6; i++) recordSurface(cwd, { title: `S${i}`, kind: "sink", file: `s${i}.py`, line: i + 1 });
   recordFinding(cwd, { title: "a", category: "ssrf", severity: "high", file: "a.py", line: 1, evidence: "e" });
@@ -4782,7 +4784,7 @@ test("the combine round does not run every round — a cooldown keeps the plan m
 test("a combine round that records a chain is productive; one that records nothing is not", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, { title: "a", category: "ssrf", severity: "high", file: "a.py", line: 1, evidence: "e" });
@@ -4799,7 +4801,7 @@ test("a combine round that records a chain is productive; one that records nothi
   // A combine pass that records a conclusion IS a result — even when it concludes "no pair".
   const cwd2 = seeded();
   startSec(cwd2, "x", 99, 1);
-  saveSettings(cwd2, { allowCommandProbes: false });
+  saveSettings(cwd2, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd2, NOTE);
   recordSurface(cwd2, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd2, { title: "a", category: "ssrf", severity: "high", file: "a.py", line: 1, evidence: "e" });
@@ -4830,7 +4832,7 @@ test("the coverage walk is MEMOISED between rounds, and the figure says which ro
   // for a number that goes only into the report.
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { coverageEveryRounds: 5 });
+  saveSettings(cwd, { coverageEveryRounds: 5, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "cited", kind: "file", file: "src/a.c", line: 1 });
   fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
@@ -4855,7 +4857,7 @@ test("the coverage walk is MEMOISED between rounds, and the figure says which ro
 test("coverageEveryRounds=1 measures every round — the old behaviour, still available", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { coverageEveryRounds: 1 });
+  saveSettings(cwd, { coverageEveryRounds: 1, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "cited", kind: "file", file: "src/a.c", line: 1 });
   fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
@@ -4879,7 +4881,7 @@ test("a TIMEOUT is INCONCLUSIVE, not a disconfirmation", () => {
   // then said a vulnerability did not hold on the strength of a run that never completed.
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true, commandTimeoutMs: 1_000 });
+  saveSettings(cwd, { allowCommandProbes: true, commandTimeoutMs: 1_000, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "慢接口", category: "ssrf", severity: "high", file: "a.py", line: 1, evidence: "e" });
   if (!f.ok) return assert.fail("must record");
   const r = verifyFinding(cwd, f.value.id, {
@@ -4901,7 +4903,7 @@ test("a TIMEOUT is INCONCLUSIVE, not a disconfirmation", () => {
 test("a precondition that did NOT hold makes the run inconclusive, whatever the exit code", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "需要会话的洞", category: "auth-bypass", severity: "high", file: "a.py", line: 1, evidence: "e" });
   if (!f.ok) return assert.fail("must record");
   const r = verifyFinding(cwd, f.value.id, {
@@ -4922,7 +4924,7 @@ test("a precondition that did NOT hold makes the run inconclusive, whatever the 
 test("a run that finishes and contradicts the expectation is DISCONFIRMED", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const f = recordFinding(cwd, { title: "x", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e" });
   if (!f.ok) return assert.fail("must record");
   verifyFinding(cwd, f.value.id, { command: "echo nope", expect: "prints the payload", expectOutput: "PAYLOAD" });
@@ -4964,7 +4966,7 @@ test("the verdict is RECOMPUTED from the run, so a tampered one cannot claim a t
 test("the three verdicts are distinguishable in the report", () => {
   const cwd = seeded();
   startSec(cwd);
-  saveSettings(cwd, { allowCommandProbes: true });
+  saveSettings(cwd, { allowCommandProbes: true, surfaceRounds: 0 });
   const a = recordFinding(cwd, { title: "repro", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e" });
   const b = recordFinding(cwd, { title: "disconf", category: "rce", severity: "high", file: "b.py", line: 2, evidence: "e" });
   const c = recordFinding(cwd, { title: "inconc", category: "rce", severity: "high", file: "c.py", line: 3, evidence: "e" });
@@ -5043,7 +5045,7 @@ test("a COMBINE round with NOTHING open does not crash — that is when it is sc
   // it — so the kind fell through to the analyze lines, which dereference the assigned item.
   const cwd = seeded();
   startSec(cwd, "挖掘认证前rce", 99, 1);
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   recordFinding(cwd, { title: "a", category: "ssrf", severity: "high", file: "a.py", line: 1, evidence: "e" });
@@ -5061,7 +5063,7 @@ test("a COMBINE round with NOTHING open does not crash — that is when it is sc
 test("an empty work list with NO combine due falls back to surface, also without crashing", () => {
   const cwd = seeded();
   startSec(cwd, "x", 99, 1);
-  saveSettings(cwd, { allowCommandProbes: false });
+  saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
   clearSurface(cwd, "S-0001", "check_auth 在 s.py:1 之前执行，这条路径不在公开路由表里", { file: "s.py", line: 1 });
@@ -5138,7 +5140,7 @@ function sweepStates(): Array<{ name: string; setup: (cwd: string) => void }> {
           states.push({
             name: `recon=${recon} surfaces=${surfaces}(${surfaceState}) findings=${findings}`,
             setup: (cwd) => {
-              saveSettings(cwd, { reconRounds: 2, allowCommandProbes: false, coverageEveryRounds: 100 });
+              saveSettings(cwd, { reconRounds: 2, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
               startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
               for (let i = 0; i < recon; i++) submitSecRecon(cwd, `${NOTE}\n\nsection ${i}`);
               const ids: string[] = [];
@@ -5208,7 +5210,7 @@ test("a DEEP run survives the same sweep, with no sub-questions and with them al
     for (const answered of [false, true]) {
       const cwd = seeded();
       try {
-        saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+        saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, surfaceRounds: 0 });
         startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
         submitSecRecon(cwd, NOTE);
         recordFinding(cwd, { title: "gated", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e", preAuth: false });
@@ -5676,7 +5678,7 @@ test("the brief's first line and the summary's first line agree, for every kind 
       kind: "pursue",
       setup: (cwd) => {
         startSec(cwd, "x", 99, 1);
-        saveSettings(cwd, { allowCommandProbes: false });
+        saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
         submitSecRecon(cwd, NOTE);
         recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
         recordFinding(cwd, {
@@ -5688,7 +5690,7 @@ test("the brief's first line and the summary's first line agree, for every kind 
       kind: "combine",
       setup: (cwd) => {
         startSec(cwd, "x", 99, 1);
-        saveSettings(cwd, { allowCommandProbes: false });
+        saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
         submitSecRecon(cwd, NOTE);
         recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
         clearSurface(cwd, "S-0001", "守卫在 s.py:1 之前执行，这条路径不在公开路由表里", { file: "s.py", line: 1 });
@@ -5700,7 +5702,7 @@ test("the brief's first line and the summary's first line agree, for every kind 
       kind: "analyze",
       setup: (cwd) => {
         startSec(cwd, "x", 99, 1);
-        saveSettings(cwd, { allowCommandProbes: false });
+        saveSettings(cwd, { allowCommandProbes: false, surfaceRounds: 0 });
         submitSecRecon(cwd, NOTE);
         recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
       },
@@ -5712,7 +5714,7 @@ test("the brief's first line and the summary's first line agree, for every kind 
     const cwd = seeded();
     try {
       if (c.goalRun) {
-        saveSettings(cwd, { reconRounds: 1 });
+        saveSettings(cwd, { reconRounds: 1, surfaceRounds: 0 });
         startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, goals: [] });
       } else {
         c.setup(cwd);
@@ -5741,7 +5743,7 @@ test("the brief's first line and the summary's first line agree, for every kind 
 // =================================================================
 
 function goalRun(cwd: string): void {
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+  saveSettings(cwd, { reconRounds: 1, surfaceRounds: 0, allowCommandProbes: false });
   const started = startLoop(cwd, loadSec(cwd).snapshot, {
     kind: "sec", objective: "认证前 0click RCE", plateauWindow: 99, goals: [],
   });
@@ -5790,7 +5792,7 @@ test("a goal run stopped by the PLATEAU reports what it did not reach", () => {
   // A plateau stop is a FAILURE to reach the goals, not an ending — the difference between "an audit that
   // finished" and "an audit that ran out of road".
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 2, goals: [] });
   tickLoop(cwd, loadSec(cwd).snapshot);
   recordGoal(cwd, { text: "找到一条从无认证入口到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
@@ -5899,7 +5901,7 @@ test("goals and constraints survive the log round trip", () => {
 
 test("the round BEFORE the plateau says so, and names the two things that still count", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
@@ -5916,7 +5918,7 @@ test("the round BEFORE the plateau says so, and names the two things that still 
 
   // And it says what it is warning about, plus the two things that still count.
   const cwd2 = seeded();
-  saveSettings(cwd2, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd2, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd2, loadSec(cwd2).snapshot, { kind: "sec", objective: "x", plateauWindow: 2 });
   submitSecRecon(cwd2, NOTE);
   recordSurface(cwd2, { title: "S1", kind: "sink", file: "s.py", line: 1 });
@@ -5932,7 +5934,7 @@ test("the round BEFORE the plateau says so, and names the two things that still 
 
 test("the LAST round under a round cap gets the wrap-up even with a healthy stall counter", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, maxRounds: 2 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "S1", kind: "sink", file: "s.py", line: 1 });
@@ -5946,7 +5948,7 @@ test("the LAST round under a round cap gets the wrap-up even with a healthy stal
 
 test("a goal run that keeps NOT declaring is told, instead of burning rounds silently", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, goals: [] });
   tickLoop(cwd, loadSec(cwd).snapshot); // declaration round, nothing declared
   modelActed();
@@ -5958,7 +5960,7 @@ test("a goal run that keeps NOT declaring is told, instead of burning rounds sil
 
 test("a goal run that NEVER declares stops on the plateau with a reason that does not pretend", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 2, goals: [] });
   let last: { action: string; reason: string } | null = null;
   for (let i = 0; i < 8; i++) {
@@ -6137,7 +6139,7 @@ test("a goal run that PRODUCES every round but never converts stops on the GOAL-
   const cwd = seeded();
   // plateauWindow 4 puts the distance limit at max(12, 8) = 12 rounds; every round below is productive, so the
   // production plateau (4) can never be what fires.
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, surfaceRounds: 0 });
   assert.equal(
     startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "认证前 0click RCE", plateauWindow: 4, goals: [] }).ok,
     true,
@@ -6518,7 +6520,7 @@ test("the depth axes go out ONCE per item, not verbatim every round", () => {
   // was the same two axis blocks, re-sent unchanged on every round on that item. The most valuable text in
   // the brief was the least read, because nothing about it ever changed.
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "POST /save", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli", "ssrf"] });
@@ -6538,7 +6540,7 @@ test("the depth axes go out ONCE per item, not verbatim every round", () => {
 
 test("a DIFFERENT item gets its own full stack — the digest is per item, not per run", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli"] });
@@ -6613,7 +6615,7 @@ test("an item with NO class gets the generic axes, and is told what that costs",
   // Before this the categories loop simply emitted nothing, so a class-less item was analysed with no
   // axes at all — indistinguishable from "this item has no depth to it".
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
   submitSecRecon(cwd, NOTE);
   const r = recordSurface(cwd, { title: "POST /noclass", kind: "entrypoint", file: "a.py", line: 3 });
@@ -6628,7 +6630,7 @@ test("an item with NO class gets the generic axes, and is told what that costs",
 
 test("an UNLOCATED item's brief says so, so the round is not silently spent finding it", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "the config parser looks load-bearing", kind: "other" });
@@ -6640,7 +6642,7 @@ test("an UNLOCATED item's brief says so, so the round is not silently spent find
 
 test("the SURFACE brief does the arithmetic instead of naming a number with no basis", () => {
   const cwd = seeded();
-  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   // plateauWindow 6: the brief must state the cost in THAT currency.
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 6 });
   tickLoop(cwd, loadSec(cwd).snapshot); // recon 1/1
@@ -6648,8 +6650,8 @@ test("the SURFACE brief does the arithmetic instead of naming a number with no b
   const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
   assert.match(brief, /ROUND 2 — SURFACE/, "the round this test is about");
   assert.match(brief, /10-20 items is the range that pays/, "the range came down, and says why it is a range");
-  assert.match(brief, /6 次停滞预算/, "the plateau is named as the budget it is");
-  assert.match(brief, /既出不了发现、也给不出守卫/, "and a dud item is defined in exactly those terms");
+  assert.match(brief, /停滞预算 6 次（已用 0，剩 6）/, "the plateau is named as the budget it is, with what is left of it");
+  assert.match(brief, /既出不了发现、也给不了守卫/, "and a dud item is defined in exactly those terms");
   assert.match(brief, /必须给 `file` \+ `line`/, "with the coordinate rule stated where the listing happens");
   assert.match(brief, /排在所有已定位条目之后/, "and the graded fallback for a vaguer claim");
 });
@@ -6664,4 +6666,92 @@ test("the report counts UNLOCATED items — otherwise a hunch is invisible in th
   assert.equal(p.unlocated, 1, "the hunch, and only the hunch");
   const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
   assert.match(report, /未定位（排在最后，可能轮不到）/);
+});
+
+
+
+// =================================================================
+// The ENUMERATION PHASE: two rounds, different jobs, and a pace
+// =================================================================
+
+test("the enumeration phase spans N rounds BEFORE any analysis, and each round has its own job", () => {
+  // One turn asked for 20-30 located coordinates gives each a twentieth of the turn's attention — which is
+  // how a work list fills with places nobody really looked at. Split, round 1 reads the spine and round 2
+  // fills the gaps and RE-RANKS with what round 1 learned.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 2 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  tickLoop(cwd, loadSec(cwd).snapshot); // recon
+  submitSecRecon(cwd, NOTE);
+
+  const r1 = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.match(r1.brief!.split("\n")[0]!, /SURFACE 1\/2/);
+  assert.match(r1.brief!, /这一轮只列「骨架」/, "round 1 asks for the chain, not for every suspicious file");
+  assert.match(r1.brief!, /不要在这一轮列「可能有问题的文件」/, "and says what NOT to do, which is why it fits in a turn");
+  // Items exist, and the next round is STILL enumeration — that is the whole point.
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  modelActed();
+  const r2 = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.match(r2.brief!.split("\n")[0]!, /SURFACE 2\/2/, "an existing list does not end the phase");
+  assert.match(r2.brief!, /S-0001 \[entrypoint\] POST \/a/, "round 2 sees what round 1 produced");
+  assert.match(r2.brief!, /重排是这一轮最重要的产物/, "and re-ranking is named as its main product");
+  assert.match(r2.brief!, /sec_update <id> priority=3/);
+  // Round 3 analyses.
+  modelActed();
+  assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /ANALYZE S-0001/);
+});
+
+test("surfaceRounds=0 disables the phase, which is what every run did before it existed", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /ANALYZE/, "no phase round at all");
+});
+
+test("an enumeration round does NOT spend an item's attempts, and does not count as a stall", () => {
+  // `attempts` is what the exhausted rule and the report read. Incrementing it on an enumeration round would
+  // make enumerating look like analysing, and two phase rounds would exhaust an item nobody had looked at.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 2 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3 });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  tickLoop(cwd, loadSec(cwd).snapshot); // surface 1/2
+  // A phase round that adds nothing must not eat plateau budget: the loop scheduled it.
+  tickLoop(cwd, loadSec(cwd).snapshot); // surface 2/2, nothing added
+  const loop = loadSec(cwd).snapshot.loop!;
+  assert.equal(loop.stallRounds, 0, "a scheduled enumeration round is not a stall");
+  assert.equal(loadSec(cwd).snapshot.surfaces[0]!.attempts ?? 0, 0, "and no item was charged for it");
+});
+
+test("the pace estimate comes from the run's OWN records, and is withheld until there are enough", () => {
+  const cwd = seeded();
+  startSec(cwd, "x", 99);
+  // No history: nothing is invented from noise.
+  const fresh = runPace(loadSec(cwd).snapshot, 8, 0);
+  assert.equal(fresh.evaluated, 0);
+  assert.equal(fresh.affordable, null, "a number invented from nothing is worse than no number");
+  // Every round productive -> the plateau will not fire, and the estimate says so rather than printing 8.
+  const loop = loadSec(cwd).snapshot.loop!;
+  assert.ok(loop);
+  const fake = { ...loadSec(cwd).snapshot };
+  const mk = (n: number, produced: boolean) => ({
+    round: n, at: new Date(Date.now() + n * 1000).toISOString(), kind: "analyze" as const,
+    findingCountAtStart: produced ? n : 0, surfaceCountAtStart: 0, observationCountAtStart: 0,
+    surfaceExaminedAtStart: 0,
+  });
+  fake.roundRecords = [1, 2, 3, 4, 5].map((n) => mk(n, true)) as never;
+  const always = runPace(fake, 8, 0);
+  assert.equal(always.evaluated, 4);
+  assert.equal(always.affordable, null, "100% productive means the plateau never fires");
+  // Half productive -> about twice the window.
+  fake.roundRecords = [1, 2, 3, 4, 5].map((n) => mk(n, n % 2 === 1)) as never;
+  const half = runPace(fake, 8, 0);
+  assert.equal(half.evaluated, 4);
+  assert.equal(half.productive, 2);
+  assert.equal(half.affordable, 16, "8 / (1 - 0.5)");
 });

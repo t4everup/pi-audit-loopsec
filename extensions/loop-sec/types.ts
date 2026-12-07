@@ -1651,6 +1651,14 @@ export interface RoundRecord {
    * eight careful rounds in a row stop the run while it is working.
    */
   surfaceExaminedAtStart?: number;
+  /**
+   * Was this a SCHEDULED enumeration round (one of the surface phase's)?
+   *
+   * The loop decides these, not the model, and they are bounded at `surfaceRounds`. Counting one as a
+   * stall would spend the run's plateau budget on the tool's own phase structure — a round the model could
+   * not have avoided producing nothing in if it was still reading.
+   */
+  surfacePhase?: boolean;
   /** The human-readable round summary, persisted so the ledger can be rebuilt. */
   summary: string[];
 }
