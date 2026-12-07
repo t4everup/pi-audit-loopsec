@@ -2314,8 +2314,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const reconRounds = reconRoundsOf(projectRoot);
     const inReconPhase = !reconPhaseOver(snapshot, reconRounds);
     const surfaceRounds = surfaceRoundsOf(projectRoot);
+    // A DEEP RUN HAS NO ENUMERATION PHASE, for the same reason it has no recon phase: it was opened FROM a
+    // finding, so the project is mapped enough to name a target — and its enumeration is of SUB-QUESTIONS,
+    // which `renderSecDeepQuestionBrief` already does one round at a time. Measured before this guard: a deep
+    // run's first two rounds were labelled `SURFACE 1/2` and carried the sweep's entrypoint/sink instruction.
     const inSurfacePhase =
-      !inReconPhase && surfaceRounds > 0 && surfaceSections(snapshot) < surfaceRounds;
+      !inReconPhase && !snapshot.loop?.deep && surfaceRounds > 0 && surfaceSections(snapshot) < surfaceRounds;
     // AN ENUMERATION ROUND DOES NOT SPEND AN ITEM. `attempts` is what the exhausted rule and the report
     // read; incrementing it here would make enumerating look like analysing (and a phase round twice would
     // exhaust an item nobody had looked at yet).

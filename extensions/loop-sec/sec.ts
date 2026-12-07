@@ -2768,7 +2768,11 @@ export function surfaceProgress(snapshot: TreeSnapshot): SurfaceProgress {
     classesTotal,
     classesCleared,
     partiallyCleared,
-    unlocated: snapshot.surfaces.filter((s) => (s.status === "open" || s.status === "digging") && !s.location).length,
+    // NOT for a deep run: its items are sub-questions, and a question with a line would already be an answer —
+    // counting them as "unlocated" would report the design as a defect.
+    unlocated: snapshot.loop?.deep
+      ? 0
+      : snapshot.surfaces.filter((s) => (s.status === "open" || s.status === "digging") && !s.location).length,
     attempted: snapshot.surfaces.filter((s) => (s.attempts ?? 0) > 0).length,
   };
 }
@@ -2881,11 +2885,14 @@ function secRunRounds(snapshot: TreeSnapshot): RoundRecord[] {
 export function surfaceSections(snapshot: TreeSnapshot): number {
   let n = 0;
   for (const r of secRunRounds(snapshot)) {
+    // THE PHASE ENDS WHEN ANALYSIS BEGAN — not at the first round that is not a surface round.
+    //
+    // The first version broke on ANY other kind, and that was a livelock: a pursue (or combine, or coverage)
+    // round landing before the first enumeration round stopped the count at 0 for the REST OF THE RUN, so the
+    // phase never completed and the run enumerated until its round cap without ever analysing an item.
+    // Measured: records `recon,pursue,surface,surface,surface,…` with `sections` stuck at 0.
+    if (r.kind === "analyze" || r.kind === "dig") break;
     if (r.kind === "surface") n += 1;
-    // The declaration and recon rounds precede the phase; they do not end it.
-    else if (r.kind === "recon" || r.kind === "goal") continue;
-    // The first real analysis round is where the phase ended.
-    else break;
   }
   return n;
 }
@@ -2928,6 +2935,11 @@ export function runPace(snapshot: TreeSnapshot, stallWindow: number, stallsUsed:
     const cur = recs[i]!;
     evaluated += 1;
     // Any of the four baselines moving means the round before this one produced something.
+    //
+    // A SURFACE ADDITION COUNTS, because a surface addition is what the PLATEAU counts — see
+    // evaluateRound. The estimate has to agree with the thing it is estimating; if enumeration rounds were
+    // excluded here the number would be more pessimistic than the run actually behaves, and a hint that
+    // disagrees with the mechanism is worse than no hint.
     if (
       (cur.findingCountAtStart ?? 0) > (prev.findingCountAtStart ?? 0) ||
       (cur.surfaceCountAtStart ?? 0) > (prev.surfaceCountAtStart ?? 0) ||
@@ -2939,9 +2951,13 @@ export function runPace(snapshot: TreeSnapshot, stallWindow: number, stallsUsed:
   }
   const rate = evaluated > 0 ? productive / evaluated : 0;
   const dud = Math.max(0.05, 1 - rate);
+  // WHAT IS LEFT OF THE WINDOW, not the window. Five stalls already spent out of eight means three more
+  // duds in a row end the run, and an estimate computed from a fresh eight would tell the model it has
+  // twice the room it actually has.
+  const remaining = Math.max(0, stallWindow - stallsUsed);
   // Below four rounds there is no pace, only noise — and a number invented from noise is worse than none.
   const affordable =
-    evaluated < 4 ? null : rate >= 0.95 ? null : Math.max(1, Math.round(stallWindow / dud));
+    evaluated < 4 ? null : rate >= 0.95 ? null : Math.max(1, Math.round(remaining / dud));
   return { evaluated, productive, rate, stallsUsed, stallWindow, affordable };
 }
 
@@ -5154,13 +5170,6 @@ export function secRoundBrief(
   if (!reconPhaseOver(snapshot, reconRounds)) {
     return withWrapUp(renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds), wrapUp);
   }
-  // THE ENUMERATION PHASE, on the SAME predicate the loop uses to label the round — `surfaceSections`
-  // counted against `surfaceRounds`. Two sides, one rule: a round labelled `surface` that carried an analyze
-  // brief would be counted by the plateau as something the model never had the chance to do.
-  const surfaceRounds = Math.max(0, opts.surfaceRounds ?? 0);
-  if (surfaceRounds > 0 && surfaceSections(snapshot) < surfaceRounds) {
-    return withWrapUp(renderSecSurfaceBrief(snapshot, objective, round, opts), wrapUp);
-  }
   // DEPTH OUTRANKS THE WORK LIST. A finding that came out of a breakthrough is one step from the
   // objective, and finishing it is what converts a lead into a result — so it is deepened before
   // the next item on the plan. Two things bound it: the per-finding budget, and the RUN's share
@@ -5184,6 +5193,20 @@ export function secRoundBrief(
   // specific finding one hop from the objective), and the plan sits below it (a pair that reaches
   // further is worth more than the next item's turn).
   if (shouldCombine(snapshot)) return withWrapUp(renderSecCombineBrief(snapshot, objective, round), wrapUp);
+  // THE ENUMERATION PHASE, in the SAME position the loop puts it: AFTER depth and AFTER combine.
+  //
+  // `surfaceSections` counted against `surfaceRounds`, and two sides one rule — a round labelled `surface`
+  // that carried an analyze brief (or the reverse) is counted by the plateau as work the model never had the
+  // chance to do. The first version of this block sat ABOVE the depth checks, so while a pursuit was due the
+  // loop labelled the round `pursue` and this function rendered a SURFACE brief: measured live, `records=
+  // recon,pursue` with a brief reading `SURFACE 1/2`.
+  //
+  // A breakthrough outranking the enumeration is the same principle the rest of the run follows: finishing a
+  // trace you started beats starting a sweep.
+  const surfaceRounds = Math.max(0, opts.surfaceRounds ?? 0);
+  if (surfaceRounds > 0 && !snapshot.loop?.deep && surfaceSections(snapshot) < surfaceRounds) {
+    return withWrapUp(renderSecSurfaceBrief(snapshot, objective, round, opts), wrapUp);
+  }
   const item = nextOpenSurface(snapshot, opts.digBudget ?? SEC_DIG_BUDGET);
   // A DEEP RUN WITH AN EMPTY LIST IS NOT A SWEEP SHORT OF PLACES — it is a deep run that needs its
   // next sub-questions. Same round kind, opposite instruction, so the branch lives here rather than

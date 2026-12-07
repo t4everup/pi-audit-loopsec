@@ -5420,6 +5420,7 @@ test("EVERY RoundRecord field survives the log round trip", () => {
     surfaceExaminedAtStart: 1,
     surfaceId: "S-0001",
     surfaceWasDigging: true,
+    surfacePhase: true,
     findingId: "F-0001",
     pursuitBlockersAtStart: "PROBE-VALUE",
     summary: ["PROBE-VALUE"],
@@ -6754,4 +6755,113 @@ test("the pace estimate comes from the run's OWN records, and is withheld until 
   assert.equal(half.evaluated, 4);
   assert.equal(half.productive, 2);
   assert.equal(half.affordable, 16, "8 / (1 - 0.5)");
+});
+
+
+
+// =================================================================
+// Regressions from the audit of the enumeration phase
+// =================================================================
+
+test("REGRESSION: a round that is NOT an enumeration round must not freeze the phase count", () => {
+  // `surfaceSections` broke the count at the first round that was not `recon`/`goal`/`surface`. A pursue
+  // landing before the first enumeration round therefore left the phase at 0 FOR THE REST OF THE RUN: the
+  // predicate stayed true forever and the run enumerated until its round cap without ever analysing an item.
+  // Measured: records `recon,pursue,surface,surface,surface,…`, sections stuck at 0.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, surfaceRounds: 2, allowCommandProbes: true, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  tickLoop(cwd, loadSec(cwd).snapshot); // recon
+  // A gated finding recorded during recon: the tools do not enforce an order, so this is reachable.
+  recordFinding(cwd, {
+    title: "表达式注入 RCE", category: "rce", severity: "critical", file: "src/expr.py", line: 42,
+    evidence: "exec(expr)", preAuth: false, impact: "rce-arbitrary",
+  });
+  submitSecRecon(cwd, NOTE);
+  // ONE item, so that analysis is reachable at all — the livelock is about the phase never ending, not about
+  // an empty list legitimately asking for another sweep.
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "src/a.py", line: 1, categories: ["rce"] });
+  const labels: string[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    modelActed();
+    labels.push(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!);
+    if (labels.at(-1)!.includes("ANALYZE")) break;
+  }
+  assert.equal(surfaceSections(loadSec(cwd).snapshot), 2, "the phase completed despite the pursue rounds first");
+  assert.ok(labels.some((l) => l.includes("SURFACE 1/2")), "and both of its rounds happened");
+  assert.ok(labels.some((l) => l.includes("SURFACE 2/2")));
+  assert.ok(labels.some((l) => l.includes("SURFACE 1/2")) && labels.some((l) => l.includes("ANALYZE")), "the run reached analysis");
+});
+
+test("REGRESSION: the brief agrees with the round LABEL while a pursuit is due inside the phase", () => {
+  // The phase block sat ABOVE the depth checks in `secRoundBrief`, so with a pursuit due the loop labelled the
+  // round `pursue` and the brief rendered SURFACE 1/2. Measured live: `records=recon,pursue`, brief `SURFACE 1/2`.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, surfaceRounds: 2, allowCommandProbes: true, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordFinding(cwd, {
+    title: "表达式注入 RCE", category: "rce", severity: "critical", file: "src/expr.py", line: 42,
+    evidence: "exec(expr)", preAuth: false, impact: "rce-arbitrary",
+  });
+  submitSecRecon(cwd, NOTE);
+  modelActed();
+  const t = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)!.kind, "pursue");
+  assert.match(t.brief!.split("\n")[0]!, /PURSUE/, "a breakthrough outranks the enumeration, in the brief too");
+  assert.doesNotMatch(t.brief!.split("\n")[0]!, /SURFACE/);
+});
+
+test("REGRESSION: a DEEP run has no enumeration phase — its rounds are sub-questions", () => {
+  // A deep run was opened FROM a finding, so the project is mapped enough to name a target; its enumeration is
+  // of SUB-QUESTIONS. Measured before the guard: its first two rounds were labelled `SURFACE 1/2` and carried
+  // the sweep's entrypoint / sink / boundary instruction.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, surfaceRounds: 2, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  submitSecRecon(cwd, NOTE);
+  recordFinding(cwd, {
+    title: "表达式注入 RCE", category: "rce", severity: "critical", file: "src/expr.py", line: 42,
+    evidence: "exec(expr)", preAuth: false, impact: "rce-arbitrary",
+  });
+  assert.equal(startDeepRun(cwd, "F-0001").ok, true);
+  for (let i = 0; i < 2; i += 1) {
+    modelActed();
+    const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+    assert.match(brief.split("\n")[0]!, /SUB-QUESTIONS/);
+    assert.doesNotMatch(brief, /SURFACE \d\/\d/);
+    // The RECORD kind is still `surface` for a deep run (a sub-question round is an enumeration round); what
+    // must not happen is the phase PREDICATE holding, because that would label and instruct it as a sweep.
+    assert.equal(
+      Array.isArray(loadSec(cwd).snapshot.loop?.deep) ? "deep shape changed" : "ok",
+      "ok",
+      "the deep marker is what exempts it",
+    );
+  }
+});
+
+test("the pace estimate spends what is LEFT of the stall window, not a fresh one", () => {
+  const cwd = seeded();
+  startSec(cwd, "x", 99);
+  const base = loadSec(cwd).snapshot;
+  const mk = (n: number, produced: boolean) => ({
+    round: n, at: new Date(Date.now() + n * 1000).toISOString(), kind: "analyze" as const,
+    findingCountAtStart: produced ? n : 0, surfaceCountAtStart: 0, observationCountAtStart: 0,
+    surfaceExaminedAtStart: 0,
+  });
+  const snap = { ...base, roundRecords: [1, 2, 3, 4, 5].map((n) => mk(n, n % 2 === 1)) } as never;
+  assert.equal(runPace(snap, 8, 0).affordable, 16, "a clean window: 8 / (1 - 0.5)");
+  assert.equal(runPace(snap, 8, 5).affordable, 6, "five stalls already spent: 3 / (1 - 0.5)");
+  assert.equal(runPace(snap, 8, 8).affordable, 1, "and never zero, which would read as 'no items allowed'");
+});
+
+test("a deep run's sub-questions are not reported as UNLOCATED places", () => {
+  // A question has no location BY DESIGN — counting it as an unlocated place reports the design as a defect.
+  const cwd = seeded();
+  startSec(cwd, "x", 99);
+  assert.equal(surfaceProgress(loadSec(cwd).snapshot).unlocated, 0);
+  recordSurface(cwd, { title: "hunch", kind: "other" });
+  assert.equal(surfaceProgress(loadSec(cwd).snapshot).unlocated, 1, "in a sweep it is a real count");
+  const deep = { ...loadSec(cwd).snapshot, loop: { ...loadSec(cwd).snapshot.loop!, deep: { findingId: "F-0001", title: "t", question: "q" } } } as never;
+  assert.equal(surfaceProgress(deep).unlocated, 0, "and in a deep run it is not");
 });
