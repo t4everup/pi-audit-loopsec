@@ -282,10 +282,17 @@ export function registerSecTools(pi: ExtensionAPI): void {
             description: "entrypoint | sink | boundary | file | other. Defaults to other.",
           }),
         ),
-        file: Type.Optional(Type.String({ description: "Project-relative path, when you know where it is." })),
-        line: Type.Optional(Type.Number({ description: "1-based line, with `file`." })),
+        file: Type.Optional(
+          Type.String({ description: "Project-relative path. Required for entrypoint / sink / boundary." }),
+        ),
+        line: Type.Optional(
+          Type.Number({ description: "1-based line, with `file`. Required for entrypoint / sink / boundary / file." }),
+        ),
         categories: Type.Optional(
-          Type.Array(Type.String(), { description: "Classes worth checking here, e.g. [\"rce\", \"path-traversal\"]." }),
+          Type.Array(Type.String(), {
+            description:
+              'Classes worth checking here, e.g. ["rce", "path-traversal"]. THIS IS WHAT BUYS DEPTH: the analyze round hands over that class\'s decisive question, and without one it only gets the generic axes.',
+          }),
         ),
         requires: Type.Optional(
           Type.Array(Type.String(), {
@@ -325,7 +332,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
             "",
             `Surface: ${p.total} item(s), ${p.open} open.`,
             p.total < 10
-              ? "Keep enumerating — 10-30 items is the range that covers a project without making any one item too big for its round."
+              ? "Keep enumerating — but only places you have actually located, and each one you can settle in a round."
               : "Enough to work with. The loop now takes the first open item each round.",
           ].join("\n"),
           { surfaceId: s.id, total: p.total },

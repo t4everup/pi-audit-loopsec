@@ -277,16 +277,44 @@ test("a file without a line is refused rather than silently given line 1", () =>
 // The attack surface — the work list
 // -----------------------------------------------------------------
 
-test("a surface item needs only a title — an entrypoint has no line number", () => {
-  // The whole point of an entrypoint is that it is reachable from OUTSIDE the code,
-  // so demanding a file:line would exclude exactly the items that matter most.
+test("a CLAIM OF A COORDINATE must carry one — but a vaguer claim is recorded and ranked last", () => {
+  // This test used to say "a surface item needs only a title", with the argument that an entrypoint is
+  // reachable from OUTSIDE the code so demanding a file:line would exclude the items that matter most.
+  // The argument does not hold: the route's REGISTRATION is in the code, and the enumerator knows the route
+  // exists precisely because it read that table. What the old rule really allowed was an item recorded from
+  // an impression — `"auth"` — which then consumed a whole round whose first job was finding it.
   const cwd = seeded();
-  const bare = validateSurface({ title: "POST /diag/ping" });
-  assert.equal(bare.ok, true, bare.ok ? "" : bare.errors.join("; "));
-  // But a file without a line is still refused, because there the line IS knowable.
-  const half = validateSurface({ title: "x", file: "src/a.c" });
-  assert.equal(half.ok, false);
-  assert.match(half.ok ? "" : half.errors.join(" "), /line/);
+  startSec(cwd);
+
+  // The coordinate kinds: file + line, or refused.
+  const hunch = recordSurface(cwd, { title: "POST /diag/ping", kind: "entrypoint" });
+  assert.equal(hunch.ok, false, "an entrypoint nobody can be pointed at is not an entrypoint yet");
+  assert.match(hunch.ok ? "" : hunch.errors.join(" "), /needs `file` \+ `line`/);
+  assert.match(hunch.ok ? "" : hunch.errors.join(" "), /read it first/, "and it says what to do instead");
+
+  // A file without a line: refused for a kind that claims a line, allowed for the vaguer ones.
+  assert.equal(validateSurface({ title: "x", kind: "sink", file: "src/a.c" }).ok, false);
+  assert.equal(validateSurface({ title: "x", kind: "other", file: "src/a.c" }).ok, true);
+
+  // The vaguer claims stay recordable — refusing them would lose a place — but they are WARNED about and
+  // they sort below every located item, so a hunch can never take the round a located item would have used.
+  const vague = recordSurface(cwd, { title: "the config parser looks load-bearing", kind: "other" });
+  assert.equal(vague.ok, true, vague.ok ? "" : vague.errors.join("; "));
+  assert.match(vague.ok ? vague.warnings.join(" ") : "", /UNLOCATED/);
+  assert.match(vague.ok ? vague.warnings.join(" ") : "", /every located item goes first/);
+
+  // And it really is worked LAST, even against the plan order.
+  recordSurface(cwd, { title: "POST /real", kind: "entrypoint", file: "src/r.py", line: 9, categories: ["rce"] });
+  assert.equal(nextOpenSurface(loadSec(cwd).snapshot)!.title, "POST /real");
+});
+
+test("a DEEP run is exempt — its items are sub-QUESTIONS, and a question with a line would be an answer", () => {
+  const cwd = seeded();
+  withSweepFinding(cwd);
+  assert.equal(startDeepRun(cwd, "F-0001").ok, true, "the deep run owns the project now");
+  const q = recordSurface(cwd, { title: "守卫读的是哪个参数，处理器读的是哪个？" });
+  assert.equal(q.ok, true, q.ok ? "" : q.errors.join("; "));
+  assert.doesNotMatch(q.ok ? q.warnings.join(" ") : "", /UNLOCATED/, "a sub-question is not an unlocated place");
 });
 
 test("enumerating the same item twice is a warning, not a refusal", () => {
@@ -352,7 +380,7 @@ test("a finding against a surface item EXAMINES that item", () => {
 test("progress counts examined items, and a cleared one is examined", () => {
   const cwd = seeded();
   withSurface(cwd);
-  assert.deepEqual(surfaceProgress(loadSec(cwd).snapshot), { total: 3, open: 3, examined: 0, cleared: 0, productive: 0, aheadOfPlan: 0, digging: 0, classesTotal: 1, classesCleared: 0, partiallyCleared: 0, attempted: 0 });
+  assert.deepEqual(surfaceProgress(loadSec(cwd).snapshot), { total: 3, open: 3, examined: 0, cleared: 0, productive: 0, aheadOfPlan: 0, digging: 0, classesTotal: 1, classesCleared: 0, partiallyCleared: 0, unlocated: 0, attempted: 0 });
   clearSurface(cwd, "S-0001", "check_auth() is called at router.c:88 before dispatch, and the route is not public", { file: "src/auth/session.c", line: 1 });
   const p = surfaceProgress(loadSec(cwd).snapshot);
   assert.equal(p.examined, 1);
@@ -2271,7 +2299,16 @@ test("promotion survives the store round trip — the fifth field this allowlist
 test("a new item can arrive already promoted", () => {
   const cwd = seeded();
   withSurface(cwd, 3);
-  assert.equal(recordSurface(cwd, { title: "a place the analysis just revealed", kind: "sink", priority: 1 }).ok, true);
+  assert.equal(
+    recordSurface(cwd, {
+      title: "a place the analysis just revealed",
+      kind: "sink",
+      file: "src/expr.py",
+      line: 40,
+      priority: 1,
+    }).ok,
+    true,
+  );
   assert.equal(nextOpenSurface(loadSec(cwd).snapshot)!.title, "a place the analysis just revealed");
 });
 
@@ -6543,4 +6580,88 @@ test("every class the vocabulary names has axes — a class without them is one 
     assert.match(ladder.keyAxis, marker, `${category} must carry its own decisive axis`);
     assert.ok(ladder.axes.length >= 4, `${category} needs real axes, got ${ladder.axes.length}`);
   }
+});
+
+
+
+// =================================================================
+// Enumeration quality: a coordinate, a class, and a round it can settle
+// =================================================================
+//
+// Measured before this: a list of 25 items where most ended with neither a finding nor a clearance
+// stopped the run at round 9 having analysed 2 — because a dud item burns a PLATEAU slot, not just a
+// round. \"Aim for 10-30\" was a number with no arithmetic behind it.
+
+test("a located item is worked BEFORE a promoted hunch — the precondition outranks the judgement", () => {
+  const cwd = seeded();
+  startSec(cwd);
+  const hunch = recordSurface(cwd, { title: "auth looks fishy", kind: "other", priority: 5 });
+  assert.equal(hunch.ok, true, "a hunch is still recorded — refusing would lose the place");
+  recordSurface(cwd, { title: "POST /save", kind: "entrypoint", file: "src/save.py", line: 12, categories: ["sqli"] });
+  assert.equal(
+    nextOpenSurface(loadSec(cwd).snapshot)!.title,
+    "POST /save",
+    "a promotion cannot buy a round that would be spent finding the item itself",
+  );
+  // Once the located one is done, the hunch gets its turn.
+  modelActed();
+  clearSurface(cwd, "S-0002", "查询走参数绑定，没有拼接", { file: "src/save.py", line: 20 }, ["sqli"]);
+  assert.equal(nextOpenSurface(loadSec(cwd).snapshot)!.title, "auth looks fishy");
+});
+
+test("an item with NO class gets the generic axes, and is told what that costs", () => {
+  // Before this the categories loop simply emitted nothing, so a class-less item was analysed with no
+  // axes at all — indistinguishable from "this item has no depth to it".
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  submitSecRecon(cwd, NOTE);
+  const r = recordSurface(cwd, { title: "POST /noclass", kind: "entrypoint", file: "a.py", line: 3 });
+  assert.equal(r.ok, true);
+  assert.match(r.ok ? r.warnings.join(" ") : "", /没有 `categories`/, "it is warned at record time");
+  assert.match(r.ok ? r.warnings.join(" ") : "", /不会带上任何深度轴/);
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /NO CLASS WAS DECLARED, SO THESE ARE THE GENERIC AXES/);
+  assert.match(brief, /sec_update <id> categories=\[...\]/, "and the fix is named");
+  assert.doesNotMatch(brief, /### The depth axes for/, "but it is explicitly the weaker set");
+});
+
+test("an UNLOCATED item's brief says so, so the round is not silently spent finding it", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "the config parser looks load-bearing", kind: "other" });
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /THIS ITEM HAS NO LOCATION/);
+  assert.match(brief, /第一件事是把它定位出来/);
+  assert.match(brief, /sec_update <id> file=... line=.../, "locating it is itself the product, and the tool is named");
+});
+
+test("the SURFACE brief does the arithmetic instead of naming a number with no basis", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100 });
+  // plateauWindow 6: the brief must state the cost in THAT currency.
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 6 });
+  tickLoop(cwd, loadSec(cwd).snapshot); // recon 1/1
+  submitSecRecon(cwd, NOTE);
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /ROUND 2 — SURFACE/, "the round this test is about");
+  assert.match(brief, /10-20 items is the range that pays/, "the range came down, and says why it is a range");
+  assert.match(brief, /6 次停滞预算/, "the plateau is named as the budget it is");
+  assert.match(brief, /既出不了发现、也给不出守卫/, "and a dud item is defined in exactly those terms");
+  assert.match(brief, /必须给 `file` \+ `line`/, "with the coordinate rule stated where the listing happens");
+  assert.match(brief, /排在所有已定位条目之后/, "and the graded fallback for a vaguer claim");
+});
+
+test("the report counts UNLOCATED items — otherwise a hunch is invisible in the coverage table", () => {
+  const cwd = seeded();
+  startSec(cwd);
+  recordSurface(cwd, { title: "auth looks fishy", kind: "other" });
+  recordSurface(cwd, { title: "POST /save", kind: "entrypoint", file: "a.py", line: 1, categories: ["sqli"] });
+  const p = surfaceProgress(loadSec(cwd).snapshot);
+  assert.equal(p.total, 2);
+  assert.equal(p.unlocated, 1, "the hunch, and only the hunch");
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /未定位（排在最后，可能轮不到）/);
 });

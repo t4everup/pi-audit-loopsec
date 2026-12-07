@@ -1970,8 +1970,16 @@ export function validateSurface(input: SurfaceInput): Result<SurfaceInput> {
   if (input.kind !== undefined && !(SEC_SURFACE_KINDS as readonly string[]).includes(input.kind)) {
     errors.push(`kind must be one of ${SEC_SURFACE_KINDS.join("|")}`);
   }
-  if (typeof input.file === "string" && input.file.trim() !== "" && typeof input.line !== "number") {
-    errors.push("`line` is required when `file` is given");
+  // THE FOUR CODE KINDS ARE COORDINATES, so they need a line. `file` is already a weaker claim ("this
+  // whole file") and `other` is the honest catch-all — both may carry a file without a line, and the
+  // requirement below (in `recordSurface`) decides what they still have to say about it.
+  const kind = input.kind ?? "other";
+  const needsLine = kind === "entrypoint" || kind === "sink" || kind === "boundary" || kind === "file";
+  if (typeof input.file === "string" && input.file.trim() !== "" && needsLine && typeof input.line !== "number") {
+    errors.push(
+      `\`line\` is required when \`file\` is given for kind "${kind}" — a coordinate needs a line. ` +
+        `Use kind="other" for something you can only place at file level.`,
+    );
   }
   return errors.length === 0 ? { ok: true, value: input, warnings: [] } : { ok: false, errors };
 }
@@ -1990,7 +1998,62 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
   if (!check.ok) return { ok: false, errors: check.errors };
   const snapshot = loadSec(projectRoot).snapshot;
   const title = input.title.trim();
-  // A duplicate is not an error — enumerating the same route twice is a waste, not a
+  const surfaceWarnings: string[] = [];
+
+  // ---- A CLAIM OF A COORDINATE HAS TO CARRY ONE ----------------------------------------
+  //
+  // `entrypoint` / `sink` / `boundary` say "this is a place in the code". A place nobody can be pointed at
+  // costs a whole analysis round whose first job is finding it — and a list of twenty of those is exactly
+  // the "enumerated from impressions, not from reading" failure this check exists to stop. Measured: an
+  // item can otherwise be recorded as `"auth"` and consume the same round as a located route.
+  //
+  // The vaguer kinds stay recordable, because refusing them would throw away a place the model genuinely
+  // noticed — `file` ("this whole file looks load-bearing") and `other` ("something here, I cannot name
+  // it"). Those are accepted, WARNED about, and ranked BELOW every located item, so a vague entry can
+  // never take the round a located one would have used.
+  //
+  // A DEEP RUN IS EXEMPT: its items are sub-QUESTIONS ("does the guard read the same parameter the
+  // handler does?"), and a question that already had a line would be an answer.
+  const isDeep = Boolean(snapshot.loop?.deep);
+  if (!isDeep) {
+    const kind = input.kind ?? "other";
+    const located = typeof input.file === "string" && input.file.trim() !== "";
+    if (!located && (kind === "entrypoint" || kind === "sink" || kind === "boundary")) {
+      return {
+        ok: false,
+        errors: [
+          `a ${kind} needs \`file\` + \`line\` — ${kind} claims "this is a place in the code", and a place ` +
+            `nobody can be pointed at costs a whole round just to find.`,
+          `If you know the file but not the line, record it as kind="other" with file=<path> — that is an ` +
+            `honest weaker claim, and it will be worked AFTER every located item.`,
+          `If you have not read it yet, read it first: ${title} is a place, not a hunch.`,
+        ],
+      };
+    }
+    if (!located) {
+      surfaceWarnings.push(
+        `${title} has no \`file\` — recorded, but it is UNLOCATED: every located item goes first, so this one ` +
+          `may never get a round. Its analysis round would start by finding it.`,
+      );
+    }
+  }
+
+  // A ROUND WITH NO CLASS HAS NO DEPTH AXES. Not a refusal — a classification can honestly come later —
+  // but the round that follows is measurably weaker, and the model should know before it spends one.
+  //
+  // Only for the COORDINATE kinds: `file` ("this whole file looks load-bearing") and `other` ("something
+  // here") are exactly the items whose class nobody can name yet, and warning on every one of them would
+  // turn the warning into wallpaper — which is how the important warnings stop being read.
+  const entryCategories = (input.categories ?? []).map((c) => c.trim()).filter(Boolean);
+  const coordinateKind =
+    input.kind === "entrypoint" || input.kind === "sink" || input.kind === "boundary";
+  if (entryCategories.length === 0 && !isDeep && coordinateKind) {
+    surfaceWarnings.push(
+      `${title} 没有 \`categories\` —— 派到它的那一轮**不会带上任何深度轴**，只能给通用问题。` +
+        `先猜一个也行（sec_update <id> categories=[...]），有类别才有“这一类的决定性一问”。`,
+    );
+  }
+
   // fault, and refusing it would make the model handle a rejection it cannot act on.
   const existing = snapshot.surfaces.find((s) => s.title.trim() === title);
   if (existing) return { ok: true, value: existing, warnings: [`already enumerated as ${existing.id}`] };
@@ -2080,6 +2143,7 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
     ok: true,
     value: surface,
     warnings: [
+      ...surfaceWarnings,
       ...dependencyWarnings,
       ...(total >= SEC_SURFACE_SOFT_CAP
         ? [
@@ -2573,7 +2637,13 @@ export function nextOpenSurface(snapshot: TreeSnapshot, digBudget = SEC_DIG_BUDG
     // the plateau unattended, not to forbid it — a model that believes it is close says so
     // with `sec_update <id> priority=1`, and that has to work or the deprioritisation becomes
     // a silent ban on the very item the run was working on.
-    if ((s.priority ?? 0) > 0) return 1;
+    // A PROMOTION BUYS NOTHING FOR AN UNLOCATED ITEM. The promotion says "this matters more"; being
+    // locatable is the precondition for the round producing anything at all, and a promoted hunch would
+    // otherwise spend the round it jumped the queue for on FINDING ITSELF. So a promoted item that nobody
+    // can be pointed at rises to plan level and no further, and the `located` tiebreak below orders it
+    // behind every real coordinate. For a located item nothing changes: promotion still outranks the plan
+    // and still outranks an exhausted one, which is what `priority=1` is for.
+    if ((s.priority ?? 0) > 0) return s.location ? 1 : 0;
     // EXHAUSTED, two ways, and BOTH count: the attempt cap (measured on an item the model
     // read five times and recorded nothing), and a dig budget that was SPENT without a
     // conclusion. The second one used to escape — the exhausted rule required
@@ -2591,11 +2661,20 @@ export function nextOpenSurface(snapshot: TreeSnapshot, digBudget = SEC_DIG_BUDG
   const focus = snapshot.loop?.focus ?? [];
   const focusHit = (s: SecSurface): number =>
     focus.length > 0 && (s.categories ?? []).some((c) => focus.includes(c)) ? 1 : 0;
+  // LOCATED BEFORE UNLOCATED, and ahead of `priority` for a reason: a promoted item nobody can be pointed
+  // at would spend the round it jumped the queue for on FINDING ITSELF, while the located one beside it had
+  // nothing left to do but be analysed. Promotion is the model's judgement about importance; being locatable
+  // is a precondition for the round producing anything at all, and the precondition comes first.
+  const located = (s: SecSurface): number => (s.location ? 1 : 0);
   // Ties keep insertion order — `sort` is stable and every term returns 0 — so the plan
   // still governs everything nobody promoted and nothing in scope.
   return (
     [...unblocked].sort(
-      (a, b) => rank(b) - rank(a) || focusHit(b) - focusHit(a) || (b.priority ?? 0) - (a.priority ?? 0),
+      (a, b) =>
+        rank(b) - rank(a) ||
+        located(b) - located(a) ||
+        focusHit(b) - focusHit(a) ||
+        (b.priority ?? 0) - (a.priority ?? 0),
     )[0] ?? null
   );
 }
@@ -2621,6 +2700,14 @@ export interface SurfaceProgress {
   classesCleared: number;
   /** Items with at least one class cleared but not all of them — the run still owes them a round. */
   partiallyCleared: number;
+  /**
+   * Open items with no location at all.
+   *
+   * Reported because an unlocated item is a round whose first job is finding the thing, and it sorts BELOW
+   * every located item — so it may never be worked. A count is the only way the operator can tell "12 items
+   * left" from "12 items left, 5 of which nobody can be pointed at".
+   */
+  unlocated: number;
   /**
    * Items this run has HANDED AT LEAST ONE ROUND TO.
    *
@@ -2680,6 +2767,7 @@ export function surfaceProgress(snapshot: TreeSnapshot): SurfaceProgress {
     classesTotal,
     classesCleared,
     partiallyCleared,
+    unlocated: snapshot.surfaces.filter((s) => (s.status === "open" || s.status === "digging") && !s.location).length,
     attempted: snapshot.surfaces.filter((s) => (s.attempts ?? 0) > 0).length,
   };
 }
@@ -3526,15 +3614,34 @@ export function renderSecSurfaceBrief(snapshot: TreeSnapshot, objective: string,
   lines.push("  - **file** — a source file worth reading closely even if you cannot yet say why.");
   lines.push("");
   const listed = snapshot.surfaces.length;
+  // WHAT A ROUND COSTS, IN THE CURRENCY THE RUN STOPS ON.
+  //
+  // "Aim for 10-30" is a number with no arithmetic behind it, and it invites volume: 25 coordinates
+  // produced in ONE turn means each got a twentieth of the turn's attention, and every one that turns out
+  // to be a hunch burns a plateau slot on its way to nowhere. Measured: a list of 25 where most items end up
+  // with neither a finding nor a clearance stopped the run at round 9 having analysed 2.
+  const plateau = snapshot.loop?.plateauWindow ?? 0;
   if (listed >= SEC_SURFACE_SOFT_CAP) {
     lines.push(`**THE LIST IS ALREADY AT ${listed} ITEMS** (soft ceiling ${SEC_SURFACE_SOFT_CAP}), and every one of them costs a round.`);
     lines.push("Do NOT sweep again for its own sake. `sec_surface` only for a place that matters more than what is already waiting —");
     lines.push("the analysis is what produces findings, and a list nobody finishes produces none.");
   } else {
-    lines.push(`Record each with \`sec_surface\`. Aim for 10-30 items — enough to cover the project,`);
-    lines.push(`few enough that each one can get a full round of its own. (Soft ceiling: ${SEC_SURFACE_SOFT_CAP}.)`);
+    lines.push(`Record each with \`sec_surface\`. **10-20 items is the range that pays.**`);
+    if (plateau > 0) {
+      lines.push("");
+      lines.push(
+        `**This is not free.** 运行有 ${plateau} 次停滞预算：一条**既出不了发现、也给不出守卫**的条目就吃掉一次，` +
+          "连续 " + plateau + " 条就停。所以列的每一条都要能在**一轮内**被判定为「是」或「否」——",
+      );
+      lines.push("写不出判定条件的那条，就不要录入；它一定成为上面那种条目。");
+    }
+    lines.push("");
+    lines.push("**每一条都带上它可以被打开的位置。** " +
+      "`entrypoint` / `sink` / `boundary` 必须给 `file` + `line`（协议：你说是代码里的一个地方，就得指得出来）；");
+    lines.push("只怀疑某个文件时用 `kind: \"file\"`；连文件都说不准时用 `kind: \"other\"` —— 那条会被记录，但排在所有已定位条目之后。");
   }
   lines.push("");
+  lines.push("**类别决定深度。** 给 `categories` 的条目，分析那一轮会带上**这一类的决定性一问**；没有类别的只得到通用轴。");
   lines.push("**LIST THEM IN THE ORDER THEY SHOULD BE EXAMINED.** The loop takes the highest-priority");
   lines.push("open item each round, and everything you do NOT promote keeps THIS order — put the ones most");
   lines.push("likely to hold the objective first.");
@@ -3821,14 +3928,43 @@ export function renderSecAnalyzeBrief(
   lines.push("**Trace it ALL before concluding.** Stopping half way is guessing, and a guess written into the");
   lines.push("report is one a reader cannot tell apart from a checked conclusion.");
   lines.push("");
+  // AN ITEM NOBODY CAN BE POINTED AT. It used to be analysed in silence — the brief said nothing about the
+  // missing location and the round simply spent its first half looking for the thing. Said out loud it is
+  // still workable, and it is the honest cost of having recorded a hunch.
+  if (!item.location) {
+    lines.push("--- THIS ITEM HAS NO LOCATION ---");
+    lines.push("**这一条入库时没有 \`file:line\`，所以这一轮的第一件事是把它定位出来。**");
+    lines.push("定位本身就是产出：找到后立刻 \`sec_update <id> file=... line=...\` 补上，剩下的时间再分析。");
+    lines.push("不要在没有读到代码的情况下下结论 —— 一份找不到位置的结论，读者无法核对。");
+    lines.push("");
+  }
   // THE READ SIDE, SAID ONCE PER ROUND. The brief carries 30 findings and 40 clearances and stops
   // there; the model has to know the rest is reachable, or a truncated record is a lost record and the
   // round re-reads a file somebody already covered.
-  for (const category of item.categories ?? []) {
+  const itemCategories = item.categories ?? [];
+  if (itemCategories.length === 0) {
+    // NO CLASS, SO NO TARGETED AXES — which used to mean NOTHING AT ALL was printed here, so a
+    // category-less item was analysed with no axes whatsoever and the model could not tell that apart from
+    // "this item has no depth to it". The generic ones are printed instead: they are weaker, and the round
+    // is told that adding a class is what buys the decisive question.
+    const generic = ladderFor("other" as never);
+    lines.push("--- NO CLASS WAS DECLARED, SO THESE ARE THE GENERIC AXES ---");
+    lines.push("");
+    lines.push("补一个类别（\`sec_update <id> categories=[...]\`），下一轮就会带来**那一个类别的决定性一问** ——");
+    lines.push("下面这些对什么都成立，所以对什么都没决定性。");
+    lines.push("");
+    lines.push("**The one that matters most — if you check only one, check this:**");
+    lines.push(`  ${generic.keyAxis}`);
+    lines.push("");
+    lines.push("All of them:");
+    for (const axis of generic.axes) lines.push(`  - ${axis}`);
+    lines.push("");
+  }
+  for (const category of itemCategories) {
     lines.push(renderSecLadder(category, opts.firstLook ?? true));
     lines.push("");
   }
-  if (!(opts.firstLook ?? true) && (item.categories ?? []).length > 0) {
+  if (!(opts.firstLook ?? true) && itemCategories.length > 0) {
     lines.push("_(深度轴的完整版在你第一次拿到这个条目的那一轮；这里只留每类的决定性一条。)_");
     lines.push("");
   }
@@ -4299,6 +4435,7 @@ export function renderSecReport(
       if (unchecked > 0) lines.push(`| ${t.rowClassesUnchecked} | ${unchecked} |`);
     }
     if (progress.digging > 0) lines.push(`| ${t.rowSurfaceDigging} | ${progress.digging} |`);
+    if (progress.unlocated > 0) lines.push(`| ${t.rowSurfaceUnlocated} | ${progress.unlocated} |`);
     const unresolved = snapshot.surfaces.filter((x) => x.status === "open" && (x.attempts ?? 0) > 0).length;
     if (unresolved > 0) lines.push(`| ${t.rowSurfaceAttempted} | ${unresolved} |`);
     // WHERE THE MAP CAME FROM. Without this the coverage table implies the run found every entry itself,

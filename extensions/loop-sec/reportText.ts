@@ -189,6 +189,8 @@ export interface SecStrings {
   rowSurfaceAttempted: string;
   /** Where the map came from, when part of it was enumerated by another run. */
   rowSurfaceAdopted: (n: number, stamp: string) => string;
+  /** Open items nobody can be pointed at. See SurfaceProgress.unlocated. */
+  rowSurfaceUnlocated: string;
   diggingTitle: string;
   diggingNote: string;
   diggingLine: (id: string, title: string, used: number, budget: number) => string;
@@ -406,6 +408,7 @@ const SEC_ZH: SecStrings = {
   // every entry itself, which is the same "absence stated as coverage" failure the class ledger fixes.
   rowSurfaceAdopted: (n, stamp) =>
     `| **其中来自其它运行**（是地图，不是结论；戳 \`${stamp}\`） | ${n} |`,
+  rowSurfaceUnlocated: "**未定位（排在最后，可能轮不到）**",
   diggingTitle: "## 仍在深挖",
   diggingNote:
     "这些项被读过、**主动要求了更多轮**，但还没得出结论。它们既不是「已确认有防护」，也不是「没看过」—— 是一段没走完的追踪。",
@@ -598,6 +601,7 @@ const SEC_EN: SecStrings = {
   rowSurfaceAttempted: "**Examined but unsettled**",
   rowSurfaceAdopted: (n, stamp) =>
     `| **Enumerated by another run** (a map, not a conclusion; stamp \`${stamp}\`) | ${n} |`,
+  rowSurfaceUnlocated: "**Unlocated (worked last, may never get a round)**",
   diggingTitle: "## Still mid-dig",
   diggingNote:
     "These were read, and more rounds were **deliberately asked for**, but no conclusion was reached. They are neither \"examined and guarded\" nor \"never looked at\" — they are an unfinished trace.",
