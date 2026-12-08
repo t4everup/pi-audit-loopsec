@@ -72,6 +72,7 @@ import {
   renderSecDeepQuestionBrief,
   renderSecFindings,
   renderSecReport,
+  renderStopSummary,
   renderSecSurfaceBrief,
   secCitedFiles,
   secCoverage,
@@ -6955,4 +6956,72 @@ test("closestToGoal prefers a match on the goal's AUTH POSITION over a nearer fi
   assert.equal(a.matchesTarget, true);
   // Nothing in the goal's class at all is a DIFFERENT state from "matched but far".
   assert.equal(closestToGoal(snap, { ...goal, impact: "ssrf" } as never), null);
+});
+
+
+// =================================================================
+// A run that stops short has to SAY what it produced
+// =================================================================
+//
+// Measured on a real goal run (25 rounds, R1soft): 3 findings, one pursuit refuted four ways, 13 clearances,
+// 27 observations — and the only thing the operator was told was "0/1 目标达成". "这 25 轮换来了什么" is the
+// first question a reader has.
+
+test("the report opens with what the run actually did — rounds, production, what it ruled out", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条无认证到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  const f = recordFinding(cwd, {
+    title: "反序列化到 RCE", category: "rce", severity: "high", file: "src/expr.py", line: 42,
+    evidence: "readObject()", preAuth: true, impact: "rce-arbitrary", blockers: ["a", "b"], reasoning: "r",
+  });
+  assert.equal(f.ok, true, f.ok ? "" : f.errors.join("; "));
+  updateFinding(cwd, f.ok ? f.value.id : "F-0001", {
+    pursuitClosed: "试过四条路均不成立：docstore 只听回环，属于架构性门槛而不是可绕过的校验",
+  } as never);
+  // One item nobody got to: the report must say so instead of implying full coverage.
+  recordSurface(cwd, { title: "POST /b", kind: "entrypoint", file: "src/b.py", line: 7, categories: ["rce"] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+
+  const snap = loadSec(cwd).snapshot;
+  const report = renderSecReport(snap, snap.loop, { projectRoot: cwd });
+  assert.match(report, /## 这次运行做到了什么/, "its own section, before the goal section");
+  assert.ok(
+    report.indexOf("## 这次运行做到了什么") < report.indexOf("## 目标"),
+    "BEFORE the goal: what it produced comes before what it did not reach",
+  );
+  assert.match(report, /\*\*轮次\*\* \d+ 轮（/, "with the round kinds, so '25 rounds' can be read against what they were");
+  assert.match(report, /\*\*产出\*\* 发现 1 条（high 1）/, "and what came out of them");
+  assert.match(report, /判定有守卫 \d+ 处/);
+  assert.match(report, /已经排除的路\*\*（不必重跑）/, "the reusable half of a failed run");
+  assert.match(report, /\*\*F-0001\*\* \[high\] 试过四条路均不成立/, "with the reason the door does not open");
+  assert.match(report, /攻击面还有 1 条没分析|攻击面已经全部走过一遍/, "and what it never got to");
+});
+
+test("the STOP notification carries the same summary, not just the reason line", () => {
+  // A bare reason reads as "nothing happened" even when the run produced findings and refuted routes.
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条无认证到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  recordFinding(cwd, {
+    title: "反序列化到 RCE", category: "rce", severity: "high", file: "src/expr.py", line: 42,
+    evidence: "readObject()", preAuth: true, impact: "rce-arbitrary", blockers: ["a"], reasoning: "r",
+  });
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "src/a.py", line: 1, categories: ["rce"] });
+  const lines = renderStopSummary(loadSec(cwd).snapshot);
+  const text = lines.join("\n");
+  assert.match(text, /轮 · 发现 1 条（high 1）/, "what it produced");
+  assert.match(text, /目标 G-0001 未达成 · 最接近：F-0001 \[high\] rce-arbitrary/, "how close it got");
+  assert.match(text, /3 个门|1 个门/, "and how many gates were left"); // blockers count from the record
+  assert.match(text, /攻击面还有 \d+ 条没分析|攻击面已经全部走过一遍/);
+  // A sweep with no goal says nothing about goals rather than inventing one.
+  const sweep = seeded();
+  startSec(sweep);
+  recordFinding(sweep, { title: "x", category: "rce", severity: "low", file: "a.py", line: 1, evidence: "e" });
+  assert.doesNotMatch(renderStopSummary(loadSec(sweep).snapshot).join("\n"), /目标 G-/);
 });

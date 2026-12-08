@@ -1341,6 +1341,59 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
   return scored[0] ?? null;
 }
 
+/**
+ * The one-paragraph version of "what did this run do", for the moment it STOPS.
+ *
+ * The report is the deliverable, but the operator is looking at a notification, and a bare reason line
+ * ("目标距离停滞") reads as "nothing happened" even when the run established three findings and refuted four
+ * routes. Compact on purpose: rounds, what it produced, what it ruled out, and how far it got.
+ */
+export function renderStopSummary(snapshot: TreeSnapshot): string[] {
+  const findings = snapshot.findings;
+  const progress = surfaceProgress(snapshot);
+  const rounds = secRunRounds(snapshot).length;
+  const sevCounts = ["critical", "high", "medium", "low"]
+    .map((sv) => `${sv} ${findings.filter((f) => f.severity === sv).length}`)
+    .filter((x) => !x.endsWith(" 0"))
+    .join(" / ");
+  const out: string[] = [];
+  out.push(
+    `${rounds} 轮 · 发现 ${findings.length} 条${sevCounts ? `（${sevCounts}）` : ""} · 判定有守卫 ${progress.cleared} 处 · 观察 ${snapshot.observations.length} 条`,
+  );
+  const goals = Array.isArray(snapshot.loop?.goals) ? snapshot.loop!.goals! : [];
+  for (const g of goals) {
+    const st = goalStates(snapshot, [g])[0];
+    if (!st) continue;
+    if (st.met) {
+      out.push(`目标 ${g.id} ✅ 由 ${st.matched.join(", ")} 达成`);
+      continue;
+    }
+    const approach = closestToGoal(snapshot, g);
+    if (approach) {
+      out.push(
+        `目标 ${g.id} 未达成 · 最接近：${describeApproach(approach)}` +
+          (approach.closed ? `（追索已关闭：${clip(approach.closed, 120)}）` : ""),
+      );
+    } else {
+      out.push(`目标 ${g.id} 未达成 · 没有任何发现属于 ${g.impact} 这一类`);
+    }
+  }
+  const excluded = findings.filter((f) => f.pursuitClosed);
+  if (excluded.length > 0) {
+    out.push(
+      `已排除的路 ${excluded.length} 条：` +
+        excluded
+          .slice(0, 3)
+          .map((f) => `${f.id}（${clip(f.pursuitClosed ?? "", 70)}）`)
+          .join("；") +
+        (excluded.length > 3 ? ` 等` : ""),
+    );
+  }
+  const never = snapshot.surfaces.filter((s) => s.status === "open" && (s.attempts ?? 0) === 0);
+  if (never.length > 0) out.push(`攻击面还有 ${never.length} 条没分析`);
+  return out;
+}
+
 /** One line for a report or a stop reason. */
 export function describeApproach(a: GoalApproach): string {
   const f = a.finding;
@@ -4511,6 +4564,67 @@ export function renderSecReport(
     lines.push(`- **${t.stoppedBecause}**: ${loop.stopReason ?? loop.pausedReason ?? t.stillRunning}`);
   }
   lines.push("");
+
+  // ---- WHAT THE RUN ACTUALLY DID ----------------------------------------------------------------
+  //
+  // BEFORE the goal section, because a run that stopped one goal short still produced something, and the
+  // report used to leave the reader to assemble that from five later sections. Measured on a real goal run:
+  // 25 rounds, 3 findings, one pursuit refuted four ways — and the only thing at the top was "0/1 目标达成".
+  // "这 25 轮换来了什么" is the first question a reader has, and it deserves its own section rather than an
+  // unwritten implication.
+  {
+    const runRounds = secRunRounds(snapshot);
+    const kindCounts = new Map<string, number>();
+    for (const r of runRounds) kindCounts.set(r.kind, (kindCounts.get(r.kind) ?? 0) + 1);
+    const kinds = [...kindCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => `${k} ${n}`)
+      .join(" / ");
+    const timing = loop ? loopTiming(loop, Date.parse(at) || Date.now()) : null;
+    const progress = surfaceProgress(snapshot);
+    const sevCounts = ["critical", "high", "medium", "low"]
+      .map((sv) => `${sv} ${findings.filter((f) => f.severity === sv).length}`)
+      .filter((x) => !x.endsWith(" 0"))
+      .join(" / ");
+    const unverified = findings.filter(
+      (f) => !!f.severity && severityRank(f.severity) <= severityRank(PURSUIT_MIN_SEVERITY) && !f.verification,
+    ).length;
+    // A CLOSED PURSUIT IS A CONCLUSION THE OPERATOR SHOULD NOT HAVE TO REDISCOVER. The reason is the run's own
+    // account of why that door does not open, and it is the most reusable thing a failed run produces.
+    const excluded = findings.filter((f) => f.pursuitClosed);
+    const neverAnalysed = snapshot.surfaces.filter((s) => s.status === "open" && (s.attempts ?? 0) === 0);
+
+    lines.push(t.runSummaryTitle);
+    lines.push("");
+    lines.push(t.runSummaryRounds(runRounds.length, kinds, timing ? formatDuration(timing.activeMs) : ""));
+    lines.push(t.runSummaryProduced(findings.length, sevCounts, progress.cleared, snapshot.observations.length));
+    if (unverified > 0) lines.push(t.runSummaryUnverified(unverified));
+    if (excluded.length > 0) {
+      lines.push("");
+      lines.push(t.runSummaryExcludedTitle);
+      for (const f of excluded.slice(0, 8)) {
+        lines.push(t.runSummaryExcludedLine(f.id, f.severity ?? "unrated", clip(f.pursuitClosed ?? "", 200)));
+      }
+      if (excluded.length > 8) lines.push(`- … 还有 ${excluded.length - 8} 条`);
+    }
+    lines.push("");
+    // Nothing to say when the run never had a list: the 攻击面 section already says "这次运行没有枚举攻击面", and
+    // "every item was visited" over an empty list would be a claim about work that did not exist.
+    if (snapshot.surfaces.length > 0) {
+    lines.push(
+      neverAnalysed.length === 0
+        ? t.runSummaryNothingLeft
+        : t.runSummaryLeft(
+            neverAnalysed.length,
+            neverAnalysed
+              .slice(0, 6)
+              .map((s) => s.id)
+              .join(", ") + (neverAnalysed.length > 6 ? ", …" : ""),
+          ),
+    );
+    lines.push("");
+    }
+  }
 
   // ---- GOALS, WHEN THERE ARE ANY ------------------------------------------------
   //

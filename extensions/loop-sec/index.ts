@@ -62,6 +62,7 @@ import {
   renderSecFindings,
   secCoverage,
   secLedgerPath,
+  renderStopSummary,
   writeSecReport,
 } from "./sec.js";
 import { coverageHeadline } from "./coverage.js";
@@ -1170,8 +1171,17 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           result.action === "complete"
             ? `\n\n${examined}/${after.surfaces.length} surface item(s) examined, ${after.findings.length} finding(s) recorded — the round CAP was the finish line. /loopsec resume maxRounds=<n> keeps digging.`
             : "";
+        // THE RUN'S OWN SUMMARY, in the notification and not only in the file. A bare reason line reads as
+        // "nothing happened" even when the run produced three findings and refuted four routes — measured on a
+        // real goal run that stopped with "0/1 目标达成" and had nothing else said about it.
+        const summary = renderStopSummary(after);
         ctx.ui.notify(
-          `Audit ${result.action.toUpperCase()}: ${result.reason}${tail}${reportNote}`,
+          [
+            `Audit ${result.action.toUpperCase()}: ${result.reason}`,
+            ...(summary.length > 0 ? ["", ...summary] : []),
+            tail,
+            reportNote,
+          ].join("\n"),
           result.action === "complete" ? "info" : "warning",
         );
       }

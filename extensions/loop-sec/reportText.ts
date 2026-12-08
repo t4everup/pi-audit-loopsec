@@ -113,6 +113,15 @@ export interface SecStrings {
   caveatRerun: string;
 
   summaryTitle: string;
+  /** The run's own summary: what it spent, what it established, what it never got to. */
+  runSummaryTitle: string;
+  runSummaryRounds: (rounds: number, kinds: string, duration: string) => string;
+  runSummaryProduced: (findings: number, bySeverity: string, cleared: number, observed: number) => string;
+  runSummaryUnverified: (n: number) => string;
+  runSummaryExcludedTitle: string;
+  runSummaryExcludedLine: (id: string, sev: string, why: string) => string;
+  runSummaryLeft: (items: number, ids: string) => string;
+  runSummaryNothingLeft: string;
   rowFindings: string;
   rowUnrated: string;
   rowPreAuth: string;
@@ -319,6 +328,20 @@ const SEC_ZH: SecStrings = {
     "打算上报的发现，用 `/loop` 重跑同一个目标 —— 那里它才会拿到验证等级、一次证伪尝试和一次对抗复核。",
 
   summaryTitle: "## 概览",
+  // THE RUN'S OWN SUMMARY. A run that stopped without reaching its goal used to end with one line — why it
+  // stopped — and nothing about what it DID. Measured on a real goal run: 25 rounds, 3 findings, one pursuit
+  // refuted four ways, and the operator's only signal was "0/1 目标达成". A report has to answer "这 25 轮换来了
+  // 什么" before it answers anything else.
+  runSummaryTitle: "## 这次运行做到了什么",
+  runSummaryRounds: (rounds, kinds, duration) =>
+    `**轮次** ${rounds} 轮${kinds ? `（${kinds}）` : ""}${duration ? ` · 用时 ${duration}` : ""}`,
+  runSummaryProduced: (findings, bySeverity, cleared, observed) =>
+    `**产出** 发现 ${findings} 条${bySeverity ? `（${bySeverity}）` : ""} · 判定有守卫 ${cleared} 处 · 观察 ${observed} 条`,
+  runSummaryUnverified: (n) => `**未验证** ${n} 条高危以上发现是静态断言 —— 没跑过 PoC，报告不会把它算成已复现。`,
+  runSummaryExcludedTitle: "**已经排除的路**（不必重跑）：",
+  runSummaryExcludedLine: (id, sev, why) => `- **${id}** [${sev}] ${why}`,
+  runSummaryLeft: (items, ids) => `**还没做的**：攻击面还有 ${items} 条没分析（${ids}）。`,
+  runSummaryNothingLeft: "**还没做的**：攻击面已经全部走过一遍。",
   rowFindings: "记录的发现",
   rowUnrated: "**未评级的**",
   rowPreAuth: "无需认证可达",
@@ -513,6 +536,16 @@ const SEC_EN: SecStrings = {
     "For findings you intend to act on, re-run the same objective under `/loop` — there the finding gets a tier, an attempt to refute it, and a challenge round.",
 
   summaryTitle: "## Summary",
+  runSummaryTitle: "## What this run actually did",
+  runSummaryRounds: (rounds, kinds, duration) =>
+    `**Rounds** ${rounds}${kinds ? ` (${kinds})` : ""}${duration ? ` · ${duration} elapsed` : ""}`,
+  runSummaryProduced: (findings, bySeverity, cleared, observed) =>
+    `**Produced** ${findings} finding(s)${bySeverity ? ` (${bySeverity})` : ""} · ${cleared} place(s) found guarded · ${observed} observation(s)`,
+  runSummaryUnverified: (n) => `**Not verified**: ${n} high-or-worse finding(s) are static claims — no PoC was run, and the report does not count them as reproduced.`,
+  runSummaryExcludedTitle: "**Paths already ruled out** (do not re-run):",
+  runSummaryExcludedLine: (id, sev, why) => `- **${id}** [${sev}] ${why}`,
+  runSummaryLeft: (items, ids) => `**Not done**: ${items} attack-surface item(s) were never analysed (${ids}).`,
+  runSummaryNothingLeft: "**Not done**: every attack-surface item was visited at least once.",
   rowFindings: "Findings recorded",
   rowUnrated: "**no severity recorded**",
   rowPreAuth: "Reachable WITHOUT authentication",
