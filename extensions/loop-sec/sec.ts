@@ -1289,6 +1289,69 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
 }
 
 /** The findings that satisfy this goal, in record order. */
+/**
+ * HOW CLOSE THE RUN ACTUALLY GOT — the fact the old stop message threw away.
+ *
+ * Measured on a real run: 25 rounds, `0/1 目标达成`, stopped on the goal-distance plateau with
+ * "轮次在推进、记录在增长，但离终点没有更近一步". What the run had actually established was a `high`,
+ * `rce-arbitrary`, `preAuth: true` finding whose pursuit had been closed with a four-way refutation
+ * ("docstore 只听回环，对外不可达 —— 架构性门槛，不是可绕过的校验"). That is a RESULT. The message read as
+ * "nothing happened", which is false, and the operator cannot tell a dead end from a shrug.
+ *
+ * So the closest approach is computed and printed: a finding that matches the goal's `impact` and auth
+ * position is one step from it no matter how many gates are still open, and a CLOSED pursuit on that
+ * finding is the run's own verdict about the step.
+ */
+export interface GoalApproach {
+  finding: SecFinding;
+  /** impact AND auth position match the goal: only the gates are still open. */
+  matchesTarget: boolean;
+  /** How many gates are left on it. Zero with a match would mean the goal is met. */
+  blockers: number;
+  /** The pursuit was closed on it — the run's own verdict about the remaining step. */
+  closed?: string;
+}
+
+/**
+ * The finding nearest to this goal, or null when nothing shares its impact class.
+ *
+ * Ordering: a match on impact AND auth position first (that is what the goal asks for), then fewer gates,
+ * then worse severity, then newer. A closed pursuit does NOT disqualify a finding here — it is exactly what
+ * the reader needs to see, and hiding it would turn "this door is bricked up" into "nobody found a door".
+ */
+export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproach | null {
+  const sameImpact = snapshot.findings.filter((f) => f.impact === goal.impact);
+  if (sameImpact.length === 0) return null;
+  const matchesTarget = (f: SecFinding): boolean =>
+    goal.preAuth === undefined || f.preAuth === goal.preAuth;
+  const scored = sameImpact.map((f) => ({
+    finding: f,
+    matchesTarget: matchesTarget(f),
+    blockers: (f.blockers ?? []).length,
+    ...(f.pursuitClosed ? { closed: f.pursuitClosed } : {}),
+  }));
+  scored.sort(
+    (a, b) =>
+      Number(b.matchesTarget) - Number(a.matchesTarget) ||
+      a.blockers - b.blockers ||
+      (a.finding.severity ? severityRank(a.finding.severity) : 9) - (b.finding.severity ? severityRank(b.finding.severity) : 9) ||
+      b.finding.round - a.finding.round ||
+      a.finding.id.localeCompare(b.finding.id),
+  );
+  return scored[0] ?? null;
+}
+
+/** One line for a report or a stop reason. */
+export function describeApproach(a: GoalApproach): string {
+  const f = a.finding;
+  const bits = [
+    `${f.id} [${f.severity ?? "unrated"}] ${f.impact ?? "(no impact)"}`,
+    f.preAuth === true ? "preAuth" : f.preAuth === false ? "post-auth" : "auth 未评估",
+    `${a.blockers} 个门`,
+  ];
+  return bits.join(" · ");
+}
+
 export function goalMatches(snapshot: TreeSnapshot, goal: SecGoal): SecFinding[] {
   const requireReproduced = goal.requireReproduced === true;
   return snapshot.findings.filter((f) => goalSatisfiedBy(goal, f, requireReproduced));
@@ -1758,6 +1821,49 @@ export function renderGoalBlock(snapshot: TreeSnapshot): string {
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
+      // ---- THE RUN MAY HAVE ALREADY CLOSED THE ONLY DOOR TO THIS GOAL ----------------------
+      //
+      // Measured on a real run: a `high` rce-arbitrary preAuth finding with its pursuit CLOSED on a
+      // four-way refutation ("docstore 只听回环，对外不可达 —— 架构性门槛"). The run then swept for another
+      // twenty rounds and was stopped by the goal-distance plateau, which reported "离终点没有更近一步" —
+      // true, and useless: the conclusion was already reached, and the thing left to do was DECIDE, not
+      // search. This block puts that decision in front of the model while a round is still available.
+      //
+      // It only fires when EVERY finding that matches the goal's impact has a closed pursuit, so there is
+      // no route left through the goal's own class — not "you have not found it yet".
+      const approaches = snapshot.findings.filter((f) => f.impact === g.impact);
+      const stillOpen = approaches.filter((f) => !f.pursuitClosed);
+      if (approaches.length > 0 && stillOpen.length === 0) {
+        const best = closestToGoal(snapshot, g);
+        lines.push("");
+        lines.push(`      ⚠ **这条路已经被你自己关上了。** 命中 impact=${g.impact} 的发现全都结束了追索：`);
+        for (const f of approaches.slice(0, 3)) {
+          lines.push(`        ${f.id} —— ${clip(f.pursuitClosed ?? "", 160)}`);
+        }
+        if (best) {
+          lines.push(`      最接近的一次：${describeApproach(best)}`);
+        }
+        lines.push(
+          "      继续扫清单\*\*不会改变这个结论\*\*。现在做一个决定，而不是再消耗一轮：",
+        );
+        lines.push(
+          `        · 这件事需要别人给（实例、凭据、内网位置、动态验证）→ \`sec_goal block=${g.id} reason="需要什么"\`，` +
+            "运行会暂停并把话说给操作者",
+        );
+        lines.push(
+          `        · 这件事在本部署确实不可达 → \`sec_goal abandon=${g.id} reason="为什么不可达"\`，` +
+            "报告会把它印成「未达成」，这是诚实的结果",
+        );
+      } else if (stillOpen.length > 0 && stillOpen.every((f) => (f.blockers ?? []).length > 0)) {
+        // Not closed, but gated: name what the goal is actually waiting on, so a round can be spent on it
+        // instead of on the next item in the list.
+        const best = closestToGoal(snapshot, g);
+        if (best && best.matchesTarget && best.blockers > 0) {
+          lines.push(
+            `      最近的一次：${describeApproach(best)} —— 攻它的门（\`sec_update ${best.finding.id} ...\` 或用 \`sec_dig\`）比扫下一个条目更接近目标。`,
+          );
+        }
+      }
     }
   }
   if (constraints.length > 0) {

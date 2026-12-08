@@ -158,6 +158,9 @@ import {
   surfaceSections,
   updateSurface,
   writeSecReport,
+  closestToGoal,
+  describeApproach,
+  type GoalApproach,
 } from "./sec.js";
 import { type CoverageReport } from "./coverage.js";
 import { clip } from "./types.js";
@@ -2238,17 +2241,47 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   // answers done/continue/blocked; there is no reviewer here, so the same question is asked mechanically:
   // has the number of MET goals gone up since the last time it went up?
   //
-  // Measured in ROUND NUMBERS, not a counter, so it cannot drift: `goalBest.atRound` is when the tally last
-  // improved, and the distance is simply the rounds since. No field is incremented anywhere, so a resumed
-  // or re-ticked round cannot double-count.
+  // Measured in ROUND NUMBERS, not a counter, so it cannot drift: `goalBest.atRound` is when the approach last
+  // improved, and the distance is simply the rounds since. No field is incremented anywhere, so a resumed or
+  // re-ticked round cannot double-count.
+  //
+  // TWO SIGNALS, because "goal met" is a STEP FUNCTION. A goal shaped "one complete chain" converts in a
+  // single round at the very end, so a met-count stays 0 for the whole run and ANY threshold on "rounds since
+  // it last went up" fires before the step — which is what happened on a real run: it reached a `high`
+  // rce-arbitrary preAuth finding three gates from the goal and the guard counted that as no progress at all.
+  //
+  // So a NEAR MISS counts, and so does a GATE CLOSING: a finding that matches the goal's impact and auth
+  // position with fewer gates than before is the run getting closer, even while `met` is still 0.
   if (Array.isArray(current.goals) && current.goals.length > 0) {
     const states = goalStates(snapshot, current.goals);
     const metNow = states.filter((st) => st.met).length;
+    // Fewest gates left on any finding that matches a goal's impact AND auth position. `null` = nothing
+    // matches even loosely, which is a different state from "matched but far".
+    const closestNow = ((): number | null => {
+      let fewest: number | null = null;
+      for (const st of states) {
+        if (st.met) continue;
+        const approach = closestToGoal(snapshot, st.goal);
+        if (!approach?.matchesTarget) continue;
+        if (fewest === null || approach.blockers < fewest) fewest = approach.blockers;
+      }
+      return fewest;
+    })();
     // Always write it back. Comparing by IDENTITY (`goalBest !== best`) meant that in the common case — the
     // tally has not improved — the baseline was never stored, so every tick re-initialised `atRound` to the
     // current round and the distance was 0 forever. The plateau could never fire.
-    const best = current.goalBest ?? { met: 0, atRound: current.round };
-    const goalBest = metNow > best.met ? { met: metNow, atRound: current.round } : best;
+    const best = current.goalBest ?? { met: 0, atRound: current.round, closest: null };
+    const priorClosest = best.closest ?? null;
+    const improved =
+      metNow > best.met || (closestNow !== null && (priorClosest === null || closestNow < priorClosest));
+    const goalBest = {
+      met: metNow,
+      atRound: improved ? current.round : best.atRound,
+      // Keep the BEST ever seen, not the latest: a finding that gains a gate back must not look like progress
+      // in reverse and must not reset the clock on the way down.
+      closest:
+        closestNow === null ? priorClosest : priorClosest === null ? closestNow : Math.min(priorClosest, closestNow),
+    };
     current = { ...current, goalBest };
     const flat = current.round - goalBest.atRound;
     // TWICE the production plateau, and never under 12. Converting a goal legitimately takes many productive
@@ -2259,6 +2292,30 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     if (!allGoalsSettled(states) && flat >= flatLimit) {
       const tally = goalTally(states);
       const open = states.filter((st) => !st.met && st.goal.state !== "abandoned");
+      // ---- THE STOP REASON HAS TO SAY WHAT THE RUN ACTUALLY REACHED -------------------------
+      //
+      // Measured on a real run: 25 rounds, `0/1 目标达成`, and the message read "离终点没有更近一步" — while
+      // the run had established a `high` rce-arbitrary preAuth finding whose pursuit it had CLOSED with a
+      // four-way refutation of the last hop. That is a conclusion, not an absence, and the operator cannot
+      // tell a bricked-up door from a shrug unless the message says which one it was.
+      const approaches = open
+        .map((st) => ({ goal: st.goal, close: closestToGoal(snapshot, st.goal) }))
+        .filter((x): x is { goal: SecGoal; close: GoalApproach } => x.close !== null);
+      const nearest = approaches
+        .filter((x) => x.close.matchesTarget)
+        .sort((a, b) => a.close.blockers - b.close.blockers)[0] ?? approaches[0];
+      const allClosed = approaches.length > 0 && approaches.every((x) => x.close.closed !== undefined);
+      const approachNote = nearest
+        ? ` 最接近的一次：${describeApproach(nearest.close)}` +
+          (nearest.close.closed
+            ? `；它的追索已关闭 —— ${clip(nearest.close.closed, 240)}`
+            : `。它离目标只差这 ${nearest.close.blockers} 个门，但没有被攻开。`)
+        : ` 没有任何一条发现属于目标要求的 impact 类别 —— 这一类结论在这个项目里一个都没成立。`;
+      const verdict = allClosed
+        ? ` 命中的发现全部结束了追索：这不是「还没找到」，而是这条路在本部署下被证明走不通（见上）。` +
+          ` 这种情况下正确的动作是 sec_goal block=（需要别人给条件）或 sec_goal abandon=（确实不可达），` +
+          `而不是继续扫清单。`
+        : ` 如果差的是别人才能给的东西，用 sec_goal block=<id> 说清楚，运行会暂停并把话说给你听。`;
       const stopped: AuditLoopState = {
         ...current,
         status: "stopped",
@@ -2269,7 +2326,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
           (open.length > 0
             ? ` 没达成的：${open.map((st) => `${st.goal.id}《${st.goal.text}》`).join("；")}。`
             : "") +
-          ` 如果差的是别人才能给的东西，用 sec_goal block=<id> 说清楚，运行会暂停并把话说给你听。`,
+          approachNote +
+          verdict,
       };
       writeLoop(projectRoot, stopped, at);
       return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };

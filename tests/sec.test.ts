@@ -84,6 +84,7 @@ import {
   SEC_IMPLICIT_AUTH_GATE,
   depthReasons,
   gatesOfFinding,
+  closestToGoal,
   goalMatches,
   goalSatisfiedBy,
   goalStates,
@@ -6864,4 +6865,94 @@ test("a deep run's sub-questions are not reported as UNLOCATED places", () => {
   assert.equal(surfaceProgress(loadSec(cwd).snapshot).unlocated, 1, "in a sweep it is a real count");
   const deep = { ...loadSec(cwd).snapshot, loop: { ...loadSec(cwd).snapshot.loop!, deep: { findingId: "F-0001", title: "t", question: "q" } } } as never;
   assert.equal(surfaceProgress(deep).unlocated, 0, "and in a deep run it is not");
+});
+
+
+// =================================================================
+// "0/1 目标达成" is not the same as "nothing happened"
+// =================================================================
+//
+// Measured on a real run (R1soft ServerBackup Manager SE, 25 rounds): the guard stopped it with
+// "轮次在推进、记录在增长，但离终点没有更近一步" — while the run had established a `high`,
+// `rce-arbitrary`, `preAuth: true` finding whose pursuit it had CLOSED with a four-way refutation of the
+// last hop ("docstore 只听回环，对外不可达 —— 架构性门槛"). That is a conclusion, and the operator could not
+// tell a bricked-up door from a shrug.
+
+test("the stop reason names what the run ACTUALLY reached, and whether the door was closed", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  recordGoal(cwd, { text: "找到一条无认证到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  // A near miss: right impact, right auth position, three gates — the shape the real run reached.
+  const f = recordFinding(cwd, {
+    title: "反序列化到 RCE", category: "rce", severity: "high", file: "src/expr.py", line: 42,
+    evidence: "readObject()", preAuth: true, impact: "rce-arbitrary",
+    blockers: ["需要一个能写 docstore 的原语", "docstore 只绑回环", "需要一条 SSRF"],
+    reasoning: "门都在,链没通。",
+  });
+  assert.equal(f.ok, true, f.ok ? "" : f.errors.join("; "));
+  const st = goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!);
+  assert.equal(st[0]!.met, false, "gates open = the goal is not met");
+
+  // Everything that matches the goal's impact has its pursuit closed -> the run's own verdict is "unreachable".
+  const back = loadSec(cwd).snapshot.findings[0]!;
+  updateFinding(cwd, back.id, { pursuitClosed: "试过四条路均不成立：docstore 只听回环，对外不可达，属于架构性门槛而不是可绕过的校验" } as never);
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /这条路已经被你自己关上了/, "the brief says the door is closed");
+  assert.match(brief, /sec_goal block=/, "and offers the honest exit: ask the operator");
+  assert.match(brief, /sec_goal abandon=/, "or record it as unreachable, with the reason");
+  assert.match(brief, /继续扫清单\*\*不会改变这个结论\*\*/, "because sweeping cannot change it");
+});
+
+test("a near miss is CREDITED as approach, and a gate closing resets the distance clock", () => {
+  // "goal met" is a step function — a chain converts in one round at the end — so a met-count alone stays 0
+  // for the whole run and any threshold on "rounds since it went up" fires before the step.
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条无认证到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  recordFinding(cwd, {
+    title: "反序列化到 RCE", category: "rce", severity: "high", file: "src/expr.py", line: 42,
+    evidence: "readObject()", preAuth: true, impact: "rce-arbitrary",
+    blockers: ["a", "b", "c"], reasoning: "三段门。",
+  });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(loadSec(cwd).snapshot.loop?.goalBest?.closest, 3, "the near miss is recorded as 3 gates away");
+
+  // Close one gate: that IS getting closer, even though `met` is still 0.
+  const before = loadSec(cwd).snapshot.loop!.goalBest!.atRound;
+  for (let i = 0; i < 3; i += 1) {
+    modelActed();
+    tickLoop(cwd, loadSec(cwd).snapshot);
+  }
+  const f = loadSec(cwd).snapshot.findings[0]!;
+  updateFinding(cwd, f.id, { blockers: ["a", "b"] } as never);
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const best = loadSec(cwd).snapshot.loop!.goalBest!;
+  assert.equal(best.closest, 2, "2 gates now");
+  assert.ok(best.atRound > before, "and the clock restarted: closing a gate is progress");
+});
+
+test("closestToGoal prefers a match on the goal's AUTH POSITION over a nearer finding in the wrong place", () => {
+  const cwd = seeded();
+  startSec(cwd);
+  // post-auth with one gate, pre-auth with three: the goal asks for pre-auth, so the three-gate one is closer.
+  recordFinding(cwd, {
+    title: "post-auth rce", category: "rce", severity: "high", file: "a.py", line: 1,
+    evidence: "e", preAuth: false, impact: "rce-arbitrary", blockers: ["x"], reasoning: "r",
+  });
+  recordFinding(cwd, {
+    title: "pre-auth rce", category: "rce", severity: "high", file: "b.py", line: 1,
+    evidence: "e", preAuth: true, impact: "rce-arbitrary", blockers: ["x", "y", "z"], reasoning: "r",
+  });
+  const snap = loadSec(cwd).snapshot;
+  const goal = { id: "G-0001", text: "t", impact: "rce-arbitrary" as const, preAuth: true, state: "open" as const };
+  const a = closestToGoal(snap, goal as never)!;
+  assert.equal(a.finding.title, "pre-auth rce", "the right auth position wins even with more gates");
+  assert.equal(a.matchesTarget, true);
+  // Nothing in the goal's class at all is a DIFFERENT state from "matched but far".
+  assert.equal(closestToGoal(snap, { ...goal, impact: "ssrf" } as never), null);
 });

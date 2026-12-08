@@ -1782,6 +1782,10 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
           goalBest: {
             met: (o.goalBest as { met: number }).met,
             atRound: (o.goalBest as { atRound: number }).atRound,
+            closest:
+              typeof (o.goalBest as { closest?: unknown }).closest === "number"
+                ? (o.goalBest as { closest: number }).closest
+                : null,
           },
         }
       : {}),

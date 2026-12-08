@@ -1310,7 +1310,16 @@ export interface AuditLoopState {
    *
    * Round numbers, not a counter: nothing is incremented, so no re-tick or resume can double-count it.
    */
-  goalBest?: { met: number; atRound: number };
+  /**
+   * The best approach reached so far, and the round it was reached at.
+   *
+   * `closest` is the fewest gates left on a finding that matches a goal's impact AND auth position;
+   * `null` means nothing matched yet. Two signals because "goal met" is a STEP FUNCTION: a goal shaped
+   * "one complete chain" converts in a single round at the end, so a met-count alone stays 0 for the whole
+   * run and any threshold on "rounds since it went up" fires before the step. Measured on a real run: a
+   * `high` rce-arbitrary preAuth finding three gates from the goal was counted as no progress at all.
+   */
+  goalBest?: { met: number; atRound: number; closest?: number | null };
   /**
    * What the audited code looked like when this run read it — the git commit, or `nogit`.
    *
