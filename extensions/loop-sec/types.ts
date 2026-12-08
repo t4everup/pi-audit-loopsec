@@ -1321,6 +1321,22 @@ export interface AuditLoopState {
    */
   goalBest?: { met: number; atRound: number; closest?: number | null };
   /**
+   * WHICH MODEL PRODUCED THIS AUDIT, as `provider/id`, and at which thinking level.
+   *
+   * Not bookkeeping: an audit report that does not say what wrote it cannot be judged. Measured on a real
+   * run, an operator reported the tail of a session reading "好。do.读。做。（写）好。执行。" — the model's
+   * thinking channel degenerating into a self-prompt loop, thousands of lines of "好，写工具调用。真的。立刻。"
+   * with no tool call ever emitted. The run was on a `flash`-tier model, switched to six seconds after the
+   * session started, and nothing in the report or the pause reason said so: the pause blamed "额度用尽、网络
+   * 故障或会话被中断", which sends the operator to check the wrong thing.
+   *
+   * Recorded at start and UPDATED on every `model_select`, because a switch mid-run is exactly the kind of
+   * thing that explains a run turning bad halfway through.
+   */
+  model?: string;
+  /** Mirrors the model's thinking level, when the runtime reports one. */
+  thinkingLevel?: string;
+  /**
    * What the audited code looked like when this run read it — the git commit, or `nogit`.
    *
    * The project-level asset index outlives the run, so an entry enumerated against one code state is only

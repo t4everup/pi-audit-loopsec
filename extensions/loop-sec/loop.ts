@@ -403,6 +403,10 @@ export interface StartLoopOptions {
   plateauWindow?: number;
   /** The classes this run is FOR. See AuditLoopState.focus. */
   focus?: string[];
+  /** `provider/id` of the model running this audit. See AuditLoopState.model. */
+  model?: string;
+  /** The model's thinking level, when the runtime reports one. */
+  thinkingLevel?: string;
   /** Set only by `/loopsec deep`. See AuditLoopState.deep. */
   deep?: SecLoopDeep;
   /**
@@ -520,6 +524,8 @@ export function startLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Sta
     // hands this run is compared against it, so an entry enumerated from a different tree (or from a
     // worktree the operator has since edited) can never read as a current map of this one.
     projectStamp: projectStamp(projectRoot),
+    ...(opts.model ? { model: opts.model } : {}),
+    ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
     pausedMs: 0,
     pausedAt: null,
     endedAt: null,
@@ -2195,8 +2201,20 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   // one the operator can act on.
   const silentPauseAfter = pauseOnSilentRoundsOf(projectRoot);
   if (silentPauseAfter > 0 && (current.silentStreak ?? 0) >= silentPauseAfter) {
+    // NAME THE LIKELY CAUSE, INCLUDING THE ONE THAT IS NOT A NETWORK PROBLEM.
+    //
+    // Measured on a real run: three silent rounds, each one 58k characters of the model's thinking channel
+    // looping "好。写工具调用。真的。立刻。" without ever emitting a tool call. The pause said "额度用尽、网络/
+    // 供应商故障，或者会话被中断" — which sends the operator to check quota and connectivity for a model that
+    // was simply degenerating on a `flash`-tier model in a 2.4MB context.
+    const smallTier = current.model ? /flash|mini|small|lite|turbo|instant/i.test(current.model) : false;
     const pausedReason =
-      `${current.silentStreak} 轮连续没有任何工具调用 —— 可能是模型额度用尽、网络/供应商故障，或者会话被中断。` +
+      `${current.silentStreak} 轮连续没有任何工具调用 —— 可能是模型额度用尽、网络/供应商故障、会话被中断，` +
+      `**也可能是模型退化成重复**（小模型在长上下文里常见：thinking 里反复写「好，写工具调用」，但从不真的发出）。` +
+      (current.model
+        ? `本次运行用的是 \`${current.model}\`${current.thinkingLevel ? `（思考 ${current.thinkingLevel}）` : ""}` +
+          (smallTier ? " —— **这是 flash/小模型档位**，深度审计很可能超出它的能力，建议换一个强模型再 resume。" : "。")
+        : "") +
       `这不是对项目的任何结论（项目没被分析过一轮），所以运行被 PAUSE 而不是 STOP。` +
       `修好之后 /loopsec resume 会从第 ${current.round} 轮继续。`;
     const paused: AuditLoopState = {

@@ -38,6 +38,7 @@ import {
   secTreeLogPath,
   loadSecIn,
   setActiveRun,
+  nowIso,
 } from "./store.js";
 import {
   loopLogPath,
@@ -57,6 +58,7 @@ import {
   tickLoop,
   type TickResult,
   reportLanguageOf,
+  writeLoop,
 } from "./loop.js";
 import {
   renderSecFindings,
@@ -106,6 +108,35 @@ import { LOOP_VERBS, parseArgs, tailAfterVerb } from "./args.js";
       // A widget is a convenience; never let it break a command.
     }
   };
+
+/**
+ * The model doing this audit, as `provider/id`, plus its thinking level.
+ *
+ * Read defensively: `ctx.model` is `Model<any> | undefined`, the provider hangs off it in more than one shape
+ * across versions, and a wrong guess here must never break starting a run — the field is for attribution, not
+ * for behaviour.
+ */
+function modelOf(ctx: { model?: unknown; thinkingLevel?: unknown }): { model?: string; thinkingLevel?: string } {
+  const m = ctx.model as
+    | { id?: unknown; name?: unknown; provider?: unknown; providerId?: unknown }
+    | undefined;
+  if (!m || typeof m !== "object") return {};
+  const id = typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : "";
+  if (!id) return {};
+  const prov =
+    typeof m.provider === "string"
+      ? m.provider
+      : m.provider && typeof m.provider === "object" && typeof (m.provider as { id?: unknown }).id === "string"
+        ? (m.provider as { id: string }).id
+        : typeof m.providerId === "string"
+          ? m.providerId
+          : "";
+  const level = typeof ctx.thinkingLevel === "string" ? ctx.thinkingLevel : "";
+  return {
+    model: prov ? `${prov}/${id}` : id,
+    ...(level ? { thinkingLevel: level } : {}),
+  };
+}
 
 export default function loopsecExtension(pi: ExtensionAPI): void {
   registerSecTools(pi);
@@ -962,6 +993,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             ...(flags.maxRounds !== undefined && Number.isInteger(Number(flags.maxRounds)) ? { maxRounds: Number(flags.maxRounds) } : {}),
             ...(flags.plateau !== undefined && Number.isInteger(Number(flags.plateau)) ? { plateauWindow: Number(flags.plateau) } : {}),
             ...(focus.length > 0 ? { focus } : {}),
+            // WHICH MODEL IS DOING THIS. Recorded in the run, printed in the report and in a pause reason —
+            // an audit nobody can attribute to a model cannot be judged, and a `flash` tier failing mid-run is
+            // exactly what an operator needs named rather than guessed at.
+            ...modelOf(ctx),
           });
           if (started.ok) {
             notify(
@@ -981,6 +1016,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           ...(flags.maxRounds !== undefined && Number.isInteger(Number(flags.maxRounds)) ? { maxRounds: Number(flags.maxRounds) } : {}),
           ...(flags.plateau !== undefined && Number.isInteger(Number(flags.plateau)) ? { plateauWindow: Number(flags.plateau) } : {}),
             ...(focus.length > 0 ? { focus } : {}),
+            ...modelOf(ctx),
           });
         }
         if (!started.ok) {
@@ -1094,6 +1130,22 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
   // pile rounds on top of each other. `ticking` guards re-entrancy within one
   // event.
   let ticking = false;
+  // A MODEL SWITCH MID-RUN IS RECORDED, because it is exactly the kind of thing that explains a run turning
+  // bad halfway through: measured on a real session, the operator swapped to a flash-tier model six seconds
+  // after the run started and nothing in the record said so.
+  pi.on("model_select", (event, ctx) => {
+    try {
+      const snapshot = loadSec(ctx.cwd).snapshot;
+      const loop = snapshot.loop;
+      if (!loop || loop.status !== "running") return;
+      const next = { ...modelOf({ model: event.model, thinkingLevel: ctx.thinkingLevel }), at: nowIso() };
+      if (!next.model) return;
+      writeLoop(ctx.cwd, { ...loop, ...next }, next.at);
+    } catch {
+      /* attribution only: never let it break a run */
+    }
+  });
+
   pi.on("agent_settled", async (_event, ctx) => {
     if (ticking) return;
     // SEVERAL RUNS, ONE CONVERSATION. A settle no longer means "advance the loop"; it means "settle

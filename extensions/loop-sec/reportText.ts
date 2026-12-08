@@ -84,6 +84,8 @@ export function severityLabel(severity: string | undefined, lang: ReportLanguage
 export interface SecStrings {
   title: string;
   generatedFrom: string;
+  /** WHICH MODEL wrote this audit. See AuditLoopState.model. */
+  modelLine: (model: string, level: string) => string;
   objective: string;
   generatedAt: string;
   run: string;
@@ -302,6 +304,8 @@ export interface SecStrings {
 const SEC_ZH: SecStrings = {
   title: "# /loopSEC — 发现",
   generatedFrom: "_由 `/loopSEC` 运行的持久化状态生成。这里没有任何摘要由模型生成。_",
+  modelLine: (model, level) =>
+    `- **模型**: \`${model}\`${level ? `（思考 ${level}）` : ""} —— 一份不说明由哪个模型产出的审计报告，无法被评判。`,
   objective: "目标",
   generatedAt: "生成于",
   run: "运行",
@@ -513,6 +517,8 @@ const SEC_ZH: SecStrings = {
 const SEC_EN: SecStrings = {
   title: "# /loopSEC — findings",
   generatedFrom: "_Generated from the recorded state of a `/loopSEC` run. Nothing here is summarised by a model._",
+  modelLine: (model, level) =>
+    `- **Model**: \`${model}\`${level ? ` (thinking ${level})` : ""} — an audit report that does not say what produced it cannot be judged.`,
   objective: "Objective",
   generatedAt: "Generated",
   run: "Run",

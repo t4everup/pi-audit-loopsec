@@ -1772,6 +1772,8 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
     // AN EMPTY ARRAY IS PRESERVED for `goals`: it is the declaration round's state, and dropping it would
     // turn "this is a goal run, nothing declared yet" into "a plain sweep".
     ...(typeof o.projectStamp === "string" && o.projectStamp ? { projectStamp: o.projectStamp } : {}),
+    ...(typeof o.model === "string" && o.model ? { model: o.model } : {}),
+    ...(typeof o.thinkingLevel === "string" && o.thinkingLevel ? { thinkingLevel: o.thinkingLevel } : {}),
     ...(Array.isArray(o.goals) ? { goals: (o.goals as unknown[]).map(normalizeSecGoal).filter((g): g is SecGoal => g !== null) } : {}),
     // The goal-distance baseline. Two numbers, both must be there or the plateau restarts from scratch —
     // which is the safe direction (it can only delay a stop, never cause one).

@@ -4589,6 +4589,13 @@ export function renderSecReport(
   lines.push("");
   lines.push(t.generatedFrom);
   lines.push("");
+  // WHICH MODEL: recorded because a report that does not say what wrote it cannot be judged, and because a
+  // run that turned bad halfway through is usually a model switch (AuditLoopState.model is updated on it).
+  const modelId = loop?.model ?? snapshot.loop?.model;
+  if (modelId) {
+    lines.push(t.modelLine(modelId, loop?.thinkingLevel ?? snapshot.loop?.thinkingLevel ?? ""));
+    lines.push("");
+  }
   // A DEEP REPORT AND A SWEEP REPORT ARE OTHERWISE ALMOST IDENTICAL — same sections, same finding
   // format — and the difference is the first thing a reader needs: this run worked ONE finding for
   // many rounds, so "20 rounds, 1 finding" is not a thin result, it is the shape of the run.
