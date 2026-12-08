@@ -7017,11 +7017,74 @@ test("the STOP notification carries the same summary, not just the reason line",
   const text = lines.join("\n");
   assert.match(text, /轮 · 发现 1 条（high 1）/, "what it produced");
   assert.match(text, /目标 G-0001 未达成 · 最接近：F-0001 \[high\] rce-arbitrary/, "how close it got");
-  assert.match(text, /3 个门|1 个门/, "and how many gates were left"); // blockers count from the record
+  assert.match(text, /还差：.*个门未开/, "and what is still missing, not just how many gates");
   assert.match(text, /攻击面还有 \d+ 条没分析|攻击面已经全部走过一遍/);
   // A sweep with no goal says nothing about goals rather than inventing one.
   const sweep = seeded();
   startSec(sweep);
   recordFinding(sweep, { title: "x", category: "rce", severity: "low", file: "a.py", line: 1, evidence: "e" });
   assert.doesNotMatch(renderStopSummary(loadSec(sweep).snapshot).join("\n"), /目标 G-/);
+});
+
+
+// =================================================================
+// Regressions from the audit of the run summary
+// =================================================================
+
+test("REGRESSION: an ABANDONED or BLOCKED goal is not reported as an ordinary miss", () => {
+  // Both fell through to "未达成 · 没有任何发现属于 X 这一类", which hid the decision AND its reason: an
+  // abandoned goal was given up deliberately with an argument, and a blocked one is waiting on the operator.
+  const cwd = seeded();
+  goalRun(cwd);
+  recordGoal(cwd, { text: "找到一条无认证到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  abandonGoal(cwd, "G-0001", "这个部署下最后一跳只能由已在主机上的位置提供");
+  const abandoned = renderStopSummary(loadSec(cwd).snapshot).join("\n");
+  assert.match(abandoned, /⊘ 已放弃/, "the decision is stated");
+  assert.match(abandoned, /最后一跳只能由已在主机上的位置提供/, "and its reason, verbatim");
+  assert.doesNotMatch(abandoned, /未达成/, "an abandoned goal is not a miss");
+
+  const cwd2 = seeded();
+  goalRun(cwd2);
+  recordGoal(cwd2, { text: "找到一条无认证到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
+  blockGoal(cwd2, "G-0001", "需要一个能路由到 127.0.0.1:446 的位置才能验证最后一跳");
+  const blocked = renderStopSummary(loadSec(cwd2).snapshot).join("\n");
+  assert.match(blocked, /⏸ 被阻塞，需要操作者/, "a blocked goal says who is being waited on");
+  assert.match(blocked, /127\.0\.0\.1:446/, "and what is needed");
+  assert.doesNotMatch(blocked, /未达成/);
+});
+
+test("REGRESSION: what is still missing is named — '0 个门' on the wrong auth position was a lie", () => {
+  // A pre-auth finding was printed as the closest approach to a POST-auth goal with "0 个门", which reads as
+  // "this should already be met". It cannot satisfy that goal at all.
+  const cwd = seeded();
+  goalRun(cwd);
+  recordGoal(cwd, { text: "认证后 RCE", impact: "rce-arbitrary", preAuth: false });
+  recordFinding(cwd, {
+    title: "pre-auth rce", category: "rce", severity: "high", file: "a.py", line: 1,
+    evidence: "e", preAuth: true, impact: "rce-arbitrary", reasoning: "r",
+  });
+  const text = renderStopSummary(loadSec(cwd).snapshot).join("\n");
+  assert.match(text, /还差：认证位置不符/, "the auth mismatch is the gap that is named");
+  assert.match(text, /目标要认证后，它是无认证可达/);
+  assert.doesNotMatch(text, /最接近：.*0 个门/, "and it is not dressed up as one gate away");
+});
+
+test("a deep run's open items are SUB-QUESTIONS, in the summary too", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, surfaceRounds: 0, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  submitSecRecon(cwd, NOTE);
+  recordFinding(cwd, {
+    title: "RCE", category: "rce", severity: "high", file: "src/expr.py", line: 42,
+    evidence: "e", impact: "rce-arbitrary", reasoning: "r",
+  });
+  assert.equal(startDeepRun(cwd, "F-0001").ok, true);
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordSurface(cwd, { title: "守卫读的是哪个参数？" });
+  const snap = loadSec(cwd).snapshot;
+  const report = renderSecReport(snap, snap.loop, { projectRoot: cwd });
+  assert.match(report, /还没回答的\*\*：还有 1 个子问题没答/, "calling it 攻击面 would claim a sweep that never happened");
+  assert.doesNotMatch(report, /攻击面还有 1 条没分析/);
+  assert.match(renderStopSummary(snap).join("\n"), /子问题还有 1 条没回答/);
 });

@@ -120,8 +120,12 @@ export interface SecStrings {
   runSummaryUnverified: (n: number) => string;
   runSummaryExcludedTitle: string;
   runSummaryExcludedLine: (id: string, sev: string, why: string) => string;
+  runSummaryExcludedMore: (n: number) => string;
   runSummaryLeft: (items: number, ids: string) => string;
   runSummaryNothingLeft: string;
+  /** A deep run enumerates SUB-QUESTIONS, not attack surface — same sentence, different noun. */
+  runSummaryLeftDeep: (items: number, ids: string) => string;
+  runSummaryNothingLeftDeep: string;
   rowFindings: string;
   rowUnrated: string;
   rowPreAuth: string;
@@ -340,8 +344,11 @@ const SEC_ZH: SecStrings = {
   runSummaryUnverified: (n) => `**未验证** ${n} 条高危以上发现是静态断言 —— 没跑过 PoC，报告不会把它算成已复现。`,
   runSummaryExcludedTitle: "**已经排除的路**（不必重跑）：",
   runSummaryExcludedLine: (id, sev, why) => `- **${id}** [${sev}] ${why}`,
+  runSummaryExcludedMore: (n) => `- … 还有 ${n} 条`,
   runSummaryLeft: (items, ids) => `**还没做的**：攻击面还有 ${items} 条没分析（${ids}）。`,
   runSummaryNothingLeft: "**还没做的**：攻击面已经全部走过一遍。",
+  runSummaryLeftDeep: (items, ids) => `**还没回答的**：还有 ${items} 个子问题没答（${ids}）。`,
+  runSummaryNothingLeftDeep: "**还没回答的**：列出的子问题都答过了。",
   rowFindings: "记录的发现",
   rowUnrated: "**未评级的**",
   rowPreAuth: "无需认证可达",
@@ -544,8 +551,11 @@ const SEC_EN: SecStrings = {
   runSummaryUnverified: (n) => `**Not verified**: ${n} high-or-worse finding(s) are static claims — no PoC was run, and the report does not count them as reproduced.`,
   runSummaryExcludedTitle: "**Paths already ruled out** (do not re-run):",
   runSummaryExcludedLine: (id, sev, why) => `- **${id}** [${sev}] ${why}`,
+  runSummaryExcludedMore: (n) => `- … ${n} more`,
   runSummaryLeft: (items, ids) => `**Not done**: ${items} attack-surface item(s) were never analysed (${ids}).`,
   runSummaryNothingLeft: "**Not done**: every attack-surface item was visited at least once.",
+  runSummaryLeftDeep: (items, ids) => `**Unanswered**: ${items} sub-question(s) are still open (${ids}).`,
+  runSummaryNothingLeftDeep: "**Unanswered**: every listed sub-question was answered.",
   rowFindings: "Findings recorded",
   rowUnrated: "**no severity recorded**",
   rowPreAuth: "Reachable WITHOUT authentication",

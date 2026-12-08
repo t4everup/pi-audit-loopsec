@@ -1179,8 +1179,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           [
             `Audit ${result.action.toUpperCase()}: ${result.reason}`,
             ...(summary.length > 0 ? ["", ...summary] : []),
-            tail,
-            reportNote,
+            //  and  carry their own leading blank lines; joining them with a newline
+            // produced three blank lines between sections.
+            tail.trimStart(),
+            reportNote.trimStart(),
           ].join("\n"),
           result.action === "complete" ? "info" : "warning",
         );

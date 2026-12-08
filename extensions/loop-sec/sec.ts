@@ -1310,6 +1310,13 @@ export interface GoalApproach {
   blockers: number;
   /** The pursuit was closed on it — the run's own verdict about the remaining step. */
   closed?: string;
+  /**
+   * EVERY way it still falls short, in the goal's own terms.
+   *
+   * Without this the printout was misleading: a finding in the WRONG auth position with zero blockers read as
+   * "最接近 · 0 个门", which says "this should already be met" when in fact it cannot satisfy the goal at all.
+   */
+  gaps: string[];
 }
 
 /**
@@ -1324,12 +1331,30 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
   if (sameImpact.length === 0) return null;
   const matchesTarget = (f: SecFinding): boolean =>
     goal.preAuth === undefined || f.preAuth === goal.preAuth;
-  const scored = sameImpact.map((f) => ({
-    finding: f,
-    matchesTarget: matchesTarget(f),
-    blockers: (f.blockers ?? []).length,
-    ...(f.pursuitClosed ? { closed: f.pursuitClosed } : {}),
-  }));
+  const scored = sameImpact.map((f) => {
+    const authOk = matchesTarget(f);
+    const blockers = (f.blockers ?? []).length;
+    const gaps: string[] = [];
+    if (!authOk) {
+      gaps.push(
+        goal.preAuth === true
+          ? "认证位置不符：目标要无认证可达，它是认证后"
+          : goal.preAuth === false
+            ? "认证位置不符：目标要认证后，它是无认证可达"
+            : "认证位置未评估",
+      );
+    }
+    if (blockers > 0) gaps.push(`${blockers} 个门未开`);
+    if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
+    if (goal.requireReproduced === true && f.verification?.verdict !== "reproduced") gaps.push("未复现（目标要求 PoC）");
+    return {
+      finding: f,
+      matchesTarget: authOk,
+      blockers,
+      gaps,
+      ...(f.pursuitClosed ? { closed: f.pursuitClosed } : {}),
+    };
+  });
   scored.sort(
     (a, b) =>
       Number(b.matchesTarget) - Number(a.matchesTarget) ||
@@ -1362,6 +1387,20 @@ export function renderStopSummary(snapshot: TreeSnapshot): string[] {
   );
   const goals = Array.isArray(snapshot.loop?.goals) ? snapshot.loop!.goals! : [];
   for (const g of goals) {
+    // A SETTLED-BY-DECISION GOAL IS NOT "NOT REACHED".
+    //
+    // Both branches used to fall through to the same "未达成 · 没有任何发现属于..." line, which hid the
+    // decision AND its reason: an abandoned goal had been given up deliberately with an argument, and a
+    // blocked one is waiting on the operator. Reporting either as an ordinary miss is the same failure the
+    // report's goal section already avoids.
+    if (g.state === "abandoned") {
+      out.push(`目标 ${g.id} ⊘ 已放弃：${clip(g.abandonedReason ?? "(未记录理由)", 140)}`);
+      continue;
+    }
+    if (g.state === "blocked") {
+      out.push(`目标 ${g.id} ⏸ 被阻塞，需要操作者：${clip(g.blockedReason ?? "(未记录需要什么)", 140)}`);
+      continue;
+    }
     const st = goalStates(snapshot, [g])[0];
     if (!st) continue;
     if (st.met) {
@@ -1390,7 +1429,13 @@ export function renderStopSummary(snapshot: TreeSnapshot): string[] {
     );
   }
   const never = snapshot.surfaces.filter((s) => s.status === "open" && (s.attempts ?? 0) === 0);
-  if (never.length > 0) out.push(`攻击面还有 ${never.length} 条没分析`);
+  if (never.length > 0) {
+    out.push(
+      snapshot.loop?.deep
+        ? `子问题还有 ${never.length} 条没回答`
+        : `攻击面还有 ${never.length} 条没分析`,
+    );
+  }
   return out;
 }
 
@@ -1400,8 +1445,12 @@ export function describeApproach(a: GoalApproach): string {
   const bits = [
     `${f.id} [${f.severity ?? "unrated"}] ${f.impact ?? "(no impact)"}`,
     f.preAuth === true ? "preAuth" : f.preAuth === false ? "post-auth" : "auth 未评估",
-    `${a.blockers} 个门`,
   ];
+  // WHAT IS STILL MISSING, not just how many gates: "0 个门" on a finding that cannot satisfy the goal at all
+  // reads as "it should already be met".
+  const gaps = a.gaps.filter(Boolean);
+  if (gaps.length > 0) bits.push(`还差：${gaps.join("、")}`);
+  else bits.push("门已全开（未达成的目标不在此发现上）");
   return bits.join(" · ");
 }
 
@@ -4603,18 +4652,23 @@ export function renderSecReport(
       lines.push("");
       lines.push(t.runSummaryExcludedTitle);
       for (const f of excluded.slice(0, 8)) {
-        lines.push(t.runSummaryExcludedLine(f.id, f.severity ?? "unrated", clip(f.pursuitClosed ?? "", 200)));
+        lines.push(t.runSummaryExcludedLine(f.id, f.severity ?? t.rowUnrated.replace(/\*/g, ""), clip(f.pursuitClosed ?? "", 200)));
       }
-      if (excluded.length > 8) lines.push(`- … 还有 ${excluded.length - 8} 条`);
+      if (excluded.length > 8) lines.push(t.runSummaryExcludedMore(excluded.length - 8));
     }
     lines.push("");
     // Nothing to say when the run never had a list: the 攻击面 section already says "这次运行没有枚举攻击面", and
     // "every item was visited" over an empty list would be a claim about work that did not exist.
     if (snapshot.surfaces.length > 0) {
+    // A DEEP RUN ENUMERATES SUB-QUESTIONS. Calling them "攻击面没分析" tells the reader the run covered a
+    // sweep it never attempted.
+    const deepRun = Boolean(snapshot.loop?.deep);
     lines.push(
       neverAnalysed.length === 0
-        ? t.runSummaryNothingLeft
-        : t.runSummaryLeft(
+        ? deepRun
+          ? t.runSummaryNothingLeftDeep
+          : t.runSummaryNothingLeft
+        : (deepRun ? t.runSummaryLeftDeep : t.runSummaryLeft)(
             neverAnalysed.length,
             neverAnalysed
               .slice(0, 6)
