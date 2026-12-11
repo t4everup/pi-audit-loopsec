@@ -1349,6 +1349,14 @@ export interface ResearchPatch {
   model?: string[];
   ruledOut?: { text: string; reason: string }[];
   dropOpen?: string[];
+  /**
+   * Required IN SPIRIT when `direction` changes: why the old line is finished.
+   *
+   * The operator's complaint was that a line ended by moving on rather than by being closed: "发现了一个口子，
+   * 然后执行没发现就结束了". A direction change without a closure reason is that failure written down, so it is
+   * warned about loudly (never refused — refusing would leave the run pointed at a dead line with no way out).
+   */
+  closedThread?: string;
 }
 
 /** Keep the memory readable in a prompt: a research state is a summary, not an archive. */
@@ -1421,8 +1429,51 @@ export function recordResearch(
   const dropped = cleanLines(patch.dropOpen, 20);
   const openAfter = dropped.length > 0 ? open.filter((q) => !dropped.some((d) => q.includes(d) || d.includes(q))) : open;
 
+  // A NO-OP UPDATE IS NOT PROGRESS — AND IT IS NOT WRITTEN.
+  //
+  // `judgeRound` counts "the research memory was updated this round" as production, which is right: revising a
+  // direction is real work. But a model that re-sends the same direction and the same next step every round
+  // would then be productive forever while learning nothing — and the thread it is "digging" would never be
+  // declared dry. So an update that changes nothing is answered honestly and skipped.
+  const sameAsBefore =
+    (direction ?? "") === (prev.direction ?? "") &&
+    (why ?? "") === (prev.why ?? "") &&
+    (next ?? "") === (prev.next ?? "") &&
+    JSON.stringify(openAfter) === JSON.stringify(prev.open) &&
+    JSON.stringify(model) === JSON.stringify(prev.model) &&
+    ruledOut.length === prev.ruledOut.length;
+  if (sameAsBefore) {
+    return {
+      ok: true,
+      value: prev,
+      warnings: [
+        "研究状态一个字都没变，所以没有写入 —— 这一轮在记录上算「没有进展」。",
+        "这不是惩罚。如果你的判断确实没变，那说明这一轮读的东西没有说服你任何方向；把它写成一条 `sec_observe`（读到的事实）或 `ruledOut`（试过不通，为什么），或者让 `next` 具体到下一轮真的要做的那一件事。",
+      ],
+    };
+  }
+
   if (prev.direction && direction && prev.direction !== direction) {
-    warnings.push(`研究方向已改变：\n  之前：${clip(prev.direction, 100)}\n  现在：${clip(direction, 100)}\n（这是允许的、也常常是对的；报告里会留下这次转向。）`);
+    const closed = asText(patch.closedThread).replace(/\s+/g, " ").trim();
+    // 12, not 20: a complete Chinese closure reason is often a dozen characters ("线二的最后一跳是架构边界").
+    // Length thresholds have punished Chinese prompts four times in this codebase; the floor only has to exclude
+    // junk like "ok" or "done".
+    if (closed.length < 12) {
+      // THE THREAD THAT "ENDED" BY MOVING ON. This is the operator's complaint, exactly: 发现了一个口子,
+      // 执行没发现就结束. A direction change without a closure reason means the old line was abandoned at its
+      // hardest point, and the next round starts over somewhere easier — so the opening is never dug out.
+      warnings.push(
+        `换方向了但没有说清上一条为什么走到底。\n  之前：${clip(prev.direction, 100)}\n  现在：${clip(direction, 100)}\n` +
+          `**「执行了但没发现」不是走到底。** 走到底只有三种：假设成立（补物证）、被彻底证伪（说清最后一跳为什么不通）、` +
+          `或者在某个门上需要别人给东西（sec_goal block= / sec_finding blockers）。\n` +
+          `下次换方向时传 \`closedThread=\"为什么上一条结束了\"\` —— 报告会留下这次转向的依据。`,
+      );
+    } else {
+      warnings.push(
+        `研究方向已改变（上一条已交待）：\n  之前：${clip(prev.direction, 100)}\n  现在：${clip(direction, 100)}\n` +
+          `  结束理由：${clip(closed, 160)}`,
+      );
+    }
   }
 
   const research: SecResearch = {
@@ -1431,6 +1482,8 @@ export function recordResearch(
     ...(direction ? { direction: clip(direction, RESEARCH_LIMITS.line) } : {}),
     ...(why ? { why: clip(why, RESEARCH_LIMITS.line) } : {}),
     ...(next ? { next: clip(next, RESEARCH_LIMITS.line) } : {}),
+    // THREAD DEPTH. Same direction as last round means the thread continued; a new direction starts at 1.
+    threadRound: direction && prev.direction === direction ? (prev.threadRound ?? 1) + 1 : direction ? 1 : prev.threadRound,
     open: openAfter,
     model,
     ruledOut,
@@ -4336,6 +4389,117 @@ export function renderEvidenceLedger(snapshot: TreeSnapshot, requireReproduced =
 }
 
 /**
+ * THE CONTINUATION BRIEF — the round that is NOT a new assignment.
+ *
+ * This is the fix for the operator's complaint, stated in their words: "发现了一个口子，然后执行没发现就结束了，但可能
+ * 是没有深度分析，然后就跳到下一轮了，这样永远发现不了问题".
+ *
+ * A round boundary is a transport artefact: the harness re-invokes the model and something has to be said to it.
+ * What was said was a fresh research brief — "decide what is most valuable to do now" — and that framing invites
+ * exactly the wrong move: the model treats the previous line as delivered, reports its inconclusive attempt, and
+ * picks something else next time. The opening is never dug out, because nothing ever told it that the line was
+ * still open.
+ *
+ * So while a thread is open, the brief says the opposite: you are still on THIS line, here is where you got to,
+ * here is what you have not explained — keep going. Leaving requires an explicit act, and there are only three
+ * legitimate ones.
+ */
+export function renderContinueBrief(
+  snapshot: TreeSnapshot,
+  objective: string,
+  round: number,
+  opts: SecBriefOptions = {},
+): string {
+  const r = snapshot.loop?.research;
+  const lines: string[] = [];
+  const spent = r?.threadRound ?? 1;
+  lines.push(`[SEC ROUND ${round} — RESEARCH · CONTINUE: ${clip(r?.direction ?? "", 80)}]`);
+  lines.push("");
+  lines.push(`Objective: ${objective}`);
+  lines.push("");
+  lines.push(
+    `## 你还在这条线上（第 ${spent} 轮）`,
+  );
+  lines.push("");
+  if (r?.direction) lines.push(`**正在追**：${r.direction}`);
+  if (r?.why) lines.push(`**为什么值得追**：${r.why}`);
+  lines.push("");
+  lines.push("**这一轮继续它。不要换题。**");
+  lines.push("");
+
+  // WHERE IT GOT TO, so continuing does not mean re-deriving.
+  const prior = [...secRunRounds(snapshot)].reverse().find((x) => x.kind === "research" && (x.detail ?? "") !== "");
+  if (prior?.detail) {
+    lines.push(`上一轮的实际结果：${clip(prior.detail, 300)}`);
+    lines.push("");
+  }
+  if (r?.next) {
+    lines.push(`**你自己定的下一步**：${r.next}`);
+    lines.push(
+      "如果它已经做完了，先说清结果是什么，再定下一个 —— 但仍在**同一条线**上。",
+    );
+    lines.push("");
+  }
+  if (r?.open && r.open.length > 0) {
+    lines.push(`**还没回答的问题**（${r.open.length}）—— 它们就是这条线还没走到底的证据：`);
+    for (const q of r.open.slice(0, 8)) lines.push(`- ${q}`);
+    lines.push("");
+  }
+
+  // ---- THE RULE THAT MAKES DEPTH POSSIBLE -------------------------------------------------------
+  lines.push("## 「试了没结果」不是这条线的终点");
+  lines.push("");
+  lines.push(
+    "一次尝试失败，只说明**那个假设**不成立。那条线索还在：换一个假设、换一个入口、换一层调用，继续在这条线上。",
+  );
+  lines.push("");
+  lines.push("这条线只有三种方式**结束**（都要写进 `sec_research`）：");
+  lines.push("");
+  lines.push(
+    "1. **成立了** —— `sec_finding` 补上物证，`sec_update` 去掉 `assumptions`，它变成「已证实」。",
+  );
+  lines.push(
+    "2. **被彻底证伪** —— 不是「我没找到」，而是「最后一跳为什么一定不通」说清楚了。用 `ruledOut` 记下，并换方向：",
+  );
+  lines.push(
+    "   `sec_research direction=\"下一条\" closedThread=\"上一条为什么走到底了\"`",
+  );
+  lines.push(
+    "3. **卡在需要别人的东西上** —— `sec_finding blockers=[...]` 或 `sec_goal block=`。它会进报告，运行会等你。",
+  );
+  lines.push("");
+  lines.push("**除此之外都算这一条还没走完。** 觉得它没价值了，也要用上面第 2 条说明它为什么没价值 —— 一句话也行，");
+  lines.push("但那句话会留在报告里，是这个决定唯一的依据。");
+
+  // ---- THE EVIDENCE, COMPACT ----------------------------------------------------------------
+  const counts = evidenceCounts(snapshot);
+  if (counts.total > 0) {
+    lines.push("");
+    lines.push(`## 手上有什么`);
+    lines.push(
+      `- 发现 ${counts.total} 条${renderEvidenceLedger(snapshot).length > 0 ? `（${renderEvidenceLedger(snapshot).join("")}）` : ""}` +
+        ` · 观察 ${snapshot.observations.length} 条`,
+    );
+    const suspected = findingsInState(snapshot, "suspected");
+    for (const f of suspected.slice(0, 4)) {
+      lines.push(
+        `- 待验证：${f.id} [${f.severity ?? "?"}] ${clip(f.title, 90)}` +
+          (f.location ? ` — ${f.location.file}:${f.location.line}` : ""),
+      );
+    }
+  }
+
+  lines.push("");
+  lines.push("## 收尾");
+  lines.push("");
+  lines.push(
+    "`sec_research` 至少更新 `next`（下一轮具体做什么）和 `open`（还差什么）。同一条线上，`direction` **保持不变** —— " +
+      "保持不变的更新才说明你还在挖；变了就说明你换了题，那时要写 `closedThread`。",
+  );
+  return lines.join("\n");
+}
+
+/**
  * The autonomous round.
  *
  * There is deliberately NO stage list, NO checklist of vulnerability classes and NO priority table here. The
@@ -5925,6 +6089,14 @@ export function secRoundBrief(
   // combine. A goal run's default round is this one — the model reads its memory and decides — and there is
   // no assigned item, because assigning one would be the pipeline taking the decision back.
   if (autonomous) {
+    // A THREAD IS OPEN UNTIL THE MODEL SAYS OTHERWISE. `threadRound >= 2` means the last update did not change
+    // the direction, i.e. the previous round was still on the same line — so this round is a CONTINUATION, not a
+    // fresh assignment. That distinction is what makes depth possible: a fresh brief every round invites the
+    // model to treat an inconclusive attempt as a finished line and pick something easier.
+    const threadRound = snapshot.loop?.research?.threadRound ?? 0;
+    if (threadRound >= 2) {
+      return withWrapUp(renderContinueBrief(snapshot, objective, round, opts), wrapUp);
+    }
     return withWrapUp(renderResearchBrief(snapshot, objective, round, opts), wrapUp);
   }
   const item = nextOpenSurface(snapshot, opts.digBudget ?? SEC_DIG_BUDGET);

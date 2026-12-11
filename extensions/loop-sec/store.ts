@@ -1340,6 +1340,9 @@ function normalizeResearch(value: unknown): SecResearch | null {
     ...(str(o.direction) ? { direction: str(o.direction)! } : {}),
     ...(str(o.why) ? { why: str(o.why)! } : {}),
     ...(str(o.next) ? { next: str(o.next)! } : {}),
+    ...(typeof o.threadRound === "number" && Number.isFinite(o.threadRound)
+      ? { threadRound: Math.max(0, Math.floor(o.threadRound)) }
+      : {}),
     open: lines(o.open, 60),
     model: lines(o.model, 60),
     ruledOut,

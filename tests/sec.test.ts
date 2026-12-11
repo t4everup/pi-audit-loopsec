@@ -7287,8 +7287,12 @@ test("recordResearch warns about a decision nobody can argue with, and about a d
   // A direction change is flagged rather than silently applied.
   recordResearch(cwd, { direction: "方向一" });
   const c = recordResearch(cwd, { direction: "方向二" });
-  assert.match(c.ok ? c.warnings.join(" ") : "", /研究方向已改变/);
+  assert.match(c.ok ? c.warnings.join(" ") : "", /换方向了但没有说清上一条为什么走到底/);
   assert.match(c.ok ? c.warnings.join(" ") : "", /方向一/);
+  // With a closure reason the same change is recorded as a deliberate end of the line.
+  const d = recordResearch(cwd, { direction: "方向三", closedThread: "方向二那条的最后一跳是架构边界，本部署不可达" });
+  assert.match(d.ok ? d.warnings.join(" ") : "", /上一条已交待/);
+  assert.match(d.ok ? d.warnings.join(" ") : "", /为什么上一条结束了|结束理由/);
 });
 
 test("OPEN and MODEL REPLACE, RULEDOUT APPENDS — and the bounds keep the prompt finite", () => {
@@ -7530,4 +7534,115 @@ test("COMBINE is triggered by what LANDED, not by how many turns went by", () =>
   // A GOAL run does not fall back to the round cadence: no new findings, no combine.
   const goalSnap = { ...withCombine, loop: { ...loop, goals: [] } } as never;
   assert.equal(shouldCombine(goalSnap), false);
+});
+
+
+// =================================================================
+// THE THREAD — an inconclusive attempt is not the end of a line
+// =================================================================
+//
+// The operator's complaint, in their words: "发现了一个口子，然后执行没发现就结束了，但可能是没有深度分析，然后就跳到
+// 下一轮了，这样永远发现不了问题". The cause was the ROUND BOUNDARY: every round was handed a fresh research
+// brief ("decide what is most valuable now"), which frames the previous line as DELIVERED. So an inconclusive
+// attempt closed it, and the model picked something easier next time.
+
+test("a thread that is still open gets a CONTINUATION brief that forbids switching topics", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "挖掘登录逻辑的漏洞", plateauWindow: 12, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  recordGoal(cwd, { text: "找到登录接口一条认证前可达的绕过链", impact: "auth-bypass", preAuth: true });
+
+  // Round 1 of the thread: a normal research brief, which OPENS the line.
+  modelActed();
+  recordResearch(cwd, {
+    direction: "确认失败分支写入的 session 是否可用",
+    why: "登录失败分支不 return，直接走到 create_session",
+    next: "读 auth/store.py 的 create_session",
+    open: ["失败分支的 session 是否在响应里下发"],
+  });
+  const opening = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(opening.split("\n")[0]!, /— RESEARCH]/);
+  assert.match(opening, /没有给你指定对象/, "the opening round is still free-form");
+
+  // Round 2: the attempt was inconclusive, but the DIRECTION did not change. That must NOT read as a new task.
+  modelActed();
+  recordObservation(cwd, {
+    text: "create_session 只在成功分支调用，失败分支写的是另一个 cookie",
+    location: { file: "auth/store.py", line: 88 },
+  });
+  recordResearch(cwd, { next: "追那个另一个 cookie 在哪里被读、会不会被当成已认证", open: ["另一个 cookie 的读取点"] });
+  const cont = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(cont.split("\n")[0]!, /CONTINUE/, "the round says it is a continuation");
+  assert.match(cont, /## 你还在这条线上（第 2 轮）/);
+  assert.match(cont, /\*\*这一轮继续它。不要换题。\*\*/);
+  assert.match(cont, /## 「试了没结果」不是这条线的终点/);
+  assert.match(cont, /一次尝试失败，只说明\*\*那个假设\*\*不成立/, "a failed attempt refutes a hypothesis, not the line");
+  assert.match(cont, /它只有三种方式\*\*结束\*\*|这条线只有三种方式\*\*结束\*\*/);
+  assert.match(cont, /closedThread=/, "and leaving requires saying why");
+  assert.match(cont, /还在同一条\*\*线\*\*上|仍在\*\*同一条线\*\*上/, "even a finished next step stays on the line");
+  // It does NOT re-ask the free-form question, which is what invited the switch.
+  assert.doesNotMatch(cont, /你自己判断这一轮最值得弄清楚的是什么/);
+});
+
+test("changing direction ENDS the thread and gets a fresh brief — with a warning if no closure reason", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 12, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  modelActed();
+  recordResearch(cwd, { direction: "线一", why: "w", next: "n" });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  modelActed();
+  recordResearch(cwd, { next: "n2" }); // still line one
+  assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /CONTINUE/);
+
+  // Switching WITHOUT a closure reason: allowed (it may be right), loudly warned, and the thread restarts at 1.
+  modelActed();
+  const switched = recordResearch(cwd, { direction: "线二", why: "w", next: "n" });
+  assert.match(switched.ok ? switched.warnings.join(" ") : "", /换方向了但没有说清上一条为什么走到底/);
+  assert.match(switched.ok ? switched.warnings.join(" ") : "", /「执行了但没发现」不是走到底/);
+  assert.equal(loadSec(cwd).snapshot.loop!.research!.threadRound, 1, "a new line starts at round 1");
+  const fresh = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.doesNotMatch(fresh.split("\n")[0]!, /CONTINUE/, "a new line gets the open·ended brief again");
+
+  // WITH a closure reason, the same change is recorded as a deliberate end.
+  modelActed();
+  const closed = recordResearch(cwd, { direction: "线三", why: "w", next: "n", closedThread: "线二的最后一跳是架构边界，本部署不可达" });
+  assert.match(closed.ok ? closed.warnings.join(" ") : "", /上一条已交待/);
+  assert.match(closed.ok ? closed.warnings.join(" ") : "", /结束理由/);
+});
+
+test("a NO-OP research update is not progress — re-sending the same state cannot keep a dry line alive", () => {
+  // Without this, a model could re-send an unchanged direction every round and the plateau would never fire —
+  // a thread that learned nothing would look infinitely productive.
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  modelActed();
+  recordResearch(cwd, { direction: "线一", why: "w", next: "n", open: ["q1"] });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+
+  const before = loadSec(cwd).snapshot.loop!.research!;
+  modelActed();
+  const same = recordResearch(cwd, { direction: "线一", why: "w", next: "n", open: ["q1"] });
+  assert.equal(same.ok, true, "answered, not refused — the state is unchanged, which is allowed");
+  assert.match(same.ok ? same.warnings.join(" ") : "", /一个字都没变/);
+  assert.match(same.ok ? same.warnings.join(" ") : "", /没有进展/);
+  assert.equal(loadSec(cwd).snapshot.loop!.research!.at, before.at, "nothing was written");
+
+  // So a run that only re-sends its state still runs out of road.
+  let stopped = false;
+  for (let i = 0; i < 6; i += 1) {
+    modelActed();
+    recordResearch(cwd, { direction: "线一", why: "w", next: "n", open: ["q1"] });
+    if (tickLoop(cwd, loadSec(cwd).snapshot).action !== "sent") { stopped = true; break; }
+  }
+  assert.equal(stopped, true, "re-sending an unchanged state is not production");
 });

@@ -1279,6 +1279,18 @@ export interface SecResearch {
   direction?: string;
   /** Why THIS is the highest-value thing to do next. The decision's justification, not its narration. */
   why?: string;
+  /**
+   * How many rounds have been spent on the CURRENT direction.
+   *
+   * This is what turns a series of rounds into a THREAD. Without it every round was a fresh assignment: the
+   * model would find an opening, try one thing, not succeed, and the next brief would read like a new task - so
+   * it moved on, and the opening was never dug out. Measured complaint from the operator: "发现了一个口子，然后
+   * 执行没发现就结束了 … 永远发现不了问题".
+   *
+   * A thread only ends when the model SAYS it ended (a new direction, with the old one's closure recorded).
+   * Until then the brief is a continuation that forbids switching topics.
+   */
+  threadRound?: number;
   /** The next concrete action, small enough to finish in one round. */
   next?: string;
   /** Questions I have opened and not yet answered. */
