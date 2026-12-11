@@ -1265,7 +1265,55 @@ export interface SecConstraint {
   text: string;
 }
 
+/**
+ * What the researcher knows and what it is doing about it.
+ *
+ * The fields are the questions a fresh round cannot answer on its own: where am I, why here, what next, what
+ * is still unexplained, what does this project look like, and what have I already proved is a dead end.
+ */
+export interface SecResearch {
+  at: string;
+  /** The round this state was last updated in. */
+  round: number;
+  /** What I am researching now, in one sentence. */
+  direction?: string;
+  /** Why THIS is the highest-value thing to do next. The decision's justification, not its narration. */
+  why?: string;
+  /** The next concrete action, small enough to finish in one round. */
+  next?: string;
+  /** Questions I have opened and not yet answered. */
+  open: string[];
+  /**
+   * PROJECT COGNITION: architecture, entrypoints, the auth/authorisation scheme, the data flow that matters,
+   * the trust boundaries. One line each, written to be read by a round that has never seen the file.
+   */
+  model: string[];
+  /**
+   * NEGATIVE MEMORY that is not a finding and not a surface clearance: "this is not a thing", with the reason.
+   * A closed pursuit covers a ruled-out GATE and a clearance a ruled-out PLACE; this covers a ruled-out IDEA
+   * ("the whole plugin subsystem is disabled in this build"), which is what stops a run re-walking it.
+   */
+  ruledOut: { text: string; reason: string; at: string }[];
+}
+
+/**
+ * HOW FIRMLY A FINDING IS ESTABLISHED — the four states a research record may be in.
+ *
+ * Derived from what the finding already carries rather than stored, so a record cannot claim a state its own
+ * evidence contradicts (the same discipline as `reachesTheBar`).
+ *
+ *   confirmed — nothing left to establish: no open gate, no unproven assumption, and a real artifact behind it
+ *               (with `requireReproduced` goals, only a reproduced run counts).
+ *   rejected  — the run PROVED it cannot be reached (`pursuitClosed`); this is a result, and re-walking it is
+ *               waste.
+ *   blocked   — someone else has to provide something (a live instance, a credential, internal position).
+ *   suspected — everything else: a lead with evidence, not yet nailed down.
+ */
+export const EVIDENCE_STATES = ["confirmed", "suspected", "rejected", "blocked"] as const;
+export type EvidenceState = (typeof EVIDENCE_STATES)[number];
+
 export interface AuditLoopState {
+
   kind: AuditLoopKind;
   objective: string;
   /** null for `/loop` — it has no finish line. */
@@ -1301,6 +1349,19 @@ export interface AuditLoopState {
    * plateau. The distinction cannot be made by `goals.length > 0`, or the declaration round would look
    * like an ordinary sweep and the run would never ask for goals.
    */
+  /**
+   * THE RESEARCH MEMORY — what makes the next round a CONTINUATION instead of a restart.
+   *
+   * Every round of an autonomous run starts by reading this and ends by updating it. Without it each round
+   * re-derives the same project understanding from scratch (measured on a real 25-round run: three separate
+   * rounds rediscovered the same docstore topology), and nothing records WHY the run is looking where it is
+   * looking - so a later round cannot disagree with an earlier judgement, only repeat it.
+   *
+   * Structured on purpose: a direction, a reason, a next step, the open questions, the project model, and what
+   * has been ruled out. NOT a chain of thought - the reasoning that produced a conclusion does not have to be
+   * replayed, but the conclusion, its evidence and the decision it drove do.
+   */
+  research?: SecResearch;
   goals?: SecGoal[];
   /**
    * The best goal tally reached so far, and the round it was reached at — how the GOAL-DISTANCE plateau
@@ -1567,7 +1628,16 @@ export type RoundKind =
   /** `/loopSEC`: spend one round asking whether two recorded findings form a chain. */
   | "combine"
   /** `/goalsec`: the declaration round — decompose the objective into verifiable goals + constraints. */
-  | "goal";
+  | "goal"
+  /**
+   * `/goalsec`: an AUTONOMOUS round — the model decides what to research, with its own memory in front of it.
+   *
+   * This kind exists because a fixed pipeline (recon -> surface -> analyze) is not how a researcher works: the
+   * understanding, the surface, the hypotheses and the verification are things to REACH FOR when the current
+   * question needs them, not stages to complete in order. A research round has no assigned target; it has a
+   * memory and a decision to make.
+   */
+  | "research";
 
 export const ROUND_KINDS: readonly RoundKind[] = [
   "recon",
@@ -1582,6 +1652,7 @@ export const ROUND_KINDS: readonly RoundKind[] = [
   "analyze",
   "combine",
   "goal",
+  "research",
 ];
 
 export interface RoundRecord {
@@ -1686,6 +1757,17 @@ export interface RoundRecord {
   surfacePhase?: boolean;
   /** The human-readable round summary, persisted so the ledger can be rebuilt. */
   summary: string[];
+  /**
+   * WHAT THE ROUND ACTUALLY DID, written when it is evaluated.
+   *
+   * `summary` is the brief that was handed out — what the round was ASKED to do. This is the other half, and
+   * until it existed the record of a finished round was its kind plus its brief: "round 12: research" and
+   * never "round 12: research memory updated - 方向 X". `judgeRound` computed it for every round and it was
+   * discarded, because there was no field to hold it.
+   *
+   * Absent while a round is in flight (no verdict yet).
+   */
+  detail?: string;
 }
 
 // -----------------------------------------------------------------

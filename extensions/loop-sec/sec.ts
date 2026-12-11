@@ -78,6 +78,8 @@ import {
   type SecObservation,
   type SecFindingStep,
   type RoundRecord,
+  type EvidenceState,
+  type SecResearch,
   type SecSurface,
   type SecClearedClass,
   type SecSurfaceKind,
@@ -1247,6 +1249,13 @@ export function renderWrapUp(loop: AuditLoopState | null | undefined): string {
   lines.push("  - **`sec_finding`** —— 有物证的一跳就够立一条（`file:line` 或摘录）；部分链也可以记，");
   lines.push("    剩下的用 `assumptions` 标 `[假设]`，报告会把它算作「未证实」而不是当成结论。");
   lines.push("  - **`sec_observe`** —— 这一轮读到的事实，哪怕没结论。下一轮用不上，但**人**能用上。");
+  // A research run has a THIRD kind of landing, and it is the one that keeps the work continuous: where the
+  // run got to and what is still open. Without this line the last round writes findings and forgets its own
+  // direction — so a later `resume` starts intelligent about the code and blank about the research.
+  if (loop.research || Array.isArray(loop.goals)) {
+    lines.push("  - **`sec_research`** —— 研究方向、为什么、下一步、还没解决的问题。");
+    lines.push("    这是运行停下来时唯一能说明「研究到哪了」的东西；不写，`resume` 之后方向就没了。");
+  }
   lines.push("");
   lines.push("如果这个运行有目标，现在检查一遍：`sec_update` 不能替你封目标，但一条满足条件的 finding 会。");
   lines.push("--- END WRAP-UP ---");
@@ -1317,6 +1326,171 @@ export interface GoalApproach {
    * "最接近 · 0 个门", which says "this should already be met" when in fact it cannot satisfy the goal at all.
    */
   gaps: string[];
+}
+
+// ==================================================================================================
+// THE RESEARCH MEMORY
+// ==================================================================================================
+
+/**
+ * One round's update to the research memory.
+ *
+ * Semantics, chosen so a round cannot silently grow the prompt without bound:
+ *   direction / why / next   replaced when given (a decision is a statement about NOW)
+ *   open / model             replaced when given (current state: write the whole list you hold)
+ *   ruledOut                 appended and deduped (a growing log of dead ends, each with its reason)
+ *   dropOpen                 removed from `open` (a question that got answered or stopped mattering)
+ */
+export interface ResearchPatch {
+  direction?: string;
+  why?: string;
+  next?: string;
+  open?: string[];
+  model?: string[];
+  ruledOut?: { text: string; reason: string }[];
+  dropOpen?: string[];
+}
+
+/** Keep the memory readable in a prompt: a research state is a summary, not an archive. */
+const RESEARCH_LIMITS = { open: 12, model: 24, ruledOut: 40, line: 240 } as const;
+
+function cleanLines(value: unknown, limit: number): string[] {
+  const list = Array.isArray(value) ? value : [];
+  const out: string[] = [];
+  for (const item of list) {
+    const line = asText(item).replace(/\s+/g, " ").trim();
+    if (!line) continue;
+    if (out.includes(line)) continue;
+    out.push(clip(line, RESEARCH_LIMITS.line));
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * Merge a patch into the run's research memory and write it to the log.
+ *
+ * This is the ONE write path for research state, so "每轮结束时更新研究状态" has a single implementation and a
+ * single event type — a later round cannot be looking at a stale copy while a newer one exists elsewhere.
+ *
+ * Warnings, not refusals: a decision without a reason is weaker but still a decision, and refusing it would
+ * leave the run with NO direction when the model is mid-thought. The warning says what is missing; the record
+ * keeps what was said.
+ */
+export function recordResearch(
+  projectRoot: string,
+  patch: ResearchPatch,
+  at = nowIso(),
+): Result<SecResearch> {
+  const snapshot = loadSec(projectRoot).snapshot;
+  const loop = snapshot.loop;
+  if (!loop) {
+    return { ok: false, errors: ["no run in this project — start one before recording research state"] };
+  }
+  const prev: SecResearch = loop.research ?? { at, round: loop.round, open: [], model: [], ruledOut: [] };
+  const warnings: string[] = [];
+
+  const direction = patch.direction !== undefined ? asText(patch.direction).replace(/\s+/g, " ").trim() : prev.direction;
+  const why = patch.why !== undefined ? asText(patch.why).replace(/\s+/g, " ").trim() : prev.why;
+  const next = patch.next !== undefined ? asText(patch.next).replace(/\s+/g, " ").trim() : prev.next;
+  if (next && !why) {
+    warnings.push(
+      "你定了下一步但没有说为什么 —— 下一轮只看到「做什么」，看不到「凭什么」，于是它无法反对这个判断。`why` 是决策依据，不是旁白。",
+    );
+  }
+
+  // REPLACE semantics for the two "current state" lists: what you hold now is what the next round reads.
+  const open = patch.open !== undefined ? cleanLines(patch.open, RESEARCH_LIMITS.open) : [...prev.open];
+  const model = patch.model !== undefined ? cleanLines(patch.model, RESEARCH_LIMITS.model) : [...prev.model];
+
+  // APPEND semantics for dead ends — deduped by text so repeating one is a no-op, not a duplicate.
+  const ruledOut = [...prev.ruledOut];
+  for (const item of Array.isArray(patch.ruledOut) ? patch.ruledOut : []) {
+    const text = asText(item?.text).replace(/\s+/g, " ").trim();
+    const reason = asText(item?.reason).replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    if (!reason) {
+      warnings.push(`「${clip(text, 60)}」被排除了但没说为什么 —— 一条没有理由的排除，下一轮会重新走一遍。`);
+    }
+    if (ruledOut.some((r) => r.text === text)) continue;
+    ruledOut.push({ text: clip(text, RESEARCH_LIMITS.line), reason: clip(reason, RESEARCH_LIMITS.line), at });
+  }
+  // Trim from the FRONT: the oldest dead ends are the least likely to be re-walked.
+  while (ruledOut.length > RESEARCH_LIMITS.ruledOut) ruledOut.shift();
+
+  const dropped = cleanLines(patch.dropOpen, 20);
+  const openAfter = dropped.length > 0 ? open.filter((q) => !dropped.some((d) => q.includes(d) || d.includes(q))) : open;
+
+  if (prev.direction && direction && prev.direction !== direction) {
+    warnings.push(`研究方向已改变：\n  之前：${clip(prev.direction, 100)}\n  现在：${clip(direction, 100)}\n（这是允许的、也常常是对的；报告里会留下这次转向。）`);
+  }
+
+  const research: SecResearch = {
+    at,
+    round: loop.round,
+    ...(direction ? { direction: clip(direction, RESEARCH_LIMITS.line) } : {}),
+    ...(why ? { why: clip(why, RESEARCH_LIMITS.line) } : {}),
+    ...(next ? { next: clip(next, RESEARCH_LIMITS.line) } : {}),
+    open: openAfter,
+    model,
+    ruledOut,
+  };
+
+  if (!appendSecEvent(projectRoot, { type: "research_updated", at, research })) {
+    return { ok: false, errors: ["the research state could not be written to the log"] };
+  }
+  return { ok: true, value: research, warnings };
+}
+
+/**
+ * HOW FIRMLY A FINDING IS ESTABLISHED — derived, never stored, so a record cannot claim a state its own
+ * evidence contradicts.
+ *
+ * rejected  — a closed pursuit: the run PROVED this cannot be reached. A result, and re-walking it is waste.
+ * blocked   — an open gate remains, so the run cannot settle it alone.
+ * confirmed — no gate, no unproven assumption, an artifact behind it (and a reproduction when the goal demands
+ *             one).
+ * suspected — everything else: a lead with evidence that is not yet nailed down.
+ */
+export function findingEvidenceState(f: SecFinding, requireReproduced = false): EvidenceState {
+  // DEFENSIVE AT THE BOUNDARY, like every other coercion in this codebase: an exported predicate that THROWS
+  // on a missing argument escapes as "Extension error" in a tool call, and the honest answer for a finding
+  // nobody can hand it is the weakest state, not a crash.
+  if (!f || typeof f !== "object") return "suspected";
+  if (f.pursuitClosed) return "rejected";
+  const gates = (f.blockers ?? []).length;
+  if (gates > 0) return "blocked";
+  if ((f.assumptions ?? []).length > 0) return "suspected";
+  if (requireReproduced && f.verification?.verdict !== "reproduced") return "suspected";
+  // An artifact is the floor for "confirmed": without a location or an excerpt there is nothing to check.
+  const hasArtifact = Boolean(f.location) || Boolean(f.evidence);
+  return hasArtifact ? "confirmed" : "suspected";
+}
+
+export interface EvidenceCounts {
+  confirmed: number;
+  suspected: number;
+  rejected: number;
+  blocked: number;
+  total: number;
+}
+
+export function evidenceCounts(snapshot: TreeSnapshot, requireReproduced = false): EvidenceCounts {
+  const counts: EvidenceCounts = { confirmed: 0, suspected: 0, rejected: 0, blocked: 0, total: 0 };
+  for (const f of snapshot.findings) {
+    counts[findingEvidenceState(f, requireReproduced)] += 1;
+    counts.total += 1;
+  }
+  return counts;
+}
+
+/** Which findings are in one state. Used by the brief, which names them rather than only counting them. */
+export function findingsInState(
+  snapshot: TreeSnapshot,
+  state: EvidenceState,
+  requireReproduced = false,
+): SecFinding[] {
+  return snapshot.findings.filter((f) => findingEvidenceState(f, requireReproduced) === state);
 }
 
 /**
@@ -4057,6 +4231,196 @@ export function renderSecSurfaceBrief(
   return lines.join("\n");
 }
 /**
+ * THE MEMORY A RESEARCH ROUND STARTS FROM.
+ *
+ * `full` is for the autonomous round itself; `digest` is one line for the nudged rounds (pursue, combine) so
+ * a 6-round run does not carry the same 3KB of state six times. Nothing is lost either way — the full state is
+ * one tool call away (`sec_research` reads it back) — and the digest still carries the direction and the next
+ * step, which is the part a round needs in order not to contradict itself.
+ */
+export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "digest" = "full"): string[] {
+  const r = snapshot.loop?.research;
+  if (!r) {
+    return [
+      "## 研究记忆（空）",
+      "这一轮你没有之前的记忆 —— 你是从零开始的。**本轮务必用 `sec_research` 写下你读到的项目认知和下一步**，",
+      "否则下一轮也会从零开始，这次研究就退化成了一串互不相干的扫描。",
+    ];
+  }
+  const out: string[] = [];
+  if (mode === "digest") {
+    const bits = [
+      r.direction ? `方向：${clip(r.direction, 120)}` : "",
+      r.next ? `下一步：${clip(r.next, 120)}` : "",
+      r.open.length > 0 ? `未解决 ${r.open.length} 条` : "",
+    ].filter(Boolean);
+    if (bits.length > 0) out.push(`> ${bits.join(" · ")}`);
+    return out;
+  }
+  out.push("## 你的研究记忆");
+  out.push("");
+  if (r.direction) out.push(`**当前方向**：${r.direction}`);
+  if (r.why) out.push(`**为什么是它**：${r.why}`);
+  if (r.next) out.push(`**下一步（你自己定的）**：${r.next}`);
+  if (!r.direction && !r.next) {
+    out.push("上一轮没有留下方向或下一步 —— 这一轮需要重新判断，并把判断写下来。");
+  }
+  if (r.model.length > 0) {
+    out.push("");
+    out.push(`**项目认知**（你在前几轮建立起来的，不必重新发现）：`);
+    for (const line of r.model) out.push(`- ${line}`);
+  }
+  if (r.open.length > 0) {
+    out.push("");
+    out.push(`**未解决的问题**（${r.open.length}）：`);
+    for (const q of r.open) out.push(`- ${q}`);
+  }
+  if (r.ruledOut.length > 0) {
+    out.push("");
+    out.push(`**已经排除的**（不要再走一遍，除非有新证据）：`);
+    for (const item of r.ruledOut) out.push(`- ${item.text}${item.reason ? ` —— ${item.reason}` : ""}`);
+  }
+  if (Number.isFinite(r.round) && r.round > 0) out.push("", `_(上次更新：第 ${r.round} 轮)_`);
+  return out;
+}
+
+/**
+ * The evidence ledger, in the four states the report and the brief both use.
+ *
+ * `suspected` is named rather than counted silently, because the whole point of the distinction is that a
+ * suspected lead is NOT a finding: it stays in the record, it does not count toward the goal, and it is what
+ * the next round should be attacking.
+ */
+export function renderEvidenceLedger(snapshot: TreeSnapshot, requireReproduced = false): string[] {
+  const counts = evidenceCounts(snapshot, requireReproduced);
+  if (counts.total === 0) return [];
+  const out: string[] = [];
+  const order: EvidenceState[] = ["confirmed", "suspected", "blocked", "rejected"];
+  const label: Record<EvidenceState, string> = {
+    confirmed: "已证实",
+    suspected: "待验证",
+    blocked: "被阻塞",
+    rejected: "已排除",
+  };
+  out.push(
+    order
+      .filter((st) => counts[st] > 0)
+      .map((st) => `${label[st]} ${counts[st]}`)
+      .join(" · "),
+  );
+  return out;
+}
+
+/**
+ * The autonomous round.
+ *
+ * There is deliberately NO stage list, NO checklist of vulnerability classes and NO priority table here. The
+ * operator gave an objective; this brief hands the model the memory, the live state of its own record, the
+ * capabilities it has, and one question: what is the most valuable thing to find out next. A pipeline would
+ * answer that question for it, and a pipeline is what this round exists to replace.
+ */
+export function renderResearchBrief(
+  snapshot: TreeSnapshot,
+  objective: string,
+  round: number,
+  opts: SecBriefOptions = {},
+): string {
+  const lines: string[] = [];
+  lines.push(`[SEC ROUND ${round} — RESEARCH]`);
+  lines.push("");
+  lines.push(`Objective: ${objective}`);
+  lines.push("");
+
+  const memory = renderResearchMemory(snapshot, "full");
+  lines.push(...memory);
+  lines.push("");
+
+  // ---- WHAT I ALREADY HOLD, WITH ITS COST OF BEING WRONG --------------------------------
+  const counts = evidenceCounts(snapshot);
+  const surfaces = surfaceProgress(snapshot);
+  lines.push("## 你手上现在有什么");
+  lines.push(
+    `- 发现 ${counts.total} 条${counts.total > 0 ? `（${renderEvidenceLedger(snapshot).join("")}）` : ""}` +
+      (surfaces.total > 0 ? ` · 攻击面 ${surfaces.total} 条，其中 ${surfaces.cleared} 条已判定有守卫` : "") +
+      ` · 观察 ${snapshot.observations.length} 条`,
+  );
+  const suspected = findingsInState(snapshot, "suspected");
+  const blockedList = findingsInState(snapshot, "blocked");
+  if (suspected.length > 0) {
+    lines.push("");
+    lines.push(`**待验证的线索**（有证据但还没钉死 —— 通常是下一轮最该动的东西）：`);
+    for (const f of suspected.slice(0, 6)) {
+      lines.push(`- ${f.id} [${f.severity ?? "?"}] ${clip(f.title, 100)}${f.location ? ` — ${f.location.file}:${f.location.line}` : ""}`);
+    }
+  }
+  if (blockedList.length > 0) {
+    lines.push("");
+    lines.push(`**卡住的门**（还差东西才能继续）：`);
+    for (const f of blockedList.slice(0, 4)) {
+      lines.push(`- ${f.id} 还差 ${(f.blockers ?? []).length} 个门：${clip((f.blockers ?? []).join(" / "), 180)}`);
+    }
+  }
+
+  // ---- THE CAPABILITIES, WITH THEIR LIVE STATE ----------------------------------------
+  // Not a workflow. Each is an option, and the state beside it is why choosing it is cheap or expensive now.
+  lines.push("");
+  lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
+  lines.push("| 能力 | 现在用它值不值 |");
+  lines.push("|---|---|");
+  lines.push(
+    `| 读文件 / 搜索 / 跑命令 | 永远可用，不产生记录。**读完的结论要用工具写下来，否则下一轮它就没了。** |`,
+  );
+  lines.push(
+    `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
+  );
+  lines.push(
+    `| \`sec_finding\` 记一条假设或发现 | ${counts.total} 条。**没有物证会被拒**；有待证假设就写在 \`assumptions\`。 |`,
+  );
+  lines.push(
+    `| \`sec_surface\` 列一个值得查的位置 | ${surfaces.total} 条${surfaces.open > 0 ? `，${surfaces.open} 条没查` : ""}。已定位的排在前面。 |`,
+  );
+  lines.push(`| \`sec_clear\` 判定某处有守卫 | 需要说出守卫并给出行号。这是**结果**，不是没找到。 |`);
+  lines.push(`| \`sec_dig\` / \`sec_escalate\` 要求更多轮次 | 一个方向还有下文时用。 |`);
+  lines.push(`| \`sec_verify\` 跑一条命令验证 | 有可粘贴的命令时用；跑不动就保持 \`suspected\`，不要写成已证实。 |`);
+  lines.push(`| \`sec_research\` 更新研究状态 | **本轮结束前必须用一次**（见下）。 |`);
+  lines.push(`| \`sec_goal block=\` / \`abandon=\` | 需要别人给条件 / 确认此路不通时用，会记进报告。 |`);
+
+  // ---- THE ONE INSTRUCTION -----------------------------------------------------------
+  lines.push("");
+  lines.push("## 这一轮");
+  lines.push("");
+  lines.push(
+    "没有给你指定对象。**你自己判断这一轮最值得弄清楚的是什么**，然后去做。判据只有一条：做完之后，",
+  );
+  lines.push("你（或下一轮）对「这个项目里有没有漏洞、在哪、凭什么」的了解，比现在更多。");
+  lines.push("");
+  lines.push("- 若上一轮的方向还有下文 —— **继续它**，不要换个地方重新开始。");
+  lines.push("- 若上一轮的判断被新证据推翻了 —— 更新记忆，说清楚新证据是什么，然后换方向。");
+  lines.push("- 若某个线索值钱但你这一轮只走了一步 —— 把它写进 `open`，别丢。");
+  lines.push("- 若你发现自己在一个已经证明是死胡同的方向上 —— 用 `ruledOut` 记下来，连同理由。");
+  lines.push("");
+  lines.push("**禁止**：为了填满一轮而去读无关文件、为了看起来有进展而重复已知事实、把猜测写成发现。");
+  lines.push("一轮读完什么也没有，也是合法的结果 —— 把它说清楚，比编一条强。");
+
+  // ---- THE CLOSE, WHICH IS NOT OPTIONAL ----------------------------------------------
+  lines.push("");
+  lines.push("## 收尾（必须）");
+  lines.push("");
+  lines.push("本轮结束前调用 **`sec_research`**，至少写下：");
+  lines.push("");
+  lines.push("1. `direction` —— 你现在在研究什么（一句话）");
+  lines.push("2. `why` —— 为什么是它而不是别的（这是决策依据，是下一轮能反对你的唯一东西）");
+  lines.push("3. `next` —— 下一轮具体做什么，小到一轮能做完");
+  lines.push("4. `open` —— 还没解决的问题（**整体替换**，把你现在手上的全写上）");
+  lines.push("");
+  lines.push("有新认知就写 `model`（项目架构、认证体系、关键数据流、信任边界 —— 一行一条，整体替换）；");
+  lines.push("排除了什么就写 `ruledOut`（追加，要带理由）。");
+  lines.push("");
+  lines.push("不写 = 下一轮从零开始 = 这次研究变成一串互不相干的扫描。");
+  return lines.join("\n");
+}
+
+/**
  * A PURSUIT round: attack the gate of a finding that is one step from the objective.
  *
  * This brief exists because of a measured failure, and it is worth stating precisely because the
@@ -4685,6 +5049,47 @@ export function renderSecReport(
     );
     lines.push("");
     }
+  }
+
+  // ---- THE RESEARCH RECORD --------------------------------------------------------------
+  //
+  // A goal run's deliverable is not "what was checked" but "what is now known, what is still open, and what
+  // was ruled out". Printed before the findings because it frames them: a `suspected` lead sitting under
+  // "已证实 0" is a different report from the same list without the distinction.
+  if (snapshot.loop?.research) {
+    const r = snapshot.loop.research;
+    const counts = evidenceCounts(snapshot);
+    lines.push("## 研究进展");
+    lines.push("");
+    if (r.direction) lines.push(`- **当前方向**（第 ${r.round} 轮）：${r.direction}`);
+    if (r.why) lines.push(`- **为什么**：${r.why}`);
+    if (r.next) lines.push(`- **下一步**：${r.next}`);
+    if (counts.total > 0) {
+      const parts: string[] = [];
+      if (counts.confirmed > 0) parts.push(`已证实 ${counts.confirmed}`);
+      if (counts.suspected > 0) parts.push(`待验证 ${counts.suspected}`);
+      if (counts.blocked > 0) parts.push(`被阻塞 ${counts.blocked}`);
+      if (counts.rejected > 0) parts.push(`已排除 ${counts.rejected}`);
+      lines.push(`- **证据状态**：${parts.join(" · ")} —— 「待验证」不会被算成漏洞，也不会被丢掉。`);
+    }
+    if (r.model.length > 0) {
+      lines.push("");
+      lines.push("**项目认知**（这一轮建立起来的，不是扫描日志）：");
+      for (const line of r.model.slice(0, 24)) lines.push(`- ${line}`);
+    }
+    if (r.open.length > 0) {
+      lines.push("");
+      lines.push(`**尚未解决**（${r.open.length}）：`);
+      for (const q of r.open.slice(0, 12)) lines.push(`- ${q}`);
+    }
+    if (r.ruledOut.length > 0) {
+      lines.push("");
+      lines.push("**已排除的方向**（连同理由，不必重走）：");
+      for (const item of r.ruledOut.slice(-12)) {
+        lines.push(`- ${item.text}${item.reason ? ` —— ${item.reason}` : ""}`);
+      }
+    }
+    lines.push("");
   }
 
   // ---- GOALS, WHEN THERE ARE ANY ------------------------------------------------
@@ -5447,8 +5852,12 @@ export function secRoundBrief(
   // THE RECON PHASE IS COUNTED IN SECTIONS — see `reconSections`. The brief is told which round
   // of the phase it is by the number of sections already recorded, so a run that recorded nothing
   // gets round 1 again rather than moving on with an empty ceiling.
+  //
+  // A GOAL RUN HAS NO RECON PHASE — see the same guard in `tickLoop`. Its understanding is recorded by the
+  // model as its own first research note, not by a stage it was marched through.
+  const autonomous = Array.isArray(snapshot.loop?.goals);
   const reconRounds = opts.reconRounds ?? 1;
-  if (!reconPhaseOver(snapshot, reconRounds)) {
+  if (!autonomous && !reconPhaseOver(snapshot, reconRounds)) {
     return withWrapUp(renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds), wrapUp);
   }
   // DEPTH OUTRANKS THE WORK LIST. A finding that came out of a breakthrough is one step from the
@@ -5485,8 +5894,14 @@ export function secRoundBrief(
   // A breakthrough outranking the enumeration is the same principle the rest of the run follows: finishing a
   // trace you started beats starting a sweep.
   const surfaceRounds = Math.max(0, opts.surfaceRounds ?? 0);
-  if (surfaceRounds > 0 && !snapshot.loop?.deep && surfaceSections(snapshot) < surfaceRounds) {
+  if (surfaceRounds > 0 && !autonomous && !snapshot.loop?.deep && surfaceSections(snapshot) < surfaceRounds) {
     return withWrapUp(renderSecSurfaceBrief(snapshot, objective, round, opts), wrapUp);
+  }
+  // THE AUTONOMOUS ROUND, in the SAME position the loop puts it: after the declaration, after depth, after
+  // combine. A goal run's default round is this one — the model reads its memory and decides — and there is
+  // no assigned item, because assigning one would be the pipeline taking the decision back.
+  if (autonomous) {
+    return withWrapUp(renderResearchBrief(snapshot, objective, round, opts), wrapUp);
   }
   const item = nextOpenSurface(snapshot, opts.digBudget ?? SEC_DIG_BUDGET);
   // A DEEP RUN WITH AN EMPTY LIST IS NOT A SWEEP SHORT OF PLACES — it is a deep run that needs its

@@ -64,6 +64,9 @@ import {
   recordFinding,
   recordObservation,
   sameFileNeighbours,
+  recordResearch,
+  evidenceCounts,
+  findingEvidenceState,
   recordSurface,
   recallRecords,
   showRecord,
@@ -5702,6 +5705,19 @@ test("the brief's first line and the summary's first line agree, for every kind 
       },
     },
     {
+      kind: "research",
+      setup: (cwd) => {
+        // A goal run's default round: declared goals, then the autonomous brief. Added to this fixture when the
+        // kind was introduced, because the invariant this test enforces is exactly what three earlier defects
+        // came from — a kind that ONE table did not know.
+        saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+        startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, goals: [] });
+        tickLoop(cwd, loadSec(cwd).snapshot);
+        recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+        modelActed();
+      },
+    },
+    {
       kind: "analyze",
       setup: (cwd) => {
         startSec(cwd, "x", 99, 1);
@@ -7087,4 +7103,320 @@ test("a deep run's open items are SUB-QUESTIONS, in the summary too", () => {
   assert.match(report, /还没回答的\*\*：还有 1 个子问题没答/, "calling it 攻击面 would claim a sweep that never happened");
   assert.doesNotMatch(report, /攻击面还有 1 条没分析/);
   assert.match(renderStopSummary(snap).join("\n"), /子问题还有 1 条没回答/);
+});
+
+
+
+// =================================================================
+// AUTONOMOUS RESEARCH — /goalsec is a researcher, not a pipeline
+// =================================================================
+
+test("a /goalsec run takes RESEARCH rounds — no recon phase, no enumeration phase, no assigned item", () => {
+  // The fixed pipeline (recon -> surface -> analyze) is what this replaced. A goal run's default round is
+  // `research`: the model reads its memory and decides. `surfaceRounds: 2` is set in settings on purpose —
+  // a goal run must ignore it.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 2, surfaceRounds: 2, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "深度挖掘登录逻辑中的漏洞", plateauWindow: 99, goals: [] });
+  const kinds: string[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    modelActed();
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    kinds.push(loadSec(cwd).snapshot.roundRecords.at(-1)!.kind);
+    if (i === 0) {
+      assert.match(t.brief!.split("\n")[0]!, /GOAL DECLARATION/);
+      recordGoal(cwd, { text: "找到登录逻辑里一条认证前可达的绕过链", impact: "auth-bypass", preAuth: true });
+      continue;
+    }
+    assert.match(t.brief!.split("\n")[0]!, /RESEARCH/, "every later round is the autonomous kind");
+    assert.doesNotMatch(t.brief!.split("\n")[0]!, /SURFACE|RECON|ANALYZE/);
+  }
+  assert.deepEqual(kinds.slice(1), ["research", "research", "research", "research"]);
+});
+
+test("a SWEEP is untouched — recon still comes before surface, and surface before analyze", () => {
+  // The other half of the requirement: `/loopsec` keeps its pipeline. Same settings, no goals.
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, surfaceRounds: 2, allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 99 });
+  const first = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.match(first.brief!.split("\n")[0]!, /RECON 1\/1/);
+  submitSecRecon(cwd, NOTE);
+  modelActed();
+  assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /SURFACE 1\/2/);
+  recordSurface(cwd, { title: "POST /a", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  modelActed();
+  assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /SURFACE 2\/2/);
+  modelActed();
+  assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /ANALYZE/);
+});
+
+test("THE RESEARCH MEMORY SURVIVES THE TICK — the field that `loop_updated` used to wipe", () => {
+  // `loop_updated` REPLACES the whole state and a tick happens after every round, so a `research` field the
+  // allowlist does not know is written correctly, read correctly once, and then silently lost on the next
+  // tick. Measured: round 3 carried the remembered direction, round 4 reported an empty memory.
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  const r = recordResearch(cwd, {
+    direction: "token 的生成与校验不一致",
+    why: "login() 失败分支继续往下走，而校验只比长度",
+    next: "追 token 的生成点到校验点",
+    open: ["失败分支的 session 赋值是否可达"],
+    model: ["入口 POST /login → AuthController.login()", "token 只校验长度 (auth/token.py:88)"],
+  });
+  assert.equal(r.ok, true, r.ok ? "" : r.errors.join("; "));
+  // Two more ticks: each one writes a `loop_updated` that must carry the memory forward.
+  for (let i = 0; i < 3; i += 1) {
+    modelActed();
+    tickLoop(cwd, loadSec(cwd).snapshot);
+  }
+  const loop = loadSec(cwd).snapshot.loop!;
+  assert.equal(loop.research?.direction, "token 的生成与校验不一致", "still there after three ticks");
+  assert.deepEqual(loop.research?.open, ["失败分支的 session 赋值是否可达"]);
+  assert.equal(loop.research?.model.length, 2);
+  // And it reaches the brief.
+  modelActed();
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /## 你的研究记忆/);
+  assert.match(brief, /\*\*当前方向\*\*：token 的生成与校验不一致/);
+  assert.match(brief, /\*\*为什么是它\*\*：login\(\) 失败分支继续往下走/);
+  assert.match(brief, /不必重新发现/, "the cognition is presented as inherited, not as a hint to re-derive");
+  assert.match(brief, /逃出|未解决的问题/, "and the open questions are carried");
+});
+
+test("the FIRST research round of a run with no memory says so, and asks for the memory", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  modelActed();
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /研究记忆（空）/);
+  assert.match(brief, /从零开始/, "an honest statement of the cost, not an implication");
+  assert.match(brief, /sec_research/, "with the fix named");
+  assert.match(brief, /## 收尾（必须）/, "and the close is not optional");
+  assert.match(brief, /不写 = 下一轮从零开始/);
+});
+
+test("the research brief lists CAPABILITIES, not a stage list, and forbids busywork", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  modelActed();
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /你可以调用什么（没有规定顺序，不需要都做）/);
+  assert.match(brief, /没有给你指定对象/, "the round really is unassigned");
+  assert.match(brief, /你自己判断这一轮最值得弄清楚的是什么/);
+  assert.match(brief, /禁止.*为了填满一轮/, "busywork is named as a failure, not just discouraged");
+  assert.match(brief, /一轮读完什么也没有，也是合法的结果/, "and an empty round stays available");
+  // No fixed vulnerability-class checklist: the old priority table is not here.
+  assert.doesNotMatch(brief, /P0：|P0:/);
+  assert.doesNotMatch(brief, /Pre-auth RCE\n- Pre-auth Authentication/);
+});
+
+test("EVIDENCE STATES are derived, so a record cannot claim a state its evidence contradicts", () => {
+  const cwd = seeded();
+  startSec(cwd);
+  // A DIFFERENT line per record: the same file+line+category is deduped by design (one bug per sink), so
+  // reusing line 1 would collapse all four states into a single finding.
+  let line = 1;
+  const base = () => ({ category: "rce", file: "a.py", line: line++, evidence: "exec(x)", impact: "rce-arbitrary" as const });
+
+  // confirmed: an artifact, no gate, no assumption.
+  const ok = recordFinding(cwd, { ...base(), title: "确认的 RCE", severity: "high", reasoning: "r" });
+  assert.equal(ok.ok, true);
+  // confirmed needs an artifact: strip it and the same record is only a suspicion. Tested on the predicate
+  // directly, because  REFUSES a finding with neither a location nor an excerpt — the artifact
+  // rule is already enforced at the tool boundary, and this is the state math on top of it.
+  assert.equal(findingEvidenceState({ ...base(), title: "x", evidence: undefined, location: undefined } as never), "suspected");
+  assert.equal(findingEvidenceState(undefined as never), "suspected", "a missing finding is the weakest state, not a crash");
+
+  // suspected: an unproven assumption.
+  const withAssumption = recordFinding(cwd, {
+    ...base, title: "有待证假设", severity: "high", reasoning: "r", assumptions: ["假设 A 成立"],
+  });
+  if (withAssumption.ok) {
+    assert.equal(findingEvidenceState(loadSec(cwd).snapshot.findings.find((f) => f.title === "有待证假设")!), "suspected");
+  }
+  // blocked: an open gate.
+  const gated = recordFinding(cwd, { ...base(), title: "有门", severity: "high", reasoning: "r", blockers: ["需要实例"] });
+  if (gated.ok) assert.equal(findingEvidenceState(loadSec(cwd).snapshot.findings.find((f) => f.title === "有门")!), "blocked");
+  // rejected: a closed pursuit — a RESULT, not a suspicion.
+  const closed = recordFinding(cwd, { ...base(), title: "已排除", severity: "high", reasoning: "r" });
+  if (closed.ok) {
+    updateFinding(cwd, closed.value.id, { pursuitClosed: "试过四条路，都不成立" } as never);
+    assert.equal(findingEvidenceState(loadSec(cwd).snapshot.findings.find((f) => f.id === closed.value.id)!), "rejected");
+  }
+  // The counts never double-count.
+  const snap = loadSec(cwd).snapshot;
+  const counts = evidenceCounts(snap);
+  assert.equal(
+    counts.confirmed + counts.suspected + counts.blocked + counts.rejected,
+    counts.total,
+    "every finding is in exactly one state",
+  );
+  assert.equal(counts.total, snap.findings.length);
+});
+
+test("recordResearch warns about a decision nobody can argue with, and about a dead end with no reason", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  const a = recordResearch(cwd, { next: "读 auth/token.py" });
+  assert.equal(a.ok, true, "accepted — refusing would leave the run with no direction at all");
+  assert.match(a.ok ? a.warnings.join(" ") : "", /没有说为什么/, "but the missing justification is named");
+  const b = recordResearch(cwd, { ruledOut: [{ text: "插件子系统" } as never] });
+  assert.match(b.ok ? b.warnings.join(" ") : "", /没说为什么/);
+  // A direction change is flagged rather than silently applied.
+  recordResearch(cwd, { direction: "方向一" });
+  const c = recordResearch(cwd, { direction: "方向二" });
+  assert.match(c.ok ? c.warnings.join(" ") : "", /研究方向已改变/);
+  assert.match(c.ok ? c.warnings.join(" ") : "", /方向一/);
+});
+
+test("OPEN and MODEL REPLACE, RULEDOUT APPENDS — and the bounds keep the prompt finite", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  recordResearch(cwd, { open: ["q1", "q2"], model: ["m1"] });
+  recordResearch(cwd, { open: ["q3"], model: ["m2", "m3"] });
+  const r1 = loadSec(cwd).snapshot.loop!.research!;
+  assert.deepEqual(r1.open, ["q3"], "replace, not append: the model writes the state it holds");
+  assert.deepEqual(r1.model, ["m2", "m3"]);
+  // Append + dedupe.
+  recordResearch(cwd, { ruledOut: [{ text: "想法 A", reason: "因为 A 不成立" }] });
+  recordResearch(cwd, { ruledOut: [{ text: "想法 A", reason: "因为 A 不成立" }, { text: "想法 B", reason: "因为 B" }] });
+  const r2 = loadSec(cwd).snapshot.loop!.research!;
+  assert.equal(r2.ruledOut.length, 2, "the repeat is a no-op, not a duplicate");
+  // dropOpen removes one.
+  recordResearch(cwd, { open: ["q3", "q4"], dropOpen: ["q3"] });
+  assert.deepEqual(loadSec(cwd).snapshot.loop!.research!.open, ["q4"]);
+  // Bounds: the memory is a summary, not an archive.
+  recordResearch(cwd, { model: Array.from({ length: 60 }, (_, i) => `line ${i}`) });
+  const r3 = loadSec(cwd).snapshot.loop!.research!;
+  assert.ok(r3.model.length <= 24, `model capped, got ${r3.model.length}`);
+  recordResearch(cwd, { open: Array.from({ length: 60 }, (_, i) => `q${i}`) });
+  assert.ok(loadSec(cwd).snapshot.loop!.research!.open.length <= 12);
+});
+
+test("the report carries the research record: direction, cognition, open questions, dead ends", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到登录逻辑里一条认证前可达的绕过链", impact: "auth-bypass", preAuth: true });
+  recordResearch(cwd, {
+    direction: "token 的生成与校验不一致",
+    why: "失败分支继续往下走",
+    next: "追生成点到校验点",
+    open: ["失败分支的 session 赋值是否可达"],
+    model: ["入口 POST /login → AuthController.login()"],
+    ruledOut: [{ text: "JWT kid 注入", reason: "本项目不用 JWT" }],
+  });
+  recordFinding(cwd, {
+    title: "登录失败分支继续执行", category: "auth-bypass", severity: "high", file: "auth/login.py", line: 42,
+    evidence: "if not ok: pass", preAuth: true, impact: "auth-bypass", reasoning: "r",
+  });
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /## 研究进展/);
+  assert.match(report, /\*\*当前方向\*\*（第 \d+ 轮）：token 的生成与校验不一致/);
+  assert.match(report, /\*\*项目认知\*\*（这一轮建立起来的，不是扫描日志）/);
+  assert.match(report, /\*\*尚未解决\*\*（1）/);
+  assert.match(report, /已排除的方向.*不必重走/);
+  assert.match(report, /JWT kid 注入 —— 本项目不用 JWT/, "with the reason, so it is not re-walked");
+  assert.match(report, /「待验证」不会被算成漏洞，也不会被丢掉/, "the distinction is stated where the numbers are");
+});
+
+
+test("REGRESSION: assumptions / impact / surfaceId can be UPDATED — the ninth allowlist gap in store.ts", () => {
+  // `normalizeFindingPatch` accepted all three and `applyFindingPatch` dropped them, so on a live record:
+  //   assumptions could never be ADDED   (a model that later realises it assumed something stays "confirmed")
+  //   assumptions could never be CLEARED (a proven assumption left the finding "suspected" forever, and the
+  //                                      goal permanently unreachable)
+  //   impact     could never be CORRECTED (a typo at create time disqualified it from every goal forever)
+  //   surfaceId  could never be set after the fact
+  const cwd = seeded();
+  startSec(cwd);
+  recordFinding(cwd, {
+    title: "登录失败分支继续执行", category: "auth-bypass", severity: "high", file: "auth/login.py", line: 42,
+    evidence: "if not ok: pass", preAuth: true, impact: "other", reasoning: "r", assumptions: ["store.py 不清空旧 session"],
+  });
+  const f0 = loadSec(cwd).snapshot.findings[0]!;
+  assert.equal(findingEvidenceState(f0), "suspected", "an unproven hop is not a conclusion");
+  assert.deepEqual(f0.assumptions, ["store.py 不清空旧 session"]);
+
+  // CLEARING them is how an assumption gets proven — and the state must follow.
+  assert.equal(updateFinding(cwd, "F-0001", { assumptions: [] } as never).ok, true);
+  const f1 = loadSec(cwd).snapshot.findings[0]!;
+  assert.deepEqual(f1.assumptions ?? [], [], "an empty list really clears them");
+  assert.equal(findingEvidenceState(f1), "confirmed", "and the finding becomes confirmed");
+
+  // CORRECTING the impact: it is the closed vocabulary the goal check is computed from.
+  assert.equal(updateFinding(cwd, "F-0001", { impact: "auth-bypass" } as never).ok, true);
+  assert.equal(loadSec(cwd).snapshot.findings[0]!.impact, "auth-bypass");
+
+  // ADDING one back, for the opposite case: a hop that turns out to be assumed after all.
+  updateFinding(cwd, "F-0001", { assumptions: ["新发现的未证假设"] } as never);
+  assert.equal(findingEvidenceState(loadSec(cwd).snapshot.findings[0]!), "suspected");
+
+  // surfaceId, so a finding can be attributed to the place it came from after the fact.
+  recordSurface(cwd, { title: "POST /login", kind: "entrypoint", file: "auth/login.py", line: 1, categories: ["auth-bypass"] });
+  updateFinding(cwd, "F-0001", { surfaceId: loadSec(cwd).snapshot.surfaces[0]!.id } as never);
+  assert.equal(loadSec(cwd).snapshot.findings[0]!.surfaceId, loadSec(cwd).snapshot.surfaces[0]!.id);
+});
+
+test("a research round that only THINKS FURTHER is still progress — the plateau must not punish it", () => {
+  // `produced` looked at findings, statuses and observations. A round that read four files, changed its mind
+  // about the direction and wrote that down scored as NOTHING — punishing exactly what the autonomous round
+  // exists to do.
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  for (let i = 0; i < 4; i += 1) {
+    modelActed();
+    // Nothing but memory: no finding, no observation, no surface item.
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `因为第 ${i} 轮的证据`, next: `下一步 ${i}` });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    assert.equal(t.action, "sent", `round ${i + 1} must not be counted against the plateau`);
+    assert.equal(loadSec(cwd).snapshot.loop!.stallRounds, 0);
+  }
+  // And it IS visible in the round record, so the report can say the run was thinking. The record of the
+  // last research round is only FILLED when that round is evaluated — which is one tick later, because the
+  // record is created on prepare. So the diary is read one round behind, which is the honest view.
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const evaluated = loadSec(cwd).snapshot.roundRecords.filter((r) => r.kind === "research" && (r.detail ?? "") !== "");
+  assert.ok(evaluated.length > 0, "at least one research round was judged");
+  // The LAST evaluated research round is the one prepared a moment ago, before its own memory was written —
+  // so it correctly reads "nothing recorded yet". The diary has to be read one round behind, which is the
+  // honest view: a round is judged by what FOLLOWED its brief.
+  const withMemory = evaluated.filter((r) => /research memory updated/.test(r.detail ?? ""));
+  assert.ok(withMemory.length > 0, );
+  assert.match(withMemory.at(-1)!.detail ?? "", /方向/);
+});
+
+test("a research round that records NOTHING still counts against the plateau", () => {
+  // The other side of the same rule: the memory is a fair signal only because writing it is real work.
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  let stopped = false;
+  for (let i = 0; i < 6; i += 1) {
+    modelActed();
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (t.action !== "sent") { stopped = true; break; }
+  }
+  assert.equal(stopped, true, "silence is still silence");
+  const silentRounds = loadSec(cwd).snapshot.roundRecords.filter((r) => /nothing was recorded this round/.test(r.detail ?? ""));
+  assert.ok(silentRounds.length > 0, "and the record says so, rather than leaving an empty detail");
 });

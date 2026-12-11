@@ -81,6 +81,7 @@ import {
   type SecFindingStep,
   type SecSurface,
   type SecClearedClass,
+  type SecResearch,
   type SecSurfaceKind,
   type SecSurfacePatch,
   type SecSurfaceStatus,
@@ -671,6 +672,13 @@ export type TreeEvent =
   | { type: "finding_updated"; at: string; id: string; patch: SecFindingPatch }
   /** The `/loopSEC` recon note. Latest wins. */
   | { type: "sec_recon_submitted"; at: string; note: string }
+  /**
+   * The research memory, appended every time it is updated.
+   *
+   * Its own event rather than a rewrite of `loop_updated` for one reason: the DIRECTION HISTORY. A run that
+   * changed direction three times should be able to show that it did, and "latest loop state wins" erases it.
+   */
+  | { type: "research_updated"; at: string; research: SecResearch }
   /** A `/goalsec` goal: a final verifiable result. Append-only. */
   | { type: "goal_recorded"; at: string; goal: SecGoal }
   /** Latest wins, keyed by id — abandoning a goal is a decision, not an appended fact. */
@@ -870,6 +878,11 @@ function normalizeEvent(raw: Record<string, unknown>): TreeEvent | null {
     case "sec_recon_submitted": {
       if (typeof raw.note !== "string") return null;
       return { type: "sec_recon_submitted", at, note: raw.note };
+    }
+    case "research_updated": {
+      const research = normalizeResearch(raw.research);
+      if (!research) return null;
+      return { type: "research_updated", at, research };
     }
     case "goal_recorded": {
       const goal = normalizeSecGoal(raw.goal);
@@ -1291,6 +1304,48 @@ function normalizeClearedClasses(value: unknown): SecClearedClass[] {
   return out;
 }
 
+/** The research memory through its own allowlist — a hand-edited line cannot smuggle a field the code never reads. */
+function normalizeResearch(value: unknown): SecResearch | null {
+  if (!value || typeof value !== "object") return null;
+  const o = value as Record<string, unknown>;
+  const lines = (v: unknown, limit: number): string[] => {
+    const arr = Array.isArray(v) ? v : [];
+    const out: string[] = [];
+    for (const item of arr) {
+      if (typeof item !== "string") continue;
+      const line = item.trim();
+      if (!line || out.includes(line)) continue;
+      out.push(line);
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+  const ruledOut: { text: string; reason: string; at: string }[] = [];
+  for (const item of Array.isArray(o.ruledOut) ? o.ruledOut : []) {
+    if (!item || typeof item !== "object") continue;
+    const v = item as Record<string, unknown>;
+    const text = typeof v.text === "string" ? v.text.trim() : "";
+    if (!text) continue;
+    ruledOut.push({
+      text,
+      reason: typeof v.reason === "string" ? v.reason.trim() : "",
+      at: typeof v.at === "string" ? v.at : "",
+    });
+  }
+  const str = (v: unknown): string | undefined =>
+    typeof v === "string" && v.trim() ? v.trim() : undefined;
+  return {
+    at: typeof o.at === "string" ? o.at : "",
+    round: typeof o.round === "number" && Number.isFinite(o.round) ? Math.max(0, Math.floor(o.round)) : 0,
+    ...(str(o.direction) ? { direction: str(o.direction)! } : {}),
+    ...(str(o.why) ? { why: str(o.why)! } : {}),
+    ...(str(o.next) ? { next: str(o.next)! } : {}),
+    open: lines(o.open, 60),
+    model: lines(o.model, 60),
+    ruledOut,
+  };
+}
+
 function normalizeSurface(value: unknown): SecSurface | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
@@ -1428,6 +1483,9 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
     if (path.length > 0) patch.path = path;
   }
   if (typeof o.impact === "string" && o.impact) patch.impact = o.impact;
+  //  too: the normalizer accepted it nowhere, so a finding could never be attributed to the
+  // work-list item it came from after the fact.
+  if (typeof o.surfaceId === "string" && o.surfaceId) patch.surfaceId = o.surfaceId;
   if (typeof o.pursuitBonus === "number" && Number.isFinite(o.pursuitBonus)) patch.pursuitBonus = Math.max(0, Math.floor(o.pursuitBonus));
   if (Array.isArray(o.assumptions)) {
     patch.assumptions = (o.assumptions as unknown[]).filter((x): x is string => typeof x === "string" && !!x);
@@ -1455,6 +1513,17 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
 function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFinding {
   return {
     ...finding,
+    // THREE FIELDS THE NORMALIZER ACCEPTED AND THIS FUNCTION DROPPED — the ninth time in this file that a
+    // patch allowlist forgot something, and the worst trio so far:
+    //
+    //   assumptions — a chain resting on a [假设] hop is not a conclusion. Without this an assumption could
+    //                 never be ADDED (a model that later realises it assumed something stays "confirmed")
+    //                 and never be CLEARED (a proven assumption left the finding "suspected" forever, and
+    //                 the goal permanently unreachable).
+    //   impact      — the closed vocabulary the whole goal check is computed from. A typo recorded at create
+    //                 time disqualified the finding from every goal and `sec_update impact=` could not fix it.
+    //   surfaceId   — linking a finding to the work-list item after the fact, which is how a finding that
+    //                 arrived from a different round gets attributed to the place it came from.
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.category !== undefined ? { category: patch.category } : {}),
     ...(patch.severity !== undefined ? { severity: patch.severity } : {}),
@@ -1463,6 +1532,11 @@ function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFind
     ...(patch.evidence !== undefined ? { evidence: patch.evidence } : {}),
     ...(patch.reasoning !== undefined ? { reasoning: patch.reasoning } : {}),
     ...(patch.poc !== undefined ? { poc: patch.poc } : {}),
+    ...(patch.impact !== undefined ? { impact: patch.impact } : {}),
+    // An EMPTY assumptions array CLEARS them, which is the whole point: `normalizeFinding` drops an empty
+    // list on the way back in, so the finding ends up with no assumptions and the state math sees that.
+    ...(patch.assumptions !== undefined ? { assumptions: patch.assumptions } : {}),
+    ...(patch.surfaceId !== undefined ? { surfaceId: patch.surfaceId } : {}),
     ...(patch.chainOf !== undefined ? { chainOf: patch.chainOf } : {}),
     ...(patch.path !== undefined ? { path: patch.path } : {}),
     ...(patch.verification !== undefined ? { verification: patch.verification } : {}),
@@ -1775,6 +1849,20 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
     ...(typeof o.model === "string" && o.model ? { model: o.model } : {}),
     ...(typeof o.thinkingLevel === "string" && o.thinkingLevel ? { thinkingLevel: o.thinkingLevel } : {}),
     ...(Array.isArray(o.goals) ? { goals: (o.goals as unknown[]).map(normalizeSecGoal).filter((g): g is SecGoal => g !== null) } : {}),
+    // THE RESEARCH MEMORY, through its own allowlist.
+    //
+    // This is the EIGHTH field a `loop_updated` allowlist has had to be taught, and it is the one with the
+    // worst failure mode: `loop_updated` REPLACES the whole state, and a tick happens after every round — so
+    // omitting it here meant the memory was written correctly, read correctly once, and then silently wiped by
+    // the very next tick. Measured: the round-3 brief carried the remembered direction and the round-4 reload
+    // reported "你有之前的记忆吗" as empty. The research memory is the entire point of the autonomous round;
+    // it surviving three lines of allowlist is not optional.
+    ...(o.research && typeof o.research === "object"
+      ? (() => {
+          const r = normalizeResearch(o.research);
+          return r ? { research: r } : {};
+        })()
+      : {}),
     // The goal-distance baseline. Two numbers, both must be there or the plateau restarts from scratch —
     // which is the safe direction (it can only delay a stop, never cause one).
     ...(o.goalBest && typeof o.goalBest === "object" &&
@@ -1880,6 +1968,7 @@ function normalizeRoundRecord(value: unknown): RoundRecord | null {
       ? { observationCountAtStart: Math.max(0, Math.floor(o.observationCountAtStart)) }
       : {}),
     summary: Array.isArray(o.summary) ? o.summary.filter((s): s is string => typeof s === "string") : [],
+    ...(typeof o.detail === "string" && o.detail ? { detail: o.detail } : {}),
   };
 }
 
@@ -2050,6 +2139,14 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
   let selections: SelectionRecord[] = [];
   let consolidations: ConsolidationRecord[] = [];
   let loop: AuditLoopState | null = null;
+  /**
+   * A research state that arrived BEFORE the loop that holds it.
+   *
+   * `research_updated` is written by a run that already exists, so in practice the loop is always there first
+   * — but the log is append-only and hand-editable, and a state that silently vanished because of ordering
+   * would be exactly the "written but dropped on the way back in" defect this file has had before.
+   */
+  let pendingResearch: SecResearch | null = null;
   let roundRecords: RoundRecord[] = [];
   let segments: ReconSegment[] = [];
   let segmentRecords: SegmentRecord[] = [];
@@ -2073,6 +2170,17 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
     }
   };
   const pushRoundDetail = (record: RoundRecord): void => {
+    // MERGE WHEN THE ROUND IS ALREADY THERE.
+    //
+    // A round is logged TWICE: once when it is prepared (kind, baselines, summary) and once when it is
+    // evaluated (`detail` and `produced` only exist after that). Pushing both would list the round twice in
+    // every report; ignoring the second threw the diary away — which is what happened, so `detail` was
+    // computed for every round and persisted for none.
+    const i = roundRecords.findIndex((r) => r.round === record.round);
+    if (i >= 0) {
+      roundRecords[i] = { ...roundRecords[i]!, ...record };
+      return;
+    }
     roundRecords.push(record);
     if (roundRecords.length > ROUND_HISTORY_WINDOW) roundRecords = roundRecords.slice(-ROUND_HISTORY_WINDOW);
   };
@@ -2139,7 +2247,25 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
         break;
       }
       case "loop_updated": {
-        loop = event.loop;
+        loop = event.loop
+          ? pendingResearch
+            ? { ...event.loop, research: pendingResearch }
+            : event.loop
+          : null;
+        pendingResearch = null;
+        if (event.at) updatedAt = event.at;
+        break;
+      }
+      case "research_updated": {
+        // Same shape as `goal_recorded` below: narrow, then copy. Declaring the local as
+        // `AuditLoopState | null` and narrowing THAT made the spread a `never` — the pattern in this file is
+        // to narrow `loop` first and bind an already-narrowed local.
+        if (loop) {
+          const base: AuditLoopState = loop;
+          loop = { ...base, research: event.research };
+        } else {
+          pendingResearch = event.research;
+        }
         if (event.at) updatedAt = event.at;
         break;
       }

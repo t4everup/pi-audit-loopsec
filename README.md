@@ -148,15 +148,36 @@ IT IS ENFORCED, not just printed. Two finding fields make the bar checkable:
 The report's header states it and counts: `**达到【终点】: 1/3** 条发现`, plus how many are excluded by
 assumptions and how many have no `impact` at all.
 
-## /goalsec — the same engine with a finish line
+## /goalsec — an autonomous researcher with a finish line
 
 ```text
 /loopsec "<objective>"     sweep until the plateau. No finish line of its own.
-/goalsec "<objective>"     declare GOALS; the run COMPLETES when they are settled.
+/goalsec "<objective>"     an AUTONOMOUS research run: it keeps its own memory and decides where to dig.
 ```
 
-Round 1 of a goal run **declares** rather than explores, and the rules are ARTEX's
-(`agent/goals.go`), kept close because they took a rewrite to get right:
+A goal run has **no fixed pipeline**. `/loopsec` works recon → surface → analyze because a sweep has no
+better way to start; a researcher does, so a goal run's rounds are `research`: the model reads its own memory
+(recon, the surface, the findings, the exclusions — whatever it recorded), decides what is worth knowing next,
+and uses `sec_surface` / `sec_clear` / `sec_observe` / `sec_verify` as the question requires. Two bounded
+things still outrank it: a **breakthrough** (`pursue` — one step from the finish line), and a periodic
+**combine** (look at the findings together instead of one at a time). Neither decides *what* to research.
+
+```text
+sec_research                                   READ the memory
+sec_research update={                         WRITE where you got to
+  direction: "token 的生成与校验不一致"
+  why:       "失败分支继续往下走，而校验只比对长度"
+  next:      "追 token 的生成点到校验点"
+  open:      ["失败分支的 session 赋值是否可达"]
+  model:     ["入口 POST /login → AuthController.login()"]
+  ruledOut:  [{ text: "JWT kid 注入", reason: "本项目不用 JWT" }]
+}
+```
+
+`open` and `model` **replace** (they are the current state — write the whole list); `ruledOut` **appends**.
+The memory reaches the next round's brief, so a round can *disagree with an earlier judgement* instead of
+repeating it. Round 1 of a goal run still **declares** its goals, and the rules are ARTEX's (`agent/goals.go`),
+kept close because they took a rewrite to get right:
 
 > **A goal is a final verifiable result.** NOT goals: information gathering, reconnaissance,
 > endpoint scanning; vulnerability analysis and verification processes; attack steps and

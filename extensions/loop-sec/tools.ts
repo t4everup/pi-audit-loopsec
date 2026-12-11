@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, escalateItem, goalStates, goalTally, recordConstraint, recordGoal, recallRecords, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, escalateItem, evidenceCounts, findingsInState, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 
@@ -879,6 +879,119 @@ export function registerSecTools(pi: ExtensionAPI): void {
         },
       }),
     );
+/**
+ * The research-memory tool: read it, or update it.
+ *
+ * One tool rather than two, because a round almost always does both — reads to see what it inherited, writes
+ * to say where it got to — and a separate `sec_recall`-style read would be a second name for the same state.
+ *
+ * `update` is a partial patch, and the semantics are stated in the schema: `direction`/`why`/`next` are
+ * statements about now, `open`/`model` REPLACE what is there (they are the current state, so write the whole
+ * list), `ruledOut` APPENDS. That asymmetry is deliberate and documented, because guessing wrong about it
+ * either loses cognition or grows the prompt without bound.
+ */
+pi.registerTool(
+  defineTool({
+    name: "sec_research",
+    label: "Read or update the research memory",
+    description:
+      "THE MEMORY THAT MAKES THE NEXT ROUND A CONTINUATION. Call with no arguments to read what the run already knows and where it was heading. Call with `update` to record where you got to: `direction` (what you are researching now), `why` (why THIS is the most valuable thing — the justification a later round can argue with), `next` (the concrete next action, small enough for one round), `open` (questions still unanswered; REPLACES the list), `model` (project cognition: architecture, auth scheme, key data flows, trust boundaries; REPLACES the list), `ruledOut` (ideas you disproved, with the reason; APPENDS). At the end of a research round you MUST update it — a round that records nothing leaves the next one starting from zero.",
+    promptSnippet: "sec_research — read or update the run's research memory",
+    promptGuidelines: [
+      "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
+      "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
+      "`ruledOut` appends — use it for a dead end that is not a finding and not a surface clearance (\"the whole plugin subsystem is disabled in this build\").",
+      "A `next` without a `why` is accepted and warned about: the next round can carry out a decision it cannot disagree with.",
+      "This is not a chain of thought. Record the conclusion, the evidence and the reason for the decision — not the deliberation that produced them.",
+    ],
+    parameters: Type.Object({
+      update: Type.Optional(
+        Type.Object(
+          {
+            direction: Type.Optional(Type.String({ description: "What you are researching now, one sentence." })),
+            why: Type.Optional(
+              Type.String({
+                description: "Why this rather than something else — the decision's justification, not narration.",
+              }),
+            ),
+            next: Type.Optional(
+              Type.String({ description: "The concrete next action, small enough to finish in one round." }),
+            ),
+            open: Type.Optional(
+              Type.Array(Type.String(), {
+                description: "Questions still unanswered. REPLACES the list — write the whole current state.",
+              }),
+            ),
+            model: Type.Optional(
+              Type.Array(Type.String(), {
+                description:
+                  "Project cognition: architecture, entrypoints, the auth/authorisation scheme, the data flow that matters, the trust boundaries. One line each. REPLACES the list.",
+              }),
+            ),
+            ruledOut: Type.Optional(
+              Type.Array(
+                Type.Object({
+                  text: Type.String({ description: "The idea or path you disproved." }),
+                  reason: Type.String({ description: "Why it does not hold. Without this the next round re-walks it." }),
+                }),
+                { description: "Ideas you ruled out. APPENDS, deduped by text." },
+              ),
+            ),
+            dropOpen: Type.Optional(
+              Type.Array(Type.String(), {
+                description: "Questions to remove from `open` (answered, or no longer matter).",
+              }),
+            ),
+          },
+          { description: "The parts of the memory to update. Anything omitted keeps its previous value." },
+        ),
+      ),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const cur = loadSec(root).snapshot;
+      const loop = cur.loop;
+      if (!loop) {
+        return text("No run in this project. Start one with `/goalsec \"...\"` first.");
+      }
+      if (!params.update) {
+        const counts = evidenceCounts(cur);
+        const lines = [
+          `Research memory — ${loop.objective}`,
+          `  round ${loop.round} · status ${loop.status}`,
+          "",
+          ...renderResearchMemory(cur, "full"),
+          "",
+          counts.total > 0
+            ? `Findings by evidence state: ${renderEvidenceLedger(cur).join("")}`
+            : "No findings recorded yet.",
+        ];
+        return text(lines.join("\n"), { research: true, round: loop.round });
+      }
+      const result = recordResearch(root, params.update);
+      if (!result.ok) return text(`Research update REJECTED:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
+      const r = result.value;
+      const after = loadSec(root).snapshot;
+      return text(
+        [
+          "Research memory updated.",
+          r.direction ? `  direction: ${r.direction}` : "  direction: (unchanged)",
+          r.why ? `  why: ${r.why}` : "",
+          r.next ? `  next: ${r.next}` : "  next: (unchanged)",
+          `  open: ${r.open.length} · cognition: ${r.model.length} line(s) · ruled out: ${r.ruledOut.length}`,
+          "",
+          `Next round starts from this. Findings by evidence state: ${renderEvidenceLedger(after).join("") || "none"}`,
+          ...(result.warnings.length > 0 ? ["", ...result.warnings.map((w) => `NOTE: ${w}`)] : []),
+        ]
+          .filter((l) => l !== "")
+          .join("\n"),
+        { research: true, open: r.open.length },
+      );
+    },
+  }),
+);
+
     // ---------------------------------------------------------------
     // GOALS — the finish line of a /goalsec run
     // ---------------------------------------------------------------

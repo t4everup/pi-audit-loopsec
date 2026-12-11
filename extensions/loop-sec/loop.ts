@@ -159,6 +159,7 @@ import {
   updateSurface,
   writeSecReport,
   closestToGoal,
+  evidenceCounts,
   describeApproach,
   type GoalApproach,
 } from "./sec.js";
@@ -1554,17 +1555,59 @@ function judgeRound(snapshot: TreeSnapshot, record: RoundRecord): RoundOutcome {
       };
     }
 
+    // THE AUTONOMOUS ROUND IS JUDGED HERE, BEFORE the generic analyze fallback below: the first placement
+    // put it AFTER that branch's `return`, i.e. unreachable, so a research round was scored exactly like an
+    // analyze round that found nothing and the plateau punished every round of pure thinking.
+    if (record.kind === "research") {
+    // AN AUTONOMOUS ROUND PRODUCES BY THINKING FURTHER, which is not the same axis as findings or statuses.
+    //
+    // The signals, in the order they matter:
+    //   * the RESEARCH MEMORY advanced - a new direction, a new next step, an answered question, a dead end
+    //     written down with its reason. This is the whole product of a research round; scoring it as nothing
+    //     would punish exactly the behaviour the round exists for.
+    //   * a finding, a surface item or an observation landed (the signals every other kind uses).
+    //
+    // Bounded on purpose: the memory is capped (12 open / 24 cognition lines / 40 dead ends) and it REPLACES
+    // rather than accumulates, so this cannot be farmed the way an append-only counter could be.
+    const added = snapshot.findings.length - (record.findingCountAtStart ?? 0);
+    const surfacesAdded = snapshot.surfaces.length - (record.surfaceCountAtStart ?? 0);
+    const observed =
+      record.observationCountAtStart === undefined ? 0 : snapshot.observations.length - record.observationCountAtStart;
+    const r = snapshot.loop?.research;
+    const memoryMoved = Boolean(r && r.at >= record.at);
     const bits: string[] = [];
+    if (memoryMoved) {
+      bits.push(
+        "research memory updated" +
+          (r?.direction ? ` — 方向：${clip(r.direction, 80)}` : "") +
+          (r?.next ? `；下一步：${clip(r.next, 60)}` : ""),
+      );
+    }
     if (added > 0) bits.push(`${added} finding(s) recorded`);
-    if (examined > 0) bits.push(`${examined} item(s) examined`);
-    if (bits.length === 0 && dug) bits.push("a depth round on the item you asked to keep digging");
+    if (surfacesAdded > 0) bits.push(`${surfacesAdded} place(s) added to the work list`);
     if (observed > 0) bits.push(`${observed} observation(s) recorded`);
+    return {
+      round: record.round,
+      kind: record.kind,
+      verdictReached: added > 0,
+      evidenceAdded: added > 0 || observed > 0 || memoryMoved,
+      detail: bits.length > 0 ? bits.join(", ") : "nothing was recorded this round — no direction, no finding, no note",
+      produced: memoryMoved || added > 0 || surfacesAdded > 0 || observed > 0,
+    };
+    }
+
+    // THE GENERIC ANALYSIS FALLBACK: an assigned item, judged by what it moved.
+    const fallbackBits: string[] = [];
+    if (added > 0) fallbackBits.push(`${added} finding(s) recorded`);
+    if (examined > 0) fallbackBits.push(`${examined} item(s) examined`);
+    if (fallbackBits.length === 0 && dug) fallbackBits.push("a depth round on the item you asked to keep digging");
+    if (observed > 0) fallbackBits.push(`${observed} observation(s) recorded`);
     return {
       round: record.round,
       kind: record.kind,
       verdictReached: false,
       evidenceAdded: added > 0 || examined > 0 || dug,
-      detail: bits.length > 0 ? bits.join(", ") : "nothing was examined and nothing was recorded",
+      detail: fallbackBits.length > 0 ? fallbackBits.join(", ") : "nothing was examined and nothing was recorded",
       produced: added > 0 || examined > 0 || dug || observed > 0,
     };
   }
@@ -1987,6 +2030,7 @@ export const ROUND_KIND_MARKER: Readonly<Record<string, string>> = {
   surface: "SURFACE",
   pursue: "PURSUE",
   combine: "COMBINE",
+  research: "RESEARCH",
   analyze: "ANALYZE",
 };
 
@@ -2039,6 +2083,19 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       // "Silent" is a DELTA between the counter now and the baseline this round stored at prepare.
       const calls = secToolCallCount() - (record.toolCallsAtStart ?? secToolCallCount());
       previous = evaluateRound(snapshot, record, calls === 0);
+      // THE ROUND'S DIARY, PERSISTED. `judgeRound` computes what the round actually did (`detail`) and whether
+      // it moved the audit (`produced`), and until now both were used for the stall math and then thrown away —
+      // so every report could say "round 12: research" and never "round 12: research memory updated — 方向 X".
+      // A round is a unit of work; recording only its KIND records that work happened, not what it was.
+      //
+      // The fold merges by round number, so this does not list the round twice.
+      if (!opts.dryRun) {
+        appendSecEvent(projectRoot, {
+          type: "round_detail",
+          at: record.at,
+          record: { ...record, detail: previous.detail } as RoundRecord,
+        });
+      }
       if (previous.kind === "coverage") {
         current = { ...current, coverageRounds: (current.coverageRounds ?? 0) + 1 };
       }
@@ -2379,6 +2436,10 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // Depth is budgeted by the SAME setting the hypothesis mode uses for pursue, because it
     // is the same decision: how many rounds may one item cost on top of the round that found
     // it. `0` disables depth in both modes.
+    // A /goalsec run is a RESEARCHER, not a pipeline: its default round is `research`, where the model reads
+    // its own memory and decides. The sweep stages (recon, surface, analyze) are not forced on it — it reaches
+    // for those tools when ITS question needs them.
+    const autonomous = Array.isArray(snapshot.loop?.goals);
     const digBudget = pursueRoundsOf(projectRoot) || SEC_DIG_BUDGET;
     // THE RECON AND ENUMERATION PHASES OUTRANK AN ITEM, and both predicates live here so the round LABEL
     // and the brief cannot disagree (`secRoundBrief` applies the same two).
@@ -2388,14 +2449,22 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // looked at. Spread over `surfaceRounds` the volume halves per round and the second round can RE-RANK
     // with what the first one learned.
     const reconRounds = reconRoundsOf(projectRoot);
-    const inReconPhase = !reconPhaseOver(snapshot, reconRounds);
+    // A GOAL RUN HAS NO RECON PHASE. The research brief carries the memory, and when the memory is empty it
+    // says "you are starting from zero, write your cognition down" — so the understanding still gets recorded,
+    // as the model's own first note rather than as a stage it was marched through. Forcing a sweep-style recon
+    // pass on every goal run is exactly the fixed pipeline this replaced.
+    const inReconPhase = !autonomous && !reconPhaseOver(snapshot, reconRounds);
     const surfaceRounds = surfaceRoundsOf(projectRoot);
     // A DEEP RUN HAS NO ENUMERATION PHASE, for the same reason it has no recon phase: it was opened FROM a
     // finding, so the project is mapped enough to name a target — and its enumeration is of SUB-QUESTIONS,
     // which `renderSecDeepQuestionBrief` already does one round at a time. Measured before this guard: a deep
     // run's first two rounds were labelled `SURFACE 1/2` and carried the sweep's entrypoint/sink instruction.
     const inSurfacePhase =
-      !inReconPhase && !snapshot.loop?.deep && surfaceRounds > 0 && surfaceSections(snapshot) < surfaceRounds;
+      !inReconPhase &&
+      !autonomous &&
+      !snapshot.loop?.deep &&
+      surfaceRounds > 0 &&
+      surfaceSections(snapshot) < surfaceRounds;
     // AN ENUMERATION ROUND DOES NOT SPEND AN ITEM. `attempts` is what the exhausted rule and the report
     // read; incrementing it here would make enumerating look like analysing (and a phase round twice would
     // exhaust an item nobody had looked at yet).
@@ -2474,6 +2543,16 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // Same predicate as the brief (`goals` present and empty), so the label and the brief cannot disagree.
     const declaringGoals = Array.isArray(snapshot.loop?.goals) && snapshot.loop!.goals!.length === 0;
     const combineDue = !inReconPhase && !pursuitTarget && shouldCombine(snapshot);
+    // ---- WHAT KIND OF ROUND IS NEXT ---------------------------------------------------------
+    //
+    // A /goalsec run is a RESEARCHER, not a pipeline. Its default round is `research`: the model reads its
+    // memory and decides. The stages that a sweep depends on (recon, surface, analyze) are NOT forced on it
+    // — the model reaches for `sec_surface`, `sec_clear`, `sec_observe` when ITS OWN question needs them.
+    //
+    // Two things still outrank it, and both are bounded:
+    //   pursue  — a breakthrough is one step from the finish line; finishing a trace beats starting one.
+    //   combine — every COMBINE_COOLDOWN rounds, look at the findings together rather than one at a time.
+    // Neither decides WHAT to research; they decide when the loop insists on a particular KIND of work.
     const kindForRound: RoundKind = declaringGoals
       ? "goal"
       : inReconPhase
@@ -2482,7 +2561,9 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
           ? "pursue"
           : combineDue
             ? "combine"
-            : secKind;
+            : autonomous
+              ? "research"
+              : secKind;
     // MEMOISED: the walk reads the project tree and its output goes only into the report, so paying it on
     // every tick spent a full tree walk per round on a number no decision reads.
     const coverageReport = secCoverage(snapshot, projectRoot);
@@ -2561,17 +2642,28 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
                   `${snapshot.findings.length} finding(s) recorded · ${snapshot.findings.filter((f) => (f.chainOf?.length ?? 0) > 0).length} chain(s) so far`,
                   "这一轮不分析新地方：看已记录的东西能不能拼起来。",
                 ]
-              : assigned
+              : kindForRound === "research"
                 ? [
-                    `SEC ROUND ${round} — ANALYZE ${assigned.id}`,
-                    `${assigned.kind}: ${assigned.title}` +
-                      (assigned.location ? ` (${assigned.location.file}:${assigned.location.line})` : ""),
-                    `${progress.examined}/${progress.total} examined · ${snapshot.findings.length} finding(s) so far`,
+                    // RESEARCH NEEDS ITS OWN BRANCH, for the reason COMBINE did: without it the kind falls
+                    // through to the analyze lines, which describe an ASSIGNED ITEM — and an autonomous round
+                    // deliberately has none. The summary then told every reader (and the round-invariant test)
+                    // that the run was "enumerating the attack surface" while the brief was asking the model to
+                    // decide what to research.
+                    `SEC ROUND ${round} — RESEARCH: 自己决定这一轮研究什么`,
+                    `方向：${snapshot.loop?.research?.direction ? clip(snapshot.loop.research.direction, 90) : "（还没有方向 —— 这一轮要定一个）"}`,
+                    `已证实 ${evidenceCounts(snapshot).confirmed} · 待验证 ${evidenceCounts(snapshot).suspected} · 待解决 ${snapshot.loop?.research?.open.length ?? 0} 个问题`,
                   ]
-                : [
-                    `SEC ROUND ${round} — enumerate the attack surface`,
-                    "清单上没有可分析的项了（全部 cleared 或被前置阻塞），这一轮去枚举新的地方。",
-                  ]),
+                : assigned
+                  ? [
+                      `SEC ROUND ${round} — ANALYZE ${assigned.id}`,
+                      `${assigned.kind}: ${assigned.title}` +
+                        (assigned.location ? ` (${assigned.location.file}:${assigned.location.line})` : ""),
+                      `${progress.examined}/${progress.total} examined · ${snapshot.findings.length} finding(s) so far`,
+                    ]
+                  : [
+                      `SEC ROUND ${round} — enumerate the attack surface`,
+                      "清单上没有可分析的项了（全部 cleared 或被前置阻塞），这一轮去枚举新的地方。",
+                    ]),
     ];
     // SPEND THE PURSUIT BUDGET ON PREPARE, like a dig: a crash or a stalled turn must not hand out
     // unlimited rounds on one finding. The blockers are also snapshotted, because that string is the
