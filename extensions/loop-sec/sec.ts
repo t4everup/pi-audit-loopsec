@@ -2183,11 +2183,35 @@ export const COMBINE_MIN_FINDINGS = 2;
  */
 export function shouldCombine(snapshot: TreeSnapshot): boolean {
   if (snapshot.findings.length < COMBINE_MIN_FINDINGS) return false;
-  // `snapshot.roundRecords` rather than `currentRunRounds` (which lives in loop.ts and would make this
-  // module import its own caller). The window is the run's own records either way.
+  // COMBINE IS TRIGGERED BY WHAT LANDED, NOT BY HOW MANY TURNS PASSED.
+  //
+  // The old rule was "no combine in the last six rounds". That is a cadence, and a cadence is exactly what a
+  // researcher should not have: if three findings arrive in two rounds, that is precisely when they should be
+  // looked at together; if none arrive for twenty rounds there is nothing new to combine and the prompt would
+  // be busywork.
+  //
+  // So the trigger is the FINDINGS since the last combine — two is enough, because two is the smallest set
+  // where "do these combine?" has an answer. The round-based window survives only as a floor for a sweep,
+  // where rounds and enumerations are the same axis.
   const rounds = snapshot.roundRecords;
-  for (let i = rounds.length - 1, back = 0; i >= 0 && back < COMBINE_COOLDOWN; i--, back++) {
-    if (rounds[i]!.kind === "combine") return false;
+  let lastCombineAt: number | null = null;
+  let findingsAtLastCombine = 0;
+  for (let i = rounds.length - 1; i >= 0; i -= 1) {
+    if (rounds[i]!.kind !== "combine") continue;
+    lastCombineAt = rounds[i]!.round;
+    findingsAtLastCombine = rounds[i]!.findingCountAtStart ?? 0;
+    break;
+  }
+  const fresh = snapshot.findings.length - findingsAtLastCombine;
+  if (fresh < COMBINE_MIN_FINDINGS) {
+    // Nothing new to combine. A SWEEP keeps its old cadence (that is what the window was for); a goal run
+    // simply does not combine this round.
+    const isGoal = Array.isArray(snapshot.loop?.goals);
+    if (isGoal || lastCombineAt === null) return false;
+    for (let i = rounds.length - 1, back = 0; i >= 0 && back < COMBINE_COOLDOWN; i -= 1, back += 1) {
+      if (rounds[i]!.kind === "combine") return false;
+    }
+    return true;
   }
   return true;
 }

@@ -184,8 +184,21 @@ export const LOOP_DEFAULTS = {
    * declared goal it is one bad afternoon. The plateau is still the FAILURE mode — this only widens the gate.
    */
   GOAL_SEC_PLATEAU: 12,
-  /** `/goal` round cap. 0 would be unbounded; a goal should not be. */
-  GOAL_MAX_ROUNDS: 20,
+  /**
+   * `/goalsec` round cap: NONE.
+   *
+   * This used to be 20, and it was the wrong controller. A round is a transport unit — one brief, one model
+   * turn — not a unit of research value: a research round can read twenty files, and a run that needs
+   * twenty-one turns is not a worse run than one that needs twenty. Round counts also encode nothing about
+   * whether the work is going well, which is the only question that should stop it.
+   *
+   * What stops a goal run now: the PLATEAU (progress-based — no finding, no note, no memory movement for
+   * `GOAL_SEC_PLATEAU` rounds in a row), the operator (`/goalsec stop`), or the goals settling.
+   *
+   * `sec_escalate` and `maxRounds=` still let an operator impose a budget deliberately; when that budget runs
+   * out the run PAUSES and says it was a budget, because a self-imposed limit is not a research conclusion.
+   */
+  GOAL_MAX_ROUNDS: 0,
   /** `/loop` is unbounded by default. */
   LOOP_MAX_ROUNDS: 0,
   /**
@@ -2285,8 +2298,87 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     return { action: "paused", reason: pausedReason, round: current.round, previous };
   }
 
-  // 3. The plateau.
+  // 2c. TELEMETRY FOR THE REPORT: how close the run ever got.
+  //
+  // This used to be the goal-distance CLOCK — `atRound` measured "rounds since the tally last improved" and a
+  // guard stopped the run on it. That guard is gone (it was a round limit wearing a progress costume), but the
+  // two numbers it maintained are what let a report say "closest: F-0002, 2 gates left" instead of only
+  // "0/1 目标达成". Kept as a measurement: nothing here stops anything.
+  if (Array.isArray(current.goals) && current.goals.length > 0) {
+    const states = goalStates(snapshot, current.goals);
+    const metNow = states.filter((st) => st.met).length;
+    const closestNow = ((): number | null => {
+      let fewest: number | null = null;
+      for (const st of states) {
+        if (st.met) continue;
+        const approach = closestToGoal(snapshot, st.goal);
+        if (!approach?.matchesTarget) continue;
+        if (fewest === null || approach.blockers < fewest) fewest = approach.blockers;
+      }
+      return fewest;
+    })();
+    const best = current.goalBest ?? { met: 0, atRound: current.round, closest: null };
+    const priorClosest = best.closest ?? null;
+    const improved =
+      metNow > best.met || (closestNow !== null && (priorClosest === null || closestNow < priorClosest));
+    current = {
+      ...current,
+      goalBest: {
+        met: metNow,
+        atRound: improved ? current.round : best.atRound,
+        // Best-ever, so a finding that gains a gate back does not rewrite history downward.
+        closest:
+          closestNow === null ? priorClosest : priorClosest === null ? closestNow : Math.min(priorClosest, closestNow),
+      },
+    };
+  }
+
+  // 3. The plateau — THE ONLY AUTOMATIC STOPPER.
+  //
+  // It is progress-based, not round-based: it fires on consecutive rounds that produced nothing (no finding,
+  // no observation, no clearance, no research memory movement), whatever their number. The GOAL-DISTANCE
+  // guard that used to sit below this was removed: it measured "rounds since the tally last improved", which
+  // is a round limit wearing a progress costume — a run can spend many productive rounds building the
+  // understanding needed to reach the finish line, and killing it at 24 turns is exactly what an autonomous
+  // researcher must not have done to it. What that guard was really for — telling the operator what the run
+  // REACHED — now lives here, in the reason of the stop that actually happens.
   if (current.stallRounds >= current.plateauWindow) {
+    // ---- AND IT SAYS WHAT THE RUN ACTUALLY REACHED ------------------------------------------
+    //
+    // Measured on a real run: 25 rounds, `0/1 目标达成`, and the message read "离终点没有更近一步" — while the
+    // run had established a `high` rce-arbitrary preAuth finding whose pursuit it had CLOSED with a four-way
+    // refutation of the last hop. That is a conclusion, not an absence, and the operator cannot tell a
+    // bricked-up door from a shrug unless the message says which one it was.
+    const goalStatesNow = Array.isArray(current.goals) && current.goals.length > 0
+      ? goalStates(snapshot, current.goals)
+      : [];
+    const unmet = goalStatesNow.filter((st) => !st.met && st.goal.state !== "abandoned");
+    const approaches = unmet
+      .map((st) => ({ goal: st.goal, close: closestToGoal(snapshot, st.goal) }))
+      .filter((x): x is { goal: SecGoal; close: GoalApproach } => x.close !== null);
+    const nearest = approaches
+      .filter((x) => x.close.matchesTarget)
+      .sort((a, b) => a.close.blockers - b.close.blockers)[0] ?? approaches[0];
+    const allClosed = approaches.length > 0 && approaches.every((x) => x.close.closed !== undefined);
+    const approachNote =
+      unmet.length === 0
+        ? ""
+        : !nearest
+          ? unmet.length > 0
+            ? " 没有任何一条发现属于目标要求的 impact 类别 —— 这一类结论在这个项目里一个都没成立。"
+            : ""
+          : ` 最接近的一次：${describeApproach(nearest.close)}` +
+            (nearest.close.closed
+              ? `；它的追索已关闭 —— ${clip(nearest.close.closed, 240)}`
+              : `。它离目标只差这 ${nearest.close.blockers} 个门，但没有被攻开。`);
+    const verdict =
+      unmet.length === 0
+        ? ""
+        : allClosed
+          ? ` 命中的发现全部结束了追索：这不是「还没找到」，而是这条路在本部署下被证明走不通（见上）。` +
+            ` 这种情况下正确的动作是 sec_goal block=（需要别人给条件）或 sec_goal abandon=（确实不可达），` +
+            `而不是继续扫清单。`
+          : ` 如果差的是别人才能给的东西，用 sec_goal block=<id> 说清楚，运行会暂停并把话说给你听。`;
     const stopped: AuditLoopState = {
         ...current,
         status: "stopped",
@@ -2298,127 +2390,49 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
           // between "an audit that finished" and "an audit that ran out of road".
           (Array.isArray(current.goals)
             ? current.goals.length > 0
-              ? ` — ${goalTally(goalStates(snapshot, current.goals))}, the rest were not reached`
+              ? ` — ${goalTally(goalStatesNow)}, the rest were not reached` +
+                // NAME them. "0/1 目标达成" tells the operator a count; the id and the goal text tell them
+                // what to re-scope, and they are the thing a following run would be told to pick up.
+                (unmet.length > 0
+                  ? `。 没达成的：${unmet.map((st) => `${st.goal.id}《${clip(st.goal.text, 100)}》`).join("；")}。`
+                  : "")
               : // A GOAL RUN THAT NEVER DECLARED ANYTHING: the plateau is the right stopper (the model kept
                 // exploring instead of saying what the run was for), but the reason must not pretend it was
                 // measuring progress against goals that did not exist.
                 " — 这次运行从未声明任何目标，所以没有「达成」可言"
-            : ""),    };
-    writeLoop(projectRoot, stopped, at);
-    return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };
-  }
-
-  // 3b. THE GOAL-DISTANCE PLATEAU — the one thing opencode solves with a reviewer model and this cannot.
-  //
-  // The plateau above counts PRODUCTION. On a goal run that is not enough: a run can produce something every
-  // round — a new observation, a surface item, a clearance — and never get one step closer to the finish
-  // line it declared. opencode catches that with a separate reviewer that reads the conversation and
-  // answers done/continue/blocked; there is no reviewer here, so the same question is asked mechanically:
-  // has the number of MET goals gone up since the last time it went up?
-  //
-  // Measured in ROUND NUMBERS, not a counter, so it cannot drift: `goalBest.atRound` is when the approach last
-  // improved, and the distance is simply the rounds since. No field is incremented anywhere, so a resumed or
-  // re-ticked round cannot double-count.
-  //
-  // TWO SIGNALS, because "goal met" is a STEP FUNCTION. A goal shaped "one complete chain" converts in a
-  // single round at the very end, so a met-count stays 0 for the whole run and ANY threshold on "rounds since
-  // it last went up" fires before the step — which is what happened on a real run: it reached a `high`
-  // rce-arbitrary preAuth finding three gates from the goal and the guard counted that as no progress at all.
-  //
-  // So a NEAR MISS counts, and so does a GATE CLOSING: a finding that matches the goal's impact and auth
-  // position with fewer gates than before is the run getting closer, even while `met` is still 0.
-  if (Array.isArray(current.goals) && current.goals.length > 0) {
-    const states = goalStates(snapshot, current.goals);
-    const metNow = states.filter((st) => st.met).length;
-    // Fewest gates left on any finding that matches a goal's impact AND auth position. `null` = nothing
-    // matches even loosely, which is a different state from "matched but far".
-    const closestNow = ((): number | null => {
-      let fewest: number | null = null;
-      for (const st of states) {
-        if (st.met) continue;
-        const approach = closestToGoal(snapshot, st.goal);
-        if (!approach?.matchesTarget) continue;
-        if (fewest === null || approach.blockers < fewest) fewest = approach.blockers;
-      }
-      return fewest;
-    })();
-    // Always write it back. Comparing by IDENTITY (`goalBest !== best`) meant that in the common case — the
-    // tally has not improved — the baseline was never stored, so every tick re-initialised `atRound` to the
-    // current round and the distance was 0 forever. The plateau could never fire.
-    const best = current.goalBest ?? { met: 0, atRound: current.round, closest: null };
-    const priorClosest = best.closest ?? null;
-    const improved =
-      metNow > best.met || (closestNow !== null && (priorClosest === null || closestNow < priorClosest));
-    const goalBest = {
-      met: metNow,
-      atRound: improved ? current.round : best.atRound,
-      // Keep the BEST ever seen, not the latest: a finding that gains a gate back must not look like progress
-      // in reverse and must not reset the clock on the way down.
-      closest:
-        closestNow === null ? priorClosest : priorClosest === null ? closestNow : Math.min(priorClosest, closestNow),
-    };
-    current = { ...current, goalBest };
-    const flat = current.round - goalBest.atRound;
-    // TWICE the production plateau, and never under 12. Converting a goal legitimately takes many productive
-    // rounds first — reading a 3000-file project to reach one pre-auth RCE can easily run past the plateau
-    // window, and a guard that stops that would kill good runs to catch bad ones. This is a backstop for
-    // "producing and still not converting", not a deadline for the first finding.
-    const flatLimit = Math.max(12, current.plateauWindow * 2);
-    if (!allGoalsSettled(states) && flat >= flatLimit) {
-      const tally = goalTally(states);
-      const open = states.filter((st) => !st.met && st.goal.state !== "abandoned");
-      // ---- THE STOP REASON HAS TO SAY WHAT THE RUN ACTUALLY REACHED -------------------------
-      //
-      // Measured on a real run: 25 rounds, `0/1 目标达成`, and the message read "离终点没有更近一步" — while
-      // the run had established a `high` rce-arbitrary preAuth finding whose pursuit it had CLOSED with a
-      // four-way refutation of the last hop. That is a conclusion, not an absence, and the operator cannot
-      // tell a bricked-up door from a shrug unless the message says which one it was.
-      const approaches = open
-        .map((st) => ({ goal: st.goal, close: closestToGoal(snapshot, st.goal) }))
-        .filter((x): x is { goal: SecGoal; close: GoalApproach } => x.close !== null);
-      const nearest = approaches
-        .filter((x) => x.close.matchesTarget)
-        .sort((a, b) => a.close.blockers - b.close.blockers)[0] ?? approaches[0];
-      const allClosed = approaches.length > 0 && approaches.every((x) => x.close.closed !== undefined);
-      const approachNote = nearest
-        ? ` 最接近的一次：${describeApproach(nearest.close)}` +
-          (nearest.close.closed
-            ? `；它的追索已关闭 —— ${clip(nearest.close.closed, 240)}`
-            : `。它离目标只差这 ${nearest.close.blockers} 个门，但没有被攻开。`)
-        : ` 没有任何一条发现属于目标要求的 impact 类别 —— 这一类结论在这个项目里一个都没成立。`;
-      const verdict = allClosed
-        ? ` 命中的发现全部结束了追索：这不是「还没找到」，而是这条路在本部署下被证明走不通（见上）。` +
-          ` 这种情况下正确的动作是 sec_goal block=（需要别人给条件）或 sec_goal abandon=（确实不可达），` +
-          `而不是继续扫清单。`
-        : ` 如果差的是别人才能给的东西，用 sec_goal block=<id> 说清楚，运行会暂停并把话说给你听。`;
-      const stopped: AuditLoopState = {
-        ...current,
-        status: "stopped",
-        endedAt: at,
-        stopReason:
-          `目标距离停滞 — 连续 ${flat} 轮没有任何目标被达成（${tally}）。` +
-          `轮次在推进、记录在增长，但离终点没有更近一步，所以这里停下而不是继续消耗轮次。` +
-          (open.length > 0
-            ? ` 没达成的：${open.map((st) => `${st.goal.id}《${st.goal.text}》`).join("；")}。`
             : "") +
           approachNote +
           verdict,
-      };
-      writeLoop(projectRoot, stopped, at);
-      return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };
-    }
-  }
-
-  // 4. The round cap.
-  if (current.maxRounds > 0 && current.round >= current.maxRounds) {
-    const stopped: AuditLoopState = {
-        ...current,
-        status: "stopped",
-        endedAt: at,
-        stopReason: `round cap reached (${current.maxRounds})`,
     };
     writeLoop(projectRoot, stopped, at);
     return { action: "stopped", reason: stopped.stopReason!, round: current.round, previous };
+  }
+
+  // 4. The round cap — AN OPERATOR-IMPOSED BUDGET, NOT A RESEARCH CONCLUSION.
+  //
+  // The default for both kinds is 0 (no cap): a round is a transport unit, and "we used 20 turns" says
+  // nothing about whether the work is going well. The plateau is the controller that does answer that
+  // question.
+  //
+  // When an operator DOES set a budget (`maxRounds=<n>`), spending it must not be reported as failure. It
+  // PAUSES, says it was a budget, and names where research stood — so `resume` continues instead of the
+  // report reading "0/1 目标达成" for a run that was merely out of turns.
+  if (current.maxRounds > 0 && current.round >= current.maxRounds) {
+    const where = current.research;
+    const capped: AuditLoopState = {
+      ...current,
+      status: "paused",
+      awaitingRound: null,
+      pausedAt: at,
+      pausedReason:
+        `轮次预算用尽（maxRounds=${current.maxRounds}）—— **这是预算，不是研究结论**。` +
+        (where?.direction ? `停下时的方向：${clip(where.direction, 120)}。` : "") +
+        (where?.next ? `下一步本来要做的是：${clip(where.next, 120)}。` : "") +
+        `继续请 \`/goalsec resume\`（可加 maxRounds=<n> 追加预算）。` +
+        `如果研究本身已经没进展，那由停滞（plateau）判定，不由轮数判定。`,
+    };
+    writeLoop(projectRoot, capped, at);
+    return { action: "paused", reason: capped.pausedReason!, round: current.round, previous };
   }
 
   // 5. Which kind of round?

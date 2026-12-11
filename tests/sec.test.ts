@@ -123,6 +123,7 @@ import {
   validateSurface,
   writeSecReport,
   runPace,
+  shouldCombine,
   surfaceSections,
 } from "../extensions/loop-sec/sec.ts";
 import { adoptableAssets, loadProjectAssets, projectAssetsPath, projectStamp, stampFresh } from "../extensions/loop-sec/assets.ts";
@@ -6151,44 +6152,64 @@ test("observations that differ in text OR location are both kept", () => {
   assert.equal(loadSec(cwd).snapshot.observations.length, 3, "a different line or a different fact is a new observation");
 });
 
-test("a goal run that PRODUCES every round but never converts stops on the GOAL-DISTANCE plateau", () => {
-  // The production plateau cannot see this: every round added something, so `stallRounds` stays 0 and the run
-  // would grind forever. opencode asks a reviewer "is the goal met, and if not what is the next step"; with no
-  // reviewer here the same question is asked mechanically — has the tally of MET goals gone up?
+test("the GOAL-DISTANCE plateau needs IDLENESS too: producing every round never triggers it", () => {
+  // This test used to assert the opposite — that a run producing something every round but never converting
+  // would be stopped by the distance guard. That is a ROUND LIMIT with extra steps: `met`/`closest` are about
+  // the FINISH LINE, and a run can spend many productive rounds building the understanding needed to reach it.
+  // Measured on a real uncapped run: 26 rounds of genuine research, killed at 25.
+  //
+  // The guard still exists for the case it was built for — "producing, but nothing that matters, and now it has
+  // stopped producing at all" — and that half is asserted below.
   const cwd = seeded();
-  // plateauWindow 4 puts the distance limit at max(12, 8) = 12 rounds; every round below is productive, so the
-  // production plateau (4) can never be what fires.
   saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, surfaceRounds: 0 });
-  assert.equal(
-    startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "认证前 0click RCE", plateauWindow: 4, goals: [] }).ok,
-    true,
-  );
-  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "认证前 0click RCE", plateauWindow: 4, goals: [] });
+  tickLoop(cwd, loadSec(cwd).snapshot);
   recordGoal(cwd, { text: "找到一个认证前可达的 RCE 入口", impact: "rce-arbitrary", preAuth: true });
   submitSecRecon(cwd, NOTE);
   recordSurface(cwd, { title: "POST /p", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
 
-  let stopped: { action: string; reason: string } | null = null;
-  for (let i = 1; i <= 20; i += 1) {
+  for (let i = 1; i <= 16; i += 1) {
     modelActed();
     recordObservation(cwd, { text: `第 ${i} 轮读到的一段事实，足够长到能通过校验`, location: { file: "a.py", line: i } });
     const t = tickLoop(cwd, loadSec(cwd).snapshot);
-    if (t.action !== "sent") {
-      stopped = { action: t.action, reason: String(t.reason) };
-      break;
-    }
+    assert.equal(t.action, "sent", `a productive run must not be stopped by the distance guard (round ${i}): ${t.reason}`);
   }
-  assert.notEqual(stopped, null, "it must not run forever");
-  assert.equal(stopped!.action, "stopped");
-  assert.match(stopped!.reason, /目标距离停滞/);
-  assert.match(stopped!.reason, /轮次在推进、记录在增长/, "and says WHY this is not the production plateau");
-  assert.match(stopped!.reason, /G-0001/, "names the goal that was not reached");
-  assert.match(stopped!.reason, /sec_goal block/, "and points at the honest way to ask for help");
-  // Proof it was NOT the production plateau: nothing was ever unproductive.
-  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0);
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0, "it was productive throughout");
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
 });
 
-test("MEETING a goal resets the distance clock — the guard is about progress, not about elapsed time", () => {
+test("the PLATEAU stop names what the run actually reached — the job the removed guard was doing", () => {
+  // The other half: producing nothing AND getting no closer. That is a dry well, and the reason has to say
+  // what the run actually reached rather than only "0/1 目标达成".
+  const cwd = seeded();
+  saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, surfaceRounds: 0 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "认证前 0click RCE", plateauWindow: 4, goals: [] });
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一个认证前可达的 RCE 入口", impact: "rce-arbitrary", preAuth: true });
+  submitSecRecon(cwd, NOTE);
+  recordSurface(cwd, { title: "POST /p", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  // A near miss with gates, so the reason has something to name.
+  recordFinding(cwd, {
+    title: "反序列化到 RCE", category: "rce", severity: "high", file: "src/expr.py", line: 42,
+    evidence: "readObject()", preAuth: true, impact: "rce-arbitrary", blockers: ["a", "b"], reasoning: "r",
+  });
+
+  let stopped: { action: string; reason: string } | null = null;
+  for (let i = 1; i <= 24; i += 1) {
+    modelActed(); // a tool call, but nothing recorded: the well is dry
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (t.action !== "sent") { stopped = { action: t.action, reason: String(t.reason) }; break; }
+  }
+  assert.notEqual(stopped, null, "a dry run must stop");
+  assert.equal(stopped!.action, "stopped");
+  assert.match(stopped!.reason, /plateau/, "the progress plateau, which is the only automatic stopper");
+  assert.match(stopped!.reason, /最接近的一次/, "and it says how close the run got");
+  assert.match(stopped!.reason, /还差|个门未开/);
+  assert.match(stopped!.reason, /G-0001/);
+  assert.doesNotMatch(stopped!.reason, /目标距离停滞/, "the round-counting guard is gone");
+});
+
+test("MEETING one goal never turns the remaining ones into a round-count stop", () => {
   const cwd = seeded();
   goalRun(cwd);
   tickLoop(cwd, loadSec(cwd).snapshot);
@@ -6196,31 +6217,26 @@ test("MEETING a goal resets the distance clock — the guard is about progress, 
   const g2 = recordGoal(cwd, { text: "读出一个认证前可读的任意文件", impact: "file-read", preAuth: true });
   assert.equal(g2.ok, true, g2.ok ? "" : g2.errors.join("; "));
   submitSecRecon(cwd, NOTE);
-  recordSurface(cwd, { title: "POST /p", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
 
   for (let i = 1; i <= 6; i += 1) {
     modelActed();
-    recordObservation(cwd, { text: `第 ${i} 轮读到的一段事实，足够长到能通过校验`, location: { file: "a.py", line: i } });
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `证据 ${i}`, next: `下一步 ${i}` });
     assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", `round ${i} must keep running`);
   }
-  // One of the two goals lands, so the clock starts again from here.
+  // One of the two goals lands. The tally is tracked (it is what `goalTally` reports).
   recordFinding(cwd, {
     title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e",
     preAuth: true, impact: "rce-arbitrary",
   });
+  modelActed();
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
-  const best = loadSec(cwd).snapshot.loop?.goalBest;
-  assert.equal(best?.met, 1, "the tally improved");
+  assert.equal(loadSec(cwd).snapshot.loop?.goalBest?.met, 1, "the tally improved");
 
-  // Well past where the old clock would have expired, still going: G-0002 is open and there is time.
-  for (let i = 7; i <= 15; i += 1) {
+  // And the run keeps going for as long as it produces, with one goal still open — no timer of any kind.
+  for (let i = 7; i <= 20; i += 1) {
     modelActed();
-    recordObservation(cwd, { text: `第 ${i} 轮读到的一段事实，足够长到能通过校验`, location: { file: "a.py", line: i } });
-    const t = tickLoop(cwd, loadSec(cwd).snapshot);
-    if (t.action === "stopped") {
-      assert.doesNotMatch(String(t.reason), /目标距离停滞/, "the clock reset when a goal was met");
-      return;
-    }
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `证据 ${i}`, next: `下一步 ${i}` });
+    assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", `round ${i} must keep running`);
   }
 });
 
@@ -6922,9 +6938,9 @@ test("the stop reason names what the run ACTUALLY reached, and whether the door 
   assert.match(brief, /继续扫清单\*\*不会改变这个结论\*\*/, "because sweeping cannot change it");
 });
 
-test("a near miss is CREDITED as approach, and a gate closing resets the distance clock", () => {
-  // "goal met" is a step function — a chain converts in one round at the end — so a met-count alone stays 0
-  // for the whole run and any threshold on "rounds since it went up" fires before the step.
+test("a NEAR MISS is tracked for the report — and it is not a clock that can stop the run", () => {
+  // `goalBest.closest` survives the removal of the goal-distance guard, because it is now REPORTING: the
+  // plateau's stop reason says how close the run got. What it no longer does is stop anything by round count.
   const cwd = seeded();
   goalRun(cwd);
   tickLoop(cwd, loadSec(cwd).snapshot);
@@ -6938,19 +6954,16 @@ test("a near miss is CREDITED as approach, and a gate closing resets the distanc
   tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(loadSec(cwd).snapshot.loop?.goalBest?.closest, 3, "the near miss is recorded as 3 gates away");
 
-  // Close one gate: that IS getting closer, even though `met` is still 0.
-  const before = loadSec(cwd).snapshot.loop!.goalBest!.atRound;
-  for (let i = 0; i < 3; i += 1) {
-    modelActed();
-    tickLoop(cwd, loadSec(cwd).snapshot);
-  }
+  // Close one gate: the report should now say 2. Whatever the round count, that is not a stopping condition.
   const f = loadSec(cwd).snapshot.findings[0]!;
   updateFinding(cwd, f.id, { blockers: ["a", "b"] } as never);
-  modelActed();
-  tickLoop(cwd, loadSec(cwd).snapshot);
-  const best = loadSec(cwd).snapshot.loop!.goalBest!;
-  assert.equal(best.closest, 2, "2 gates now");
-  assert.ok(best.atRound > before, "and the clock restarted: closing a gate is progress");
+  for (let i = 0; i < 20; i += 1) {
+    modelActed();
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `证据 ${i}`, next: `下一步 ${i}` });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    assert.equal(t.action, "sent", `round ${i} was stopped by a round count: ${t.reason}`);
+  }
+  assert.equal(loadSec(cwd).snapshot.loop!.goalBest!.closest, 2, "2 gates now, and still tracked");
 });
 
 test("closestToGoal prefers a match on the goal's AUTH POSITION over a nearer finding in the wrong place", () => {
@@ -7419,4 +7432,102 @@ test("a research round that records NOTHING still counts against the plateau", (
   assert.equal(stopped, true, "silence is still silence");
   const silentRounds = loadSec(cwd).snapshot.roundRecords.filter((r) => /nothing was recorded this round/.test(r.detail ?? ""));
   assert.ok(silentRounds.length > 0, "and the record says so, rather than leaving an empty detail");
+});
+
+
+// =================================================================
+// /goalsec IS NOT DRIVEN BY ROUND COUNTS
+// =================================================================
+//
+// A round is a TRANSPORT unit — one brief, one model turn — because that is how the harness re-invokes the
+// model. It was also being used as a POLICY unit, in three places, and each one could stop a run that was
+// working: a round cap of 20, a combine cooldown of 6 rounds, and a goal-distance guard that fired after 24
+// rounds regardless of how much the run was learning.
+
+test("an uncapped goal run keeps going — 30 productive research rounds do not stop it", () => {
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 12, goals: [] });
+  assert.equal(loadSec(cwd).snapshot.loop?.maxRounds, 0, "no round cap by default");
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot); // declaration
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  for (let i = 1; i <= 30; i += 1) {
+    modelActed();
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `第 ${i} 轮的证据`, next: `下一步 ${i}` });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    assert.equal(t.action, "sent", `round ${i} was stopped: ${t.reason}`);
+  }
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0, "every one of them was productive");
+});
+
+test("an operator-imposed budget PAUSES and says it is a budget, not a conclusion", () => {
+  // Spending a self-imposed budget must never read as "0/1 目标达成" — that is a failure the operator caused,
+  // not a result the research produced.
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 12, maxRounds: 3, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  let last = "";
+  for (let i = 1; i <= 6; i += 1) {
+    modelActed();
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `证据 ${i}`, next: `下一步 ${i}` });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (t.action !== "sent") { last = t.action; break; }
+  }
+  assert.equal(last, "paused", "PAUSED, not stopped");
+  const loop = loadSec(cwd).snapshot.loop!;
+  assert.equal(loop.status, "paused");
+  assert.match(loop.pausedReason ?? "", /预算，不是研究结论/);
+  assert.match(loop.pausedReason ?? "", /停下时的方向/, "and it says where research stood");
+  assert.match(loop.pausedReason ?? "", /下一步本来要做的是/);
+  assert.match(loop.pausedReason ?? "", /resume/, "with the way to continue");
+});
+
+test("the GOAL-DISTANCE guard also requires the run to be IDLE — otherwise it is a round cap in disguise", () => {
+  // Measured on an uncapped autonomous run: 26 rounds of real research, memory written every round, and this
+  // guard killed it at 25 because `closest` had not improved yet. `met`/`closest` are about the FINISH LINE; a
+  // run can spend twenty productive rounds building the understanding needed to reach it.
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 4, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  // flatLimit is max(12, 4*2) = 12 rounds; every one of them is productive, so stallRounds stays 0.
+  for (let i = 1; i <= 14; i += 1) {
+    modelActed();
+    recordResearch(cwd, { direction: `方向 ${i}`, why: `证据 ${i}`, next: `下一步 ${i}` });
+    const t = tickLoop(cwd, loadSec(cwd).snapshot);
+    assert.equal(t.action, "sent", `the distance guard fired on a productive run at round ${i}: ${t.reason}`);
+  }
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0);
+});
+
+test("COMBINE is triggered by what LANDED, not by how many turns went by", () => {
+  // The old rule was "no combine in the last 6 rounds" — a cadence, and a cadence is what a researcher must not
+  // have: three findings in two rounds is exactly when to look at them together.
+  const cwd = seeded();
+  startSec(cwd, "x", 99);
+  recordFinding(cwd, { title: "f1", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", impact: "rce-arbitrary", reasoning: "r" });
+  assert.equal(shouldCombine(loadSec(cwd).snapshot), false, "one finding is not a set");
+  recordFinding(cwd, { title: "f2", category: "ssrf", severity: "high", file: "b.py", line: 2, evidence: "e", impact: "ssrf", reasoning: "r" });
+  assert.equal(shouldCombine(loadSec(cwd).snapshot), true, "TWO new findings in the same round already justify it");
+
+  // Once combined, the next consideration needs two MORE findings, however many rounds pass.
+  const snap = loadSec(cwd).snapshot;
+  const loop = snap.loop!;
+  const combineRecord = {
+    round: loop.round + 1, at: new Date().toISOString(), kind: "combine" as const, nodeId: null,
+    nodeStatusAtStart: null, nodeEvidenceAtStart: 0, confirmedAtStart: 0, nodeCountAtStart: 0,
+    toolCallsAtStart: 0, findingCountAtStart: snap.findings.length, surfaceCountAtStart: 0,
+    summary: [],
+  };
+  const withCombine = { ...snap, roundRecords: [...snap.roundRecords, combineRecord] } as never;
+  assert.equal(shouldCombine(withCombine), false, "nothing new since the last combine");
+  // A GOAL run does not fall back to the round cadence: no new findings, no combine.
+  const goalSnap = { ...withCombine, loop: { ...loop, goals: [] } } as never;
+  assert.equal(shouldCombine(goalSnap), false);
 });
