@@ -900,8 +900,11 @@ pi.registerTool(
     promptGuidelines: [
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
       "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
+      "STAYING ON A LINE: keep `direction` unchanged and update `next`/`open`. An attempt that came back inconclusive refutes ONE hypothesis, not the line.",
+      "LEAVING A LINE: change `direction` AND pass `closedThread` saying why it is finished. Only three things finish a line — it holds, it is refuted at the last hop, or it needs something only the operator can give.",
       "`ruledOut` appends — use it for a dead end that is not a finding and not a surface clearance (\"the whole plugin subsystem is disabled in this build\").",
       "A `next` without a `why` is accepted and warned about: the next round can carry out a decision it cannot disagree with.",
+      "An update that changes NOTHING is not written and does not count as progress — say what is new, or record the fact with `sec_observe`.",
       "This is not a chain of thought. Record the conclusion, the evidence and the reason for the decision — not the deliberation that produced them.",
     ],
     parameters: Type.Object({
@@ -942,6 +945,12 @@ pi.registerTool(
                 description: "Questions to remove from `open` (answered, or no longer matter).",
               }),
             ),
+            closedThread: Type.Optional(
+              Type.String({
+                description:
+                  "WHEN YOU CHANGE `direction`: why the line you are leaving is finished. \"执行了但没发现\" is not finished — say what the last hop proves, or that it needs something only the operator can give. Without this the change is recorded as a line abandoned at its hardest point, and the report says so.",
+              }),
+            ),
           },
           { description: "The parts of the memory to update. Anything omitted keeps its previous value." },
         ),
@@ -973,9 +982,12 @@ pi.registerTool(
       if (!result.ok) return text(`Research update REJECTED:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
       const r = result.value;
       const after = loadSec(root).snapshot;
+      // WHETHER ANYTHING WAS ACTUALLY WRITTEN. A no-op update is answered honestly instead of claiming
+      // "Research memory updated." — the record did not move, so the round did not either.
+      const wrote = result.warnings.every((w) => !w.includes("一个字都没变"));
       return text(
         [
-          "Research memory updated.",
+          wrote ? "Research memory updated." : "Research memory NOT written — nothing changed.",
           r.direction ? `  direction: ${r.direction}` : "  direction: (unchanged)",
           r.why ? `  why: ${r.why}` : "",
           r.next ? `  next: ${r.next}` : "  next: (unchanged)",

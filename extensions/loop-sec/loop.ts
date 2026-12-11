@@ -2663,7 +2663,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
                     // deliberately has none. The summary then told every reader (and the round-invariant test)
                     // that the run was "enumerating the attack surface" while the brief was asking the model to
                     // decide what to research.
-                    `SEC ROUND ${round} — RESEARCH: 自己决定这一轮研究什么`,
+                    // A CONTINUE round did NOT decide freely — it continued a line. Saying "自己决定这一轮研究什么"
+                    // there describes the opposite of what the brief asked, and the summary is what a reader
+                    // (and the report) sees.
+                    snapshot.loop?.research && (snapshot.loop.research.threadRound ?? 0) >= 2
+                      ? `SEC ROUND ${round} — RESEARCH · CONTINUE（第 ${snapshot.loop.research.threadRound} 轮）：${clip(snapshot.loop.research.direction ?? "", 80)}`
+                      : `SEC ROUND ${round} — RESEARCH: 自己决定这一轮研究什么`,
                     `方向：${snapshot.loop?.research?.direction ? clip(snapshot.loop.research.direction, 90) : "（还没有方向 —— 这一轮要定一个）"}`,
                     `已证实 ${evidenceCounts(snapshot).confirmed} · 待验证 ${evidenceCounts(snapshot).suspected} · 待解决 ${snapshot.loop?.research?.open.length ?? 0} 个问题`,
                   ]

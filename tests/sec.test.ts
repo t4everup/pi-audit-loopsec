@@ -7646,3 +7646,119 @@ test("a NO-OP research update is not progress — re-sending the same state cann
   }
   assert.equal(stopped, true, "re-sending an unchanged state is not production");
 });
+
+
+// =================================================================
+// Regressions from the audit of the thread mechanism
+// =================================================================
+
+test("REGRESSION: `closedThread` is reachable from the TOOL — the discipline was unenforceable without it", () => {
+  // The field existed on `ResearchPatch` and the warning demanded it, but the tool's schema never listed it —
+  // so every direction change was told off for something the model COULD NOT DO. A discipline that cannot be
+  // satisfied is noise, and noise is how the real warnings stop being read.
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  recordResearch(cwd, { direction: "线一", why: "w", next: "n" });
+  // Straight through the same code path the tool calls.
+  const closed = recordResearch(cwd, {
+    direction: "线二",
+    why: "w2",
+    next: "n2",
+    closedThread: "线一的最后一跳是架构边界，本部署不可达",
+  });
+  assert.equal(closed.ok, true);
+  assert.match(closed.ok ? closed.warnings.join(" ") : "", /上一条已交待/);
+  assert.doesNotMatch(closed.ok ? closed.warnings.join(" ") : "", /没有说清上一条为什么走到底/);
+  // And the warning it SUPPRESSES is still raised when the reason is missing.
+  const bare = recordResearch(cwd, { direction: "线三", why: "w3", next: "n3" });
+  assert.match(bare.ok ? bare.warnings.join(" ") : "", /没有说清上一条为什么走到底/);
+});
+
+test("REGRESSION: threadRound counts ROUNDS, not memory writes", () => {
+  // The first version incremented per write, so refining the memory twice inside one round reported the line
+  // as deeper than it was — "你还在这条线上（第 3 轮）" on the line's second round.
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  recordResearch(cwd, { direction: "线一", why: "w", next: "n1" });
+  assert.equal(loadSec(cwd).snapshot.loop!.research!.threadRound, 1);
+  recordResearch(cwd, { next: "n2" });
+  recordResearch(cwd, { open: ["q"] });
+  assert.equal(
+    loadSec(cwd).snapshot.loop!.research!.threadRound,
+    1,
+    "three writes in one round is still the line's first round",
+  );
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  modelActed();
+  recordResearch(cwd, { next: "n3" });
+  assert.equal(loadSec(cwd).snapshot.loop!.research!.threadRound, 2, "a write in the NEXT round is round 2");
+});
+
+test("the CONTINUE brief still carries every mandatory injection", () => {
+  // A continuation is a different, much smaller brief. Smaller must not mean thinner: the objective, the
+  // untrusted-data discipline, the artifact rule, the contract digest and the read-side reminder are what make
+  // a round safe and checkable, and a second rendering path is exactly where one of them goes missing (the
+  // read-side block was computed-but-not-returned once already).
+  const cwd = seeded();
+  saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
+  startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "挖掘登录逻辑", plateauWindow: 12, goals: [] });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  modelActed();
+  recordResearch(cwd, { direction: "线一", why: "w", next: "n" });
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  modelActed();
+  recordResearch(cwd, { next: "n2" });
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief.split("\n")[0]!, /CONTINUE/);
+  assert.match(brief, /Objective: 挖掘登录逻辑/);
+  assert.match(brief, /## 不可信数据/, "the untrusted-data rule is not optional in any brief");
+  assert.match(brief, /物证/, "nor is the artifact rule");
+  assert.match(brief, /验收标准/, "nor the contract");
+  assert.match(brief, /sec_recall|sec_show/, "nor the read-side reminder");
+  // And it is genuinely smaller than an open-ended brief — a continuation should be lean.
+  assert.ok(brief.length < 6000, `continuation should be lean, got ${brief.length} chars`);
+});
+
+test("the CONTINUE brief refuses to be empty-handed when the model left no next step", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  recordResearch(cwd, { direction: "线一", why: "w" }); // no next
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  modelActed();
+  recordResearch(cwd, { why: "补了理由" }); // still no next, thread continues
+  const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
+  assert.match(brief, /CONTINUE/);
+  assert.match(brief, /你没留下下一步/, "it names the gap instead of leaving the round aimless");
+  assert.match(brief, /这条线要成立，还差的那个事实是什么/, "and asks the question that produces one");
+});
+
+test("the round SUMMARY says CONTINUE for a continuation, and free-choice only for the line's first round", () => {
+  // The summary is what the report and the diary read. Saying "自己决定这一轮研究什么" about a round that was
+  // explicitly told to continue describes the opposite of what happened.
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
+  modelActed();
+  recordResearch(cwd, { direction: "线一", why: "w", next: "n1" });
+  const first = tickLoop(cwd, loadSec(cwd).snapshot).summary.join(" | ");
+  assert.match(first, /RESEARCH: 自己决定这一轮研究什么/, "the line's first round is genuinely open-ended");
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  modelActed();
+  recordResearch(cwd, { next: "n2" });
+  const second = tickLoop(cwd, loadSec(cwd).snapshot).summary.join(" | ");
+  assert.match(second, /RESEARCH · CONTINUE（第 2 轮）/, "and a continuation says so");
+  assert.doesNotMatch(second, /自己决定这一轮研究什么/);
+});

@@ -1441,7 +1441,9 @@ export function recordResearch(
     (next ?? "") === (prev.next ?? "") &&
     JSON.stringify(openAfter) === JSON.stringify(prev.open) &&
     JSON.stringify(model) === JSON.stringify(prev.model) &&
-    ruledOut.length === prev.ruledOut.length;
+    // BY CONTENT, not by length: adding one dead end while the trim drops the oldest keeps the length the
+    // same, and a length check would call that "nothing changed" and skip a real edit.
+    JSON.stringify(ruledOut) === JSON.stringify(prev.ruledOut);
   if (sameAsBefore) {
     return {
       ok: true,
@@ -1482,8 +1484,20 @@ export function recordResearch(
     ...(direction ? { direction: clip(direction, RESEARCH_LIMITS.line) } : {}),
     ...(why ? { why: clip(why, RESEARCH_LIMITS.line) } : {}),
     ...(next ? { next: clip(next, RESEARCH_LIMITS.line) } : {}),
-    // THREAD DEPTH. Same direction as last round means the thread continued; a new direction starts at 1.
-    threadRound: direction && prev.direction === direction ? (prev.threadRound ?? 1) + 1 : direction ? 1 : prev.threadRound,
+    // THREAD DEPTH — counted in ROUNDS, not in updates.
+    //
+    // The first version incremented on every write, so a model that refined its memory twice inside ONE round
+    // got "你还在这条线上（第 3 轮）" on the line's second round. The label exists to tell the model how deep it
+    // is; a label that counts API calls instead of rounds makes "depth" meaningless exactly when the model is
+    // working hardest.
+    threadRound:
+      !direction
+        ? prev.threadRound
+        : prev.direction !== direction
+          ? 1
+          : prev.round === loop.round
+            ? (prev.threadRound ?? 1) // same round, another refinement: still that round
+            : (prev.threadRound ?? 1) + 1,
     open: openAfter,
     model,
     ruledOut,
@@ -4439,6 +4453,13 @@ export function renderContinueBrief(
       "如果它已经做完了，先说清结果是什么，再定下一个 —— 但仍在**同一条线**上。",
     );
     lines.push("");
+  } else {
+    // No next step left: the line is still open (nothing closed it) but the model did not say where to go.
+    // Leaving it silent would produce an empty-handed round, which is the failure mode this brief exists to
+    // prevent.
+    lines.push("**你没留下下一步。** 那就从这个问题接着往下：这条线要成立，还差的那个事实是什么？读完它，");
+    lines.push("再把它写成 `next`。");
+    lines.push("");
   }
   if (r?.open && r.open.length > 0) {
     lines.push(`**还没回答的问题**（${r.open.length}）—— 它们就是这条线还没走到底的证据：`);
@@ -4474,11 +4495,11 @@ export function renderContinueBrief(
   // ---- THE EVIDENCE, COMPACT ----------------------------------------------------------------
   const counts = evidenceCounts(snapshot);
   if (counts.total > 0) {
+    const ledger = renderEvidenceLedger(snapshot).join("");
     lines.push("");
     lines.push(`## 手上有什么`);
     lines.push(
-      `- 发现 ${counts.total} 条${renderEvidenceLedger(snapshot).length > 0 ? `（${renderEvidenceLedger(snapshot).join("")}）` : ""}` +
-        ` · 观察 ${snapshot.observations.length} 条`,
+      `- 发现 ${counts.total} 条${ledger ? `（${ledger}）` : ""} · 观察 ${snapshot.observations.length} 条`,
     );
     const suspected = findingsInState(snapshot, "suspected");
     for (const f of suspected.slice(0, 4)) {
