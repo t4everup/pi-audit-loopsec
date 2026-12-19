@@ -2239,19 +2239,27 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     }
   }
 
-  // 2b-ter. A GOAL RUN IS COMPLETE WHEN ITS GOALS ARE SETTLED.
+  // 2b-ter. A GOAL RUN COMPLETES AFTER ITS GOALS, REGISTERED SCOPE, AND QUEUED DEPTH WORK SETTLE.
   //
   // BEFORE the plateau, because completion is the goal — a run that reached everything it was asked for must
   // not be stopped by "the well looks dry" first. Recomputed from the findings every tick (`goalStates`), so
   // a withdrawn finding un-settles its goal; only `abandoned` is read, because giving up is a decision the
-  // record cannot contradict.
+  // record cannot contradict. A first hit is a milestone: a pending pursuit or combination still gets its
+  // round, even when all coverage axes have been assessed.
   //
   // AN EMPTY GOAL LIST IS NOT SETTLED: that is the declaration round, and completing there would finish the
   // run before it said what it was for.
   if (Array.isArray(current.goals)) {
     const states = goalStates(snapshot, current.goals);
+    const pursuitBudget = pursuitRoundsOf(projectRoot);
+    const probeSettings = loadSettings(projectRoot).settings;
+    const probesAllowed = probeSettings.allowCommandProbes && probeSettings.goalVerificationMode === "local";
+    const pendingPursuit = nextPursuit(snapshot, (finding) =>
+      pursuitBudget + (finding.pursuitBonus ?? 0), probesAllowed);
+    const pendingCombine = shouldCombine(snapshot);
     if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
-        (states.every((st) => !st.met) || goalAuditReadiness(snapshot).complete)) {
+        (states.every((st) => !st.met) ||
+          (goalAuditReadiness(snapshot).complete && !pendingPursuit && !pendingCombine))) {
       const met = states.filter((st) => st.met);
       const abandoned = states.filter((st) => !st.met);
       const done: AuditLoopState = {
@@ -2550,19 +2558,13 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const probeSettings = loadSettings(projectRoot).settings;
     const probesAllowed = probeSettings.allowCommandProbes &&
       (!Array.isArray(snapshot.loop?.goals) || probeSettings.goalVerificationMode === "local");
-    const scopeReview = Array.isArray(snapshot.loop?.goals) &&
-      allGoalsSettled(goalStates(snapshot, snapshot.loop.goals)) && !goalAuditReadiness(snapshot).complete;
     // THE GLOBAL DEPTH GUARD. The per-finding budget bounds ONE finding; this bounds the run — see
-    // `depthAllowed`. When it blocks, the finding keeps its remaining budget and is picked again
-    // after the sweep has caught up, so this is "not yet", never "no".
-    // The GRANT is per finding, so the exemption is decided per finding — computed after the target is
-    // known, below. Until then the ratio applies, and the target's own grant is ORed in.
-    const targetGranted = snapshot.findings.some((f) => (f.pursuitBonus ?? 0) > 0 && !f.pursuitClosed);
-    const pursuitAllowed = depthAllowed(snapshot, targetGranted);
-    const pursuitTarget =
-      reconPhaseOver(snapshot, reconRounds) && pursuitAllowed && !scopeReview
-        ? nextPursuit(snapshot, Math.max(...[pursuitBudget, ...snapshot.findings.map((f) => budgetFor(f))]), probesAllowed)
-        : null;
+    // `depthAllowed`. A grant exempts only its own candidate, not every finding in the run.
+    const pursuitCandidate = (autonomous || reconPhaseOver(snapshot, reconRounds))
+      ? nextPursuit(snapshot, (finding) => budgetFor(finding), probesAllowed)
+      : null;
+    const pursuitAllowed = depthAllowed(snapshot, (pursuitCandidate?.pursuitBonus ?? 0) > 0);
+    const pursuitTarget = pursuitAllowed ? pursuitCandidate : null;
     // THE RECON PHASE OUTRANKS AN ITEM, and the two must agree: `secRoundBrief` uses the same
     // `reconPhaseOver` predicate, so a round can never get a recon brief with an `analyze` label
     // (or the reverse) — and the plateau counts those two kinds differently. Counted in SECTIONS,
@@ -2574,7 +2576,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // THE DECLARATION ROUND COMES FIRST — before recon, because the recon should know what it is for.
     // Same predicate as the brief (`goals` present and empty), so the label and the brief cannot disagree.
     const declaringGoals = goalDeclarationNeeded(snapshot);
-    const combineDue = !scopeReview && !inReconPhase && !pursuitTarget && shouldCombine(snapshot);
+    const combineDue = !inReconPhase && !pursuitTarget && shouldCombine(snapshot);
     // ---- WHAT KIND OF ROUND IS NEXT ---------------------------------------------------------
     //
     // A /goalsec run is a RESEARCHER, not a pipeline. Its default round is `research`: the model reads its

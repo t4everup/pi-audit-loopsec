@@ -464,7 +464,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 "",
                 `  ${GOAL_START_USAGE}`,
                 "                                      round 1 declares GOALS + CONSTRAINTS; the run",
-                "                                      COMPLETES when goals settle; reached goals also require scope review,",
+                "                                      COMPLETES after goals, scope review, and queued pursuit/combine work settle,",
                 "                                      and a plateau stop is reported as a FAILURE.",
                 "                                      Goals check impact, reachability, auth path,",
                 "                                      evidence, assumptions and blockers; nothing is sealed",

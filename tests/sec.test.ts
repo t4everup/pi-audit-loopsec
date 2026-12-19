@@ -7884,7 +7884,7 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.equal(shouldCombine(loadSec(cwd).snapshot), true);
   const scopeRound = tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(scopeRound.action, "sent");
-  assert.match(scopeRound.brief ?? "", /RESEARCH/, "scope review outranks another combine round after the goal is reached");
+  assert.match(scopeRound.brief ?? "", /COMBINE/, "the goal hit must not suppress a pending combination");
   const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "routes.py", line: 2 });
   if (!entry.ok) return assert.fail(entry.errors.join("; "));
   updateSurface(cwd, entry.value.id, { status: "examined" });
@@ -7899,6 +7899,39 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
 });
 
+test("a matched goal keeps pursuing and combining queued leads before completion", () => {
+  const cwd = seeded();
+  goalRun(cwd, "认证前代码执行审计");
+  const goal = recordGoal(cwd, { text: "找到认证前代码执行", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  const hit = recordFinding(cwd, {
+    title: "direct execution", category: "rce", file: "src/util/shell.c", line: 1,
+    impact: "rce-arbitrary", preAuth: true, authPath: "direct",
+  });
+  const lead = recordFinding(cwd, {
+    title: "file read primitive", category: "file-read", file: "src/handlers/upload.c", line: 1,
+    impact: "file-read", severity: "high", deepen: true,
+  });
+  assert.equal(hit.ok && lead.ok, true);
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "src/http/router.c", line: 1 });
+  if (!entry.ok) return assert.fail(entry.errors.join("; "));
+  updateSurface(cwd, entry.value.id, { status: "examined" });
+  assessGoalAxes(cwd);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /高价值线索仍未结案/);
+  const first = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(first.action, "sent");
+  assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)?.kind, "pursue");
+  assert.match(first.brief ?? "", /PURSUIT|追索/, "the sent brief must match the pursue label");
+  if (!lead.ok) return;
+  updateFinding(cwd, lead.value.id, { pursuitClosed: "Checked the reachable transitions; no further impact was established" });
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, true);
+  const second = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(second.action, "sent");
+  assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)?.kind, "combine");
+  assert.match(second.brief ?? "", /COMBINE/, "the sent brief must match the combine label");
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
+});
+
 test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-sink path", () => {
   const cwd = seeded();
   assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
@@ -7907,7 +7940,7 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   const goal = recordGoal(cwd, { text: "找到认证绕过到代码执行链", impact: "rce-arbitrary" });
   if (!goal.ok) return assert.fail(goal.errors.join("; "));
   const bypass = recordFinding(cwd, { title: "auth bypass", category: "auth-bypass", file: "auth.py", line: 4, impact: "auth-bypass", preAuth: true });
-  const sink = recordFinding(cwd, { title: "restricted execution", category: "rce", file: "exec.py", line: 9, impact: "rce-arbitrary", preAuth: false });
+  const sink = recordFinding(cwd, { title: "restricted template consumer", category: "template-consumer", file: "exec.py", line: 9, impact: "other", preAuth: false });
   if (!bypass.ok || !sink.ok) return assert.fail("parts must record");
   const chain = recordFinding(cwd, {
     title: "bypass reaches execution", category: "rce-chain", impact: "rce-arbitrary",
@@ -7915,11 +7948,12 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   });
   if (!chain.ok) return assert.fail(chain.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the cross-file path has not been located");
-  updateFinding(cwd, chain.value.id, { path: [
+  const anchoredPath = [
     { file: "routes.py", line: 2, detail: "public request enters auth" },
     { file: "auth.py", line: 4, detail: "bypass creates a session" },
     { file: "exec.py", line: 9, detail: "session reaches execution" },
-  ] });
+  ];
+  updateFinding(cwd, chain.value.id, { path: anchoredPath });
   const deployed = recordObservation(cwd, { text: "服务监听公开接口且路由注册在默认部署配置中", location: { file: "deploy.conf", line: 3 } });
   if (!deployed.ok) return assert.fail(deployed.errors.join("; "));
   const baseline = recordObservation(cwd, { text: "Version 1.2.3 is pinned in the deployment manifest for this fixture.", location: { file: "manifest.yml", line: 4 } });
@@ -7929,6 +7963,12 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
     { axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" },
   ] });
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, true);
+  updateFinding(cwd, chain.value.id, { path: [anchoredPath[0]!, anchoredPath[2]!, anchoredPath[1]!] });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the bypass must precede the execution anchor");
+  updateFinding(cwd, chain.value.id, { path: [anchoredPath[0]!, anchoredPath[1]!,
+    { file: "elsewhere.py", line: 9, detail: "unrelated sink" }] });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a different sink cannot complete the chain");
+  updateFinding(cwd, chain.value.id, { path: anchoredPath });
   updateFinding(cwd, bypass.value.id, { blockers: ["deployment blocks the bypass route"] });
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a blocked dependency invalidates the chain");
   updateFinding(cwd, bypass.value.id, { blockers: [], pursuitClosed: "the bypass is refuted in this deployment" });

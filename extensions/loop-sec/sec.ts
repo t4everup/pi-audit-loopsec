@@ -1305,10 +1305,23 @@ function locatedChain(f: SecFinding): boolean {
 
 function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
   if (f.authPath !== "bypass" || !locatedChain(f) || !snapshot || (f.chainOf?.length ?? 0) < 2) return false;
-  return f.chainOf!.some((id) => {
-    const part = snapshot.findings.find((item) => item.id === id);
-    return part?.impact === "auth-bypass" && part.preAuth === true &&
-      !part.pursuitClosed && (part.assumptions ?? []).length === 0 && (part.blockers ?? []).length === 0;
+  const parts = f.chainOf!.map((id) => snapshot.findings.find((item) => item.id === id));
+  const anchoredAt = (part?: SecFinding): number[] => {
+    if (!part) return [];
+    const anchors = [part.location, part.path?.at(-1)].filter((item) => item?.file && item.line);
+    return f.path!.flatMap((step, index) => anchors.some((anchor) =>
+      step.file === anchor!.file && step.line === anchor!.line) ? [index] : []);
+  };
+  return parts.some((part) => {
+    if (!part || part.impact !== "auth-bypass" || part.preAuth !== true || part.pursuitClosed ||
+        (part.assumptions ?? []).length > 0 || (part.blockers ?? []).length > 0) return false;
+    const bypassAt = anchoredAt(part)[0];
+    if (bypassAt === undefined) return false;
+    // The terminal component need not independently have RCE impact. For example, a file write plus a
+    // consumer may only become RCE in the combined finding; it still needs an anchored final step.
+    return parts.some((sink) => sink && sink.id !== part.id &&
+      !sink.pursuitClosed && (sink.assumptions ?? []).length === 0 && (sink.blockers ?? []).length === 0 &&
+      anchoredAt(sink).includes(f.path!.length - 1) && f.path!.length - 1 > bypassAt);
   });
 }
 
@@ -1911,6 +1924,10 @@ export function goalAuditReadiness(snapshot: TreeSnapshot): { complete: boolean;
   if (openSurfaces.length > 0) gaps.push(`${openSurfaces.length} 个攻击面仍待评估`);
   const pendingThreads = (loop.research?.threads ?? []).filter((thread) => thread.status !== "closed");
   if (pendingThreads.length > 0) gaps.push(`${pendingThreads.length} 条候选链仍未结案`);
+  const openLeads = snapshot.findings.filter((finding) =>
+    finding.severity && severityRank(finding.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
+    !finding.pursuitClosed && depthReasons(finding, false).length > 0);
+  if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
   return { complete: gaps.length === 0, gaps };
 }
 
@@ -1922,6 +1939,8 @@ function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
   if (surfaces) return `${surfaces[1]} surface items remain open`;
   const threads = /^(\d+) 条候选链仍未结案$/.exec(gap);
   if (threads) return `${threads[1]} candidate chains remain unresolved`;
+  const leads = /^(\d+) 条高价值线索仍未结案$/.exec(gap);
+  if (leads) return `${leads[1]} high-value leads remain unresolved`;
   if (gap === "尚未列出入口攻击面") return "no entrypoint has been enumerated";
   return gap;
 }
@@ -4085,15 +4104,15 @@ export function depthReasons(f: SecFinding, probesAllowed: boolean): DepthReason
  */
 export function nextPursuit(
   snapshot: TreeSnapshot,
-  pursuitBudget: number,
+  pursuitBudget: number | ((finding: SecFinding) => number),
   probesAllowed = false,
 ): SecFinding | null {
-  if (pursuitBudget <= 0) return null;
+  const budgetFor = typeof pursuitBudget === "number" ? () => pursuitBudget : pursuitBudget;
   const candidates = snapshot.findings.filter(
     (f) =>
       depthReasons(f, probesAllowed).length > 0 &&
       !f.pursuitClosed &&
-      (f.pursuitSpent ?? 0) < pursuitBudget &&
+      (f.pursuitSpent ?? 0) < budgetFor(f) &&
       !!f.severity &&
       severityRank(f.severity) <= severityRank(PURSUIT_MIN_SEVERITY),
   );
@@ -6360,8 +6379,6 @@ export function secRoundBrief(
   // A GOAL RUN HAS NO RECON PHASE — see the same guard in `tickLoop`. Its understanding is recorded by the
   // model as its own first research note, not by a stage it was marched through.
   const autonomous = Array.isArray(snapshot.loop?.goals);
-  const scopeReview = autonomous && allGoalsSettled(goalStates(snapshot, snapshot.loop!.goals!)) &&
-    !goalAuditReadiness(snapshot).complete;
   const reconRounds = opts.reconRounds ?? 1;
   if (!autonomous && !reconPhaseOver(snapshot, reconRounds)) {
     return withWrapUp(renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds), wrapUp);
@@ -6370,7 +6387,8 @@ export function secRoundBrief(
   // objective, and finishing it is what converts a lead into a result — so it is deepened before
   // the next item on the plan. Two things bound it: the per-finding budget, and the RUN's share
   // (`pursuitAllowed`, see `depthAllowed`) so the sweep cannot be starved.
-  const pursuitTarget = scopeReview ? null : nextPursuit(snapshot, opts.pursuitBudget ?? 0, opts.probesAllowed === true);
+  const pursuitTarget = nextPursuit(snapshot, (finding) =>
+    (opts.pursuitBudget ?? 0) + (opts.pursuitBonusFor?.(finding.id) ?? 0), opts.probesAllowed === true);
   const depthBlocked = pursuitTarget !== null && opts.pursuitAllowed === false;
   // FULL AXES ONCE, DIGEST AFTER — decided HERE rather than threaded from the loop, because this function
   // already looks the target up and the caller should not have to know how the brief is laid out. An
@@ -6388,7 +6406,7 @@ export function secRoundBrief(
   // A COMBINE ROUND SITS BETWEEN DEPTH AND THE WORK LIST: a gate to open outranks it (that is a
   // specific finding one hop from the objective), and the plan sits below it (a pair that reaches
   // further is worth more than the next item's turn).
-  if (!scopeReview && shouldCombine(snapshot)) return withWrapUp(renderSecCombineBrief(snapshot, objective, round), wrapUp);
+  if (shouldCombine(snapshot)) return withWrapUp(renderSecCombineBrief(snapshot, objective, round), wrapUp);
   // THE ENUMERATION PHASE, in the SAME position the loop puts it: AFTER depth and AFTER combine.
   //
   // `surfaceSections` counted against `surfaceRounds`, and two sides one rule — a round labelled `surface`
