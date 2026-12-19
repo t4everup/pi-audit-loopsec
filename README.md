@@ -152,15 +152,21 @@ assumptions and how many have no `impact` at all.
 
 ```text
 /loopsec "<objective>"     sweep until the plateau. No finish line of its own.
-/goalsec "<objective>"     an AUTONOMOUS research run: it keeps its own memory and decides where to dig.
+/goalsec start "<objective>" [maxRounds=0] [plateau=12]
+/goalsec                   show the selected goal run's status
+/goalsec ls | use <name>    list or select a goal run
+/goalsec pause [n] | resume [n] | stop [reason] | report
+/goalsec config goalVerificationMode=static|local
 ```
+
+`start` requires an objective. `maxRounds=0` leaves the run uncapped. Use `resume` to continue an existing goal run. `stop` updates the selected run and regenerates its report.
 
 A goal run has **no fixed pipeline**. `/loopsec` works recon → surface → analyze because a sweep has no
 better way to start; a researcher does, so a goal run's rounds are `research`: the model reads its own memory
 (recon, the surface, the findings, the exclusions — whatever it recorded), decides what is worth knowing next,
-and uses `sec_surface` / `sec_clear` / `sec_observe` / `sec_verify` as the question requires. Two bounded
+and uses `sec_surface` / `sec_clear` / `sec_observe` as the question requires. Goal runs use static verification by default; `goalVerificationMode=local` allows recorded command verification when `allowCommandProbes=true`. Local mode executes the model's command in the audited project under the current user, subject to the existing probe bounds. Two bounded
 things still outrank it: a **breakthrough** (`pursue` — one step from the finish line), and a periodic
-**combine** (look at the findings together instead of one at a time). Neither decides *what* to research.
+**combine** (look for links between findings and recorded code facts). Neither decides *what* to research.
 
 ```text
 sec_research                                   READ the memory
@@ -171,10 +177,18 @@ sec_research update={                         WRITE where you got to
   open:      ["失败分支的 session 赋值是否可达"]
   model:     ["入口 POST /login → AuthController.login()"]
   ruledOut:  [{ text: "JWT kid 注入", reason: "本项目不用 JWT" }]
+  coverage:  [{ axis: "entry", status: "assessed", evidenceIds: ["O-0001"], note: "入口已核对" }]
+  threads:   [{ id: "T-0001", hypothesis: "入口可达执行点", status: "open",
+                evidenceIds: ["O-0001"],
+                hops: [{ from: "POST /login", to: "AuthController", status: "supported",
+                         evidenceIds: ["O-0001"], note: "路由调用处理器" }],
+                missing: ["认证边界"], next: "读取 auth.py" }]
+  activeThread: "T-0001"
 }
 ```
 
-`open` and `model` **replace** (they are the current state — write the whole list); `ruledOut` **appends**.
+`open` and `model` **replace** their lists; `coverage` and `threads` **upsert** by axis or ID; `ruledOut` **appends**. Each assessed coverage axis needs its own recorded, locatable evidence ID. An active thread must be parked or closed with a reason before switching away from it.
+Candidate threads can record directed `hops` as supported, missing or refuted. Supported and refuted hops cite the evidence that established their status; a thread with a missing hop remains open or parked and keeps the audit scope unresolved.
 The memory reaches the next round's brief, so a round can *disagree with an earlier judgement* instead of
 repeating it. Round 1 of a goal run still **declares** its goals, and the rules are ARTEX's (`agent/goals.go`),
 kept close because they took a rewrite to get right:
@@ -189,6 +203,8 @@ sec_goal text="认证前拿到管理员权限"                     impact="auth-
 sec_goal abandon=G-0002 reason="这个应用没有管理员角色，权限模型只有 user 一种"
 ```
 
+For an objective such as `公网可达下，挖掘认证前/认证绕过 RCE 链子`, the RCE goal retains the public-entry requirement and accepts either a direct pre-auth path or a recorded bypass leading to the sink. A bypass finding alone cannot replace the RCE outcome. Public reachability remains unknown until the finding supplies a located entry-to-sink path plus recorded deployment and version-baseline evidence.
+
 ### The check is computed, not claimed
 
 There is no "prove the goal" tool. ARTEX has `prove_goal` and guards it fail-closed (a fact
@@ -200,6 +216,7 @@ fields on every tick:
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
+| public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
 | no `assumptions` | the contract's 纪律: a chain resting on a `[假设]` hop is not a conclusion |
 | no `blockers` | a gated finding is a **near miss** — the gate is what prevents reaching it |
 | `count` met | a goal asking for two is not met by one |
@@ -207,6 +224,8 @@ fields on every tick:
 
 It is **recomputed**, so withdrawing a finding un-settles its goal; only `abandoned` is read,
 because giving up is a decision the record cannot contradict.
+
+A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. The report distinguishes a reached goal from the scope assessed, and lists unknown or blocked work when the run stops early.
 
 ### Constraints — extracted first, injected above everything
 
@@ -223,7 +242,9 @@ and printed in the report, so a declared boundary can win against "chase one mor
 
 | outcome | meaning |
 |---|---|
-| `complete` | every goal met or abandoned — the report leads with the tally and names the finding that met each |
+| `complete` | every goal has been settled. The tally distinguishes goals met from goals abandoned |
+| `paused` | the run is waiting for the operator, or paused by a run control or budget |
+| `stopped` (operator) | the operator ended the run. The report records the stated reason |
 | `stopped` (plateau) | **failed** to reach them: `plateau … — 0/3 目标达成, the rest were not reached` |
 
 An empty goal list is **not** settled: that is the declaration round, and completing there would

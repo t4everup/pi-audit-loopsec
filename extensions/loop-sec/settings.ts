@@ -35,7 +35,7 @@ import * as path from "node:path";
 
 import { REPORT_LANGUAGES, type ReportLanguage, isReportLanguage } from "./reportText.js";
 
-import { SEC_STATE_DIR_NAME, STATE_DIR_NAME, secBaseDir, secStateDir } from "./store.js";
+import { SEC_STATE_DIR_NAME, STATE_DIR_NAME, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
 
 export const SETTINGS_NAME = "settings.json";
 
@@ -53,6 +53,8 @@ export interface HypothesisSettings {
    * probed: a live production system, a shared database, anything where a PoC has side effects.
    */
   allowCommandProbes: boolean;
+  /** /goalsec stays static until the operator explicitly selects local command verification. */
+  goalVerificationMode: "static" | "local";
   /** Hard ceiling for one command probe, in milliseconds. */
   commandTimeoutMs: number;
   /** Hard cap on captured output per probe (characters, after truncation). */
@@ -214,6 +216,7 @@ export const DEFAULT_SETTINGS: HypothesisSettings = {
   // first-request JIT, a DB connect), and 20k characters because 8k truncated stack traces and
   // response bodies mid-line — the part that proved the finding was the part that got cut.
   allowCommandProbes: true,
+  goalVerificationMode: "static",
   commandTimeoutMs: 300_000,
   maxOutputChars: 20_000,
   maxGrepMatches: 50,
@@ -330,7 +333,7 @@ export function settingsPath(projectRoot: string): string {
  * the language from `.pi-loopsec/settings.json`. Reading only the first file that exists would silently
  * forbid `sec_verify` inside every deep run — a setting nobody changed and nobody could see.
  */
-function settingsLayers(projectRoot: string): string[] {
+function settingsLayers(projectRoot: string, runDir?: string): string[] {
   // THE USER LAYER IS LOWEST PRIORITY, and it exists because three of these settings are worth
   // setting ONCE: the probe timeout and the output cap have no safety meaning at all, and
   // `allowCommandProbes` is an operator decision ("on this machine, the audit may execute PoCs")
@@ -344,7 +347,7 @@ function settingsLayers(projectRoot: string): string[] {
     /* no user layer — the project's own settings and the defaults still apply */
   }
   const baseDir = secBaseDir(projectRoot);
-  const activeDir = secStateDir(projectRoot);
+  const activeDir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir) ?? baseDir;
   const secBase = path.join(baseDir, SETTINGS_NAME);
   const legacy = path.join(projectRoot, STATE_DIR_NAME, SETTINGS_NAME);
   try {
@@ -491,8 +494,8 @@ export function pursuitRoundsOf(projectRoot: string): number {
   }
 }
 
-export function loadSettings(projectRoot: string): LoadedSettings {
-  const files = settingsLayers(projectRoot);
+export function loadSettings(projectRoot: string, runDir?: string): LoadedSettings {
+  const files = settingsLayers(projectRoot, runDir);
   const settings = { ...DEFAULT_SETTINGS };
   const provenance: Partial<Record<keyof HypothesisSettings, string>> = {};
   let partial = false;
@@ -566,6 +569,7 @@ function applySettingsObject(o: Record<string, unknown>, settings: HypothesisSet
     }
   };
   str("reportLanguage", isReportLanguage);
+  str("goalVerificationMode", (v) => v === "static" || v === "local");
   // A language tag is a token, not free text: letters, digits, `+`, `-`, `#` and `.`
   // cover every tag a viewer understands (c, cpp, objective-c, c#, f#, sh).
   str("fenceLanguage", (v) => typeof v === "string" && /^[A-Za-z0-9+#.-]*$/.test(v));
@@ -624,7 +628,9 @@ export function saveSettings(
       // Validated against the setting's OWN domain, not just "is a string": a
       // typo like "cn" would otherwise be written and then silently fall back to
       // the default on every read, which looks like the setting is being ignored.
-      if (key === "reportLanguage" && !isReportLanguage(value)) {
+      if (key === "goalVerificationMode" && value !== "static" && value !== "local") {
+        errors.push("goalVerificationMode must be static or local");
+      } else if (key === "reportLanguage" && !isReportLanguage(value)) {
         errors.push(`reportLanguage must be one of: ${REPORT_LANGUAGES.join(", ")}`);
       } else {
         validated[key] = value as never;

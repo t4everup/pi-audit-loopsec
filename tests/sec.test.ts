@@ -15,6 +15,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 
 import {
   LEGACY_RUN_SLUG,
@@ -92,6 +93,7 @@ import {
   goalMatches,
   goalSatisfiedBy,
   goalStates,
+  goalAuditReadiness,
   goalTally,
   abandonGoal,
   allGoalsBlockedOrSettled,
@@ -2404,7 +2406,7 @@ test("a CLEARED item cannot be dug — a clearance names a guard", () => {
   const cwd = seeded();
   withSurface(cwd, 2);
   clearSurface(cwd, "S-0001", "check_auth() runs at router.c:88 before dispatch and this path is not public", { file: "src/auth/session.c", line: 1 });
-  const r = digSurface(cwd, "S-0001", { file: "src/auth/session.c", line: 1 });
+  const r = digSurface(cwd, "S-0001");
   assert.equal(r.ok, false);
   assert.match(r.ok ? "" : r.errors.join(" "), /is CLEARED/);
   assert.match(r.ok ? "" : r.errors.join(" "), /sec_reopen S-0001/, "and it names how to reopen");
@@ -2626,7 +2628,7 @@ test("the sec_dig refusal names sec_reopen, and following it WORKS", () => {
   const cwd = seeded();
   withSurface(cwd, 1);
   clearSurface(cwd, "S-0001", "check_auth() runs at router.c:88 before dispatch and this path is not public", { file: "src/auth/session.c", line: 1 });
-  const refused = digSurface(cwd, "S-0001", { file: "src/auth/session.c", line: 1 });
+  const refused = digSurface(cwd, "S-0001");
   assert.equal(refused.ok, false);
   const message = refused.ok ? "" : refused.errors.join(" ");
   assert.match(message, /sec_reopen S-0001/, "it names the command that exists");
@@ -3322,6 +3324,7 @@ test("deep on a DIFFERENT finding gets its OWN run, and does not reopen the firs
   // ...and going back to the first one REOPENS it rather than making a third.
   endDeepRun(cwd);
   const again = startDeepRun(cwd, "F-0001");
+  if (!again.ok) return assert.fail(again.errors.join("; "));
   assert.equal(again.dir, first.dir);
   assert.equal(again.resumed, true);
 });
@@ -5526,7 +5529,7 @@ test("no tool function throws on hostile input — it returns a Result", () => {
   ]) {
     const cwdG = seeded();
     call(`loop with ${JSON.stringify(loopJunk)}`, () => {
-      startLoop(cwdG, loadSec(cwdG).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, ...(loopJunk as never) });
+      startLoop(cwdG, loadSec(cwdG).snapshot, { kind: "sec", objective: "x", plateauWindow: 99, ...loopJunk } as Parameters<typeof startLoop>[2]);
       return tickLoop(cwdG, loadSec(cwdG).snapshot);
     });
   }
@@ -5631,7 +5634,8 @@ test("an ABANDONED goal is settled but not met, and abandonment is read, not rec
 
 test("an EMPTY goal list is NOT settled — that is the declaration round", () => {
   // Treating it as settled would complete the run before it declared what it was for.
-  assert.equal(allGoalsSettled(goalStates(seeded() && loadSec(seeded()).snapshot, [])), false);
+  const cwd = seeded();
+  assert.equal(allGoalsSettled(goalStates(loadSec(cwd).snapshot, [])), false);
 });
 
 test("allGoalsSettled needs EVERY goal, and goalTally counts what happened", () => {
@@ -5762,12 +5766,25 @@ test("the brief's first line and the summary's first line agree, for every kind 
 // /goalsec — the same engine with a finish line
 // =================================================================
 
-function goalRun(cwd: string): void {
+function goalRun(cwd: string, objective = "认证前漏洞审计"): void {
   saveSettings(cwd, { reconRounds: 1, surfaceRounds: 0, allowCommandProbes: false });
   const started = startLoop(cwd, loadSec(cwd).snapshot, {
-    kind: "sec", objective: "认证前 0click RCE", plateauWindow: 99, goals: [],
+    kind: "sec", objective, plateauWindow: 99, goals: [],
   });
   assert.equal(started.ok, true);
+}
+
+function assessGoalAxes(cwd: string): void {
+  const coverage = (["entry", "auth", "flow", "sink"] as const).map((axis) => {
+    const observed = recordObservation(cwd, {
+      text: `Evidence for ${axis} was reviewed against the route-to-sink path in this fixture.`,
+      location: { file: `${axis}.py`, line: 1 },
+    });
+    if (!observed.ok) return assert.fail(observed.errors.join("; "));
+    return { axis, status: "assessed" as const, evidenceIds: [observed.value.id], note: `${axis} reviewed` };
+  });
+  const result = recordResearch(cwd, { coverage });
+  assert.equal(result.ok, true, result.ok ? "" : result.errors.join("; "));
 }
 
 test("a goal run declares BEFORE it explores, and its brief says so", () => {
@@ -5800,9 +5817,16 @@ test("the run is NOT complete while a goal is still open, and IS complete when e
   assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
 
   abandonGoal(cwd, second.value.id, "这个应用没有管理员角色，权限模型只有 user 一种，认证前提权不存在");
+  const pending = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(pending.action, "sent", "a matching finding does not close an unassessed audit scope");
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "route.py", line: 1 });
+  if (!entry.ok) return assert.fail("must record entry");
+  updateSurface(cwd, entry.value.id, { status: "examined" });
+  updateSurface(cwd, "S-0001", { status: "examined" });
+  assessGoalAxes(cwd);
   const done = tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(done.action, "complete");
-  assert.match(done.reason, /goal reached/);
+  assert.match(done.reason, /goals settled/);
   assert.match(done.reason, /G-0001 ← F-0001/, "and it names the evidence");
   assert.match(done.reason, /abandoned: G-0002/);
   assert.equal(loadSec(cwd).snapshot.loop?.status, "complete");
@@ -5831,7 +5855,7 @@ test("a goal run stopped by the PLATEAU reports what it did not reach", () => {
   assert.equal(last!.action, "stopped", "STOPPED, not complete");
   assert.match(last!.reason, /plateau/);
   assert.match(last!.reason, /0\/1 目标达成/, "and it says nothing was reached");
-  assert.match(last!.reason, /not reached/);
+  assert.match(last!.reason, /未达成/);
 });
 
 test("the goal block rides on EVERY later brief, with the satisfaction condition spelled out", () => {
@@ -6449,7 +6473,7 @@ test("the CODE STAMP actually works — `require` in an ESM package made it alwa
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "stamp-"));
   const git = (args: string[]) => {
     try {
-      return Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode === 0;
+      return spawnSync("git", args, { cwd: repo }).status === 0;
     } catch {
       return false;
     }
@@ -7086,7 +7110,7 @@ test("REGRESSION: what is still missing is named — '0 个门' on the wrong aut
   // A pre-auth finding was printed as the closest approach to a POST-auth goal with "0 个门", which reads as
   // "this should already be met". It cannot satisfy that goal at all.
   const cwd = seeded();
-  goalRun(cwd);
+  goalRun(cwd, "漏洞审计");
   recordGoal(cwd, { text: "认证后 RCE", impact: "rce-arbitrary", preAuth: false });
   recordFinding(cwd, {
     title: "pre-auth rce", category: "rce", severity: "high", file: "a.py", line: 1,
@@ -7249,7 +7273,7 @@ test("EVIDENCE STATES are derived, so a record cannot claim a state its evidence
 
   // suspected: an unproven assumption.
   const withAssumption = recordFinding(cwd, {
-    ...base, title: "有待证假设", severity: "high", reasoning: "r", assumptions: ["假设 A 成立"],
+    ...base(), title: "有待证假设", severity: "high", reasoning: "r", assumptions: ["假设 A 成立"],
   });
   if (withAssumption.ok) {
     assert.equal(findingEvidenceState(loadSec(cwd).snapshot.findings.find((f) => f.title === "有待证假设")!), "suspected");
@@ -7529,10 +7553,10 @@ test("COMBINE is triggered by what LANDED, not by how many turns went by", () =>
     toolCallsAtStart: 0, findingCountAtStart: snap.findings.length, surfaceCountAtStart: 0,
     summary: [],
   };
-  const withCombine = { ...snap, roundRecords: [...snap.roundRecords, combineRecord] } as never;
+  const withCombine = { ...snap, roundRecords: [...snap.roundRecords, combineRecord] } as typeof snap;
   assert.equal(shouldCombine(withCombine), false, "nothing new since the last combine");
   // A GOAL run does not fall back to the round cadence: no new findings, no combine.
-  const goalSnap = { ...withCombine, loop: { ...loop, goals: [] } } as never;
+  const goalSnap = { ...withCombine, loop: { ...loop, goals: [] } } as typeof snap;
   assert.equal(shouldCombine(goalSnap), false);
 });
 
@@ -7752,13 +7776,208 @@ test("the round SUMMARY says CONTINUE for a continuation, and free-choice only f
   recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
   modelActed();
   recordResearch(cwd, { direction: "线一", why: "w", next: "n1" });
-  const first = tickLoop(cwd, loadSec(cwd).snapshot).summary.join(" | ");
+  const first = tickLoop(cwd, loadSec(cwd).snapshot).summary?.join(" | ") ?? "";
   assert.match(first, /RESEARCH: 自己决定这一轮研究什么/, "the line's first round is genuinely open-ended");
   modelActed();
   tickLoop(cwd, loadSec(cwd).snapshot);
   modelActed();
   recordResearch(cwd, { next: "n2" });
-  const second = tickLoop(cwd, loadSec(cwd).snapshot).summary.join(" | ");
+  const second = tickLoop(cwd, loadSec(cwd).snapshot).summary?.join(" | ") ?? "";
   assert.match(second, /RESEARCH · CONTINUE（第 2 轮）/, "and a continuation says so");
   assert.doesNotMatch(second, /自己决定这一轮研究什么/);
+});
+
+test("goalsec controls persist to the selected run while another run has a turn", () => {
+  const cwd = tmpProject();
+  const selected = { dir: "runs/selected", run: "selected" };
+  const other = { dir: "runs/other", run: "other" };
+  for (const run of [selected, other]) {
+    fs.mkdirSync(path.join(cwd, ".pi-loopsec", run.dir), { recursive: true });
+    assert.equal(setActiveRun(cwd, run).ok, true);
+    const started = startLoop(cwd, loadSec(cwd).snapshot, {
+      kind: "sec", objective: run.run, goals: [], runDir: run.dir,
+    });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    if (run === other) {
+      assert.equal(appendSecEvent(cwd, {
+        type: "loop_updated", at: started.loop.updatedAt,
+        loop: { ...started.loop, round: 1, awaitingRound: 1 },
+      }), true);
+    }
+  }
+  assert.equal(setActiveRun(cwd, selected).ok, true);
+  assert.equal(claimTurn(cwd, other, 1).ok, true);
+  const before = loadSecIn(cwd, selected.dir)!.snapshot;
+  assert.equal(pauseLoop(cwd, before, "review", undefined, "sec", selected.dir).ok, true);
+  const paused = loadSecIn(cwd, selected.dir)!.snapshot;
+  assert.equal(paused.loop?.status, "paused");
+  assert.equal(stopLoop(cwd, paused, "operator stopped", undefined, "sec", selected.dir).ok, true);
+  assert.equal(loadSecIn(cwd, selected.dir)?.snapshot.loop?.status, "stopped");
+  assert.equal(loadSecIn(cwd, other.dir)?.snapshot.loop?.status, "running");
+  assert.equal(readTurnClaim(cwd)?.dir, other.dir);
+});
+
+test("goalsec uses static verification until the operator selects local mode", () => {
+  const cwd = tmpProject();
+  assert.equal(saveSettings(cwd, { allowCommandProbes: true, allowDestructiveProbes: true }).ok, true);
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
+    kind: "sec", objective: "Review existing records", goals: [],
+  }).ok, true);
+  const result = verifyFinding(cwd, "F-0001", { command: "echo fixture", expect: "prints fixture" });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.errors.join("\n"), /static verification mode/);
+  assert.equal(saveSettings(cwd, { goalVerificationMode: "local" }).ok, true);
+  const enabled = verifyFinding(cwd, "F-0001", { command: "echo fixture", expect: "prints fixture" });
+  assert.equal(enabled.ok, false, "the finding does not exist, but the verification mode gate is open");
+  if (!enabled.ok) assert.match(enabled.errors.join("\n"), /not a finding/);
+});
+
+test("goalsec report distinguishes a blocked goal and localizes its tally", () => {
+  const cwd = tmpProject();
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
+    kind: "sec", objective: "Review existing records", goals: [],
+  }).ok, true);
+  assert.equal(recordGoal(cwd, { text: "Review the recorded evidence", impact: "other" }).ok, true);
+  assert.equal(blockGoal(cwd, "G-0001", "Waiting for the owner to approve the review").ok, true);
+  const snap = loadSec(cwd).snapshot;
+  const en = renderSecReport(snap, snap.loop, { language: "en" });
+  const zh = renderSecReport(snap, snap.loop, { language: "zh" });
+  assert.match(en, /Goals \(0\/1 goals met\)/);
+  assert.match(en, /blocked, waiting for the operator.*Waiting for the owner to approve the review/);
+  assert.doesNotMatch(en, /目标达成/);
+  assert.match(zh, /被阻塞，需要操作者/);
+});
+
+test("a public pre-auth or bypass RCE objective keeps both reachability and path conditions", () => {
+  const cwd = seeded();
+  const objective = "公网可达下，挖掘认证前/认证绕过 RCE 链子";
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective, goals: [] }).ok, true);
+  const goal = recordGoal(cwd, { text: "找到一条代码执行链", impact: "rce-arbitrary", preAuth: true });
+  if (!goal.ok) return assert.fail(goal.errors.join("; "));
+  assert.equal(goal.value.publicReach, true);
+  assert.equal(goal.value.authPath, "either");
+  assert.equal(goal.value.preAuth, undefined, "a bypass may reach a post-auth sink from an unauthenticated start");
+
+  const direct = recordFinding(cwd, {
+    title: "direct code execution", category: "rce", file: "sink.py", line: 10,
+    impact: "rce-arbitrary", preAuth: true, authPath: "direct",
+    path: [
+      { file: "routes.py", line: 2, detail: "public route" },
+      { file: "sink.py", line: 10, detail: "calls interpreter" },
+    ],
+  });
+  if (!direct.ok) return assert.fail(direct.errors.join("; "));
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "public reach is still unknown");
+  updateFinding(cwd, direct.value.id, { publicReach: true });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "deployment reachability still lacks evidence");
+  const deployed = recordObservation(cwd, { text: "服务监听公开接口且路由注册在默认部署配置中", location: { file: "deploy.conf", line: 3 } });
+  if (!deployed.ok) return assert.fail(deployed.errors.join("; "));
+  const baseline = recordObservation(cwd, { text: "Version 1.2.3 is pinned in the deployment manifest for this fixture.", location: { file: "manifest.yml", line: 4 } });
+  if (!baseline.ok) return assert.fail(baseline.errors.join("; "));
+  recordResearch(cwd, { coverage: [{ axis: "deployment", status: "assessed", evidenceIds: [deployed.value.id], note: "public listener configured" }] });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the deployed version must be tied to the audited source");
+  recordResearch(cwd, { coverage: [{ axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" }] });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, true);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, false, "the finding is a milestone, not the end of scope review");
+  recordFinding(cwd, { title: "related file read", category: "file-read", file: "read.py", line: 6, impact: "file-read" });
+  assert.equal(shouldCombine(loadSec(cwd).snapshot), true);
+  const scopeRound = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(scopeRound.action, "sent");
+  assert.match(scopeRound.brief ?? "", /RESEARCH/, "scope review outranks another combine round after the goal is reached");
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "routes.py", line: 2 });
+  if (!entry.ok) return assert.fail(entry.errors.join("; "));
+  updateSurface(cwd, entry.value.id, { status: "examined" });
+  const broad = recordObservation(cwd, { text: "The route, authorization, data flow and sink were all reviewed together.", location: { file: "routes.py", line: 2 } });
+  if (!broad.ok) return assert.fail(broad.errors.join("; "));
+  recordResearch(cwd, { coverage: (["entry", "auth", "flow", "sink"] as const).map((axis) => ({
+    axis, status: "assessed" as const, evidenceIds: [broad.value.id], note: `${axis} reviewed`,
+  })) });
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /缺少独立证据/);
+  assessGoalAxes(cwd);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
+});
+
+test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-sink path", () => {
+  const cwd = seeded();
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
+    kind: "sec", objective: "公网可达下，挖掘认证绕过 RCE", goals: [],
+  }).ok, true);
+  const goal = recordGoal(cwd, { text: "找到认证绕过到代码执行链", impact: "rce-arbitrary" });
+  if (!goal.ok) return assert.fail(goal.errors.join("; "));
+  const bypass = recordFinding(cwd, { title: "auth bypass", category: "auth-bypass", file: "auth.py", line: 4, impact: "auth-bypass", preAuth: true });
+  const sink = recordFinding(cwd, { title: "restricted execution", category: "rce", file: "exec.py", line: 9, impact: "rce-arbitrary", preAuth: false });
+  if (!bypass.ok || !sink.ok) return assert.fail("parts must record");
+  const chain = recordFinding(cwd, {
+    title: "bypass reaches execution", category: "rce-chain", impact: "rce-arbitrary",
+    publicReach: true, authPath: "bypass", chainOf: [bypass.value.id, sink.value.id],
+  });
+  if (!chain.ok) return assert.fail(chain.errors.join("; "));
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the cross-file path has not been located");
+  updateFinding(cwd, chain.value.id, { path: [
+    { file: "routes.py", line: 2, detail: "public request enters auth" },
+    { file: "auth.py", line: 4, detail: "bypass creates a session" },
+    { file: "exec.py", line: 9, detail: "session reaches execution" },
+  ] });
+  const deployed = recordObservation(cwd, { text: "服务监听公开接口且路由注册在默认部署配置中", location: { file: "deploy.conf", line: 3 } });
+  if (!deployed.ok) return assert.fail(deployed.errors.join("; "));
+  const baseline = recordObservation(cwd, { text: "Version 1.2.3 is pinned in the deployment manifest for this fixture.", location: { file: "manifest.yml", line: 4 } });
+  if (!baseline.ok) return assert.fail(baseline.errors.join("; "));
+  recordResearch(cwd, { coverage: [
+    { axis: "deployment", status: "assessed", evidenceIds: [deployed.value.id], note: "public listener configured" },
+    { axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" },
+  ] });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, true);
+  updateFinding(cwd, bypass.value.id, { blockers: ["deployment blocks the bypass route"] });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a blocked dependency invalidates the chain");
+  updateFinding(cwd, bypass.value.id, { blockers: [], pursuitClosed: "the bypass is refuted in this deployment" });
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a refuted dependency cannot satisfy the goal");
+});
+
+test("coverage and candidate chains persist, and an active line cannot disappear silently", () => {
+  const cwd = seeded();
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "Review the entry path", goals: [] }).ok, true);
+  recordGoal(cwd, { text: "Find a reachable outcome", impact: "other" });
+  const observed = recordObservation(cwd, { text: "The route is registered in the application", location: { file: "routes.py", line: 2 } });
+  if (!observed.ok) return assert.fail(observed.errors.join("; "));
+  const first = recordResearch(cwd, {
+    coverage: [{ axis: "entry", status: "assessed", evidenceIds: [observed.value.id], note: "route recorded" }],
+    threads: [{ id: "T-0001", hypothesis: "route reaches handler", status: "open", evidenceIds: [observed.value.id],
+      hops: [
+        { from: "route", to: "handler", status: "supported", evidenceIds: [observed.value.id], note: "route dispatches to handler" },
+        { from: "handler", to: "auth", status: "missing", evidenceIds: [], note: "authorization path has not been read" },
+      ], missing: ["auth boundary"], next: "read auth.py" }],
+    activeThread: "T-0001",
+  });
+  assert.equal(first.ok, true, first.ok ? "" : first.errors.join("; "));
+  const restored = loadSec(cwd).snapshot.loop?.research;
+  assert.equal(restored?.coverage?.[0]?.evidenceIds[0], observed.value.id);
+  assert.equal(restored?.threads?.[0]?.id, "T-0001");
+  assert.equal(restored?.threads?.[0]?.hops?.[0]?.status, "supported");
+  const dropped = recordResearch(cwd, { threads: [], activeThread: "" });
+  assert.equal(dropped.ok, false, "open candidate chains require an explicit disposition");
+  const parked = recordResearch(cwd, { threads: [{ ...restored!.threads![0]!, status: "parked", closure: "waiting for deployment configuration" }], activeThread: "" });
+  assert.equal(parked.ok, true, parked.ok ? "" : parked.errors.join("; "));
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /候选链仍未结案/);
+  const closed = recordResearch(cwd, { threads: [{ ...restored!.threads![0]!, status: "closed", closure: "done" }] });
+  assert.equal(closed.ok, false, "a chain with a missing transition cannot be marked closed");
+  if (!closed.ok) assert.match(closed.errors.join("; "), /missing hop/);
+});
+
+test("a goal run schedules combination from a finding plus a linked code observation", () => {
+  const cwd = seeded();
+  goalRun(cwd, "审计认证链路");
+  recordGoal(cwd, { text: "找到认证链路上的代码执行结果", impact: "rce-arbitrary" });
+  const finding = recordFinding(cwd, { title: "session confusion", category: "auth-bypass", file: "auth.py", line: 4, impact: "auth-bypass" });
+  if (!finding.ok) return assert.fail(finding.errors.join("; "));
+  assert.equal(shouldCombine(loadSec(cwd).snapshot), false);
+  const observed = recordObservation(cwd, {
+    text: "这个会话字段随后进入另一个处理器的访问控制分支", location: { file: "handler.py", line: 12 }, findingId: finding.value.id,
+  });
+  if (!observed.ok) return assert.fail(observed.errors.join("; "));
+  assert.equal(shouldCombine(loadSec(cwd).snapshot), true);
+  const round = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.match(round.brief ?? "", /COMBINE/);
+  assert.match(round.brief ?? "", new RegExp(observed.value.id));
 });

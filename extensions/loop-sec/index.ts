@@ -19,7 +19,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 import { HYPOTHESIS_CATEGORIES, clip, loopCommandName, type AuditLoopKind, type TreeSnapshot } from "./types.js";
 import { load } from "./store.js";
@@ -35,6 +35,7 @@ import {
   readCurrentClaim,
   readTurnClaim,
   secBaseDir,
+  secStateDir,
   secTreeLogPath,
   loadSecIn,
   setActiveRun,
@@ -57,11 +58,13 @@ import {
   stopLoop,
   tickLoop,
   type TickResult,
-  reportLanguageOf,
   writeLoop,
 } from "./loop.js";
 import {
   renderSecFindings,
+  goalStates,
+  goalTally,
+  goalAuditReadiness,
   secCoverage,
   secLedgerPath,
   renderStopSummary,
@@ -77,7 +80,12 @@ import { loadSettings, saveSettings, settingsPath, DEFAULT_SETTINGS } from "./se
 export { parseArgs, tailAfterVerb } from "./args.js";
 import { LOOP_VERBS, parseArgs, tailAfterVerb } from "./args.js";
 
-;
+const GOAL_START_USAGE = '/goalsec start "<objective>" [maxRounds=0] [plateau=12]';
+const GOAL_VERBS = LOOP_VERBS.filter((verb) => verb !== "deep");
+
+function validRoundCount(value: string, minimum: number): boolean {
+  return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= minimum;
+}
 
 // -----------------------------------------------------------------
 // Command surface
@@ -157,7 +165,9 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
         const parsed = parseArgs(args ?? "");
         const { positional, flags } = parsed;
         const first = (positional[0] ?? "").toLowerCase();
-        const verb = verbs.includes(first) ? first : null;
+        const availableVerbs = goalMode ? GOAL_VERBS : verbs;
+        const action = goalMode && !args.trim() ? "status" : first;
+        const verb = availableVerbs.includes(action) ? action : null;
         const rest = verb ? positional.slice(1).join(" ").trim() : positional.join(" ").trim();
         // `--global` is a TARGET for the `config` verb, not a setting: without stripping it the parser
         // would look for a setting literally named "--global".
@@ -176,6 +186,51 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           .trim();
         const cwd = ctx.cwd;
         const notify = (m: string, t: "info" | "warning" | "error" = "info"): void => ctx.ui.notify(m, t);
+        if (goalMode && (!verb || (verb === "start" && !rest))) {
+          notify(`Usage: ${GOAL_START_USAGE}\nUse /goalsec help for available subcommands.`, "warning");
+          return;
+        }
+        if (goalMode && (verb === "start" || verb === "resume")) {
+          const allowed = verb === "start" ? ["maxRounds", "plateau", "focus"] : ["maxRounds"];
+          const unknown = Object.keys(flags).find((key) => !allowed.includes(key));
+          if (unknown !== undefined) {
+            notify(`Unknown /goalsec ${verb} option: ${unknown}`, "warning");
+            return;
+          }
+          if ((flags.maxRounds !== undefined && !validRoundCount(flags.maxRounds, verb === "resume" ? 1 : 0))
+            || (flags.plateau !== undefined && !validRoundCount(flags.plateau, 1))) {
+            notify("Invalid /goalsec round budget. Use a positive safe integer, or maxRounds=0 when starting an uncapped run.", "warning");
+            return;
+          }
+        }
+
+        const goalTarget = goalMode ? readCurrentClaim(cwd) ?? readActiveRun(cwd) : null;
+        const goalDir = goalMode ? (goalTarget?.dir ?? path.relative(secBaseDir(cwd), secStateDir(cwd))) || "." : undefined;
+        const loadAudit = (): LoadResult => {
+          if (goalDir === undefined) return loadSec(cwd);
+          return loadSecIn(cwd, goalDir) ?? { ...loadSec(cwd), readError: "Invalid goal run directory" };
+        };
+        if (goalMode && verb !== "start" && verb !== "config" && verb !== "help" && verb !== "ls" && verb !== "runs" && verb !== "use") {
+          const { snapshot, readError } = loadAudit();
+          if (readError) {
+            notify(`Could not read the audit log: ${readError}`, "error");
+            return;
+          }
+          if (!Array.isArray(snapshot.loop?.goals)) {
+            notify(`Select a /goalsec run with /goalsec use <name>, or use ${GOAL_START_USAGE}.`, "info");
+            return;
+          }
+          const active = readActiveRun(cwd);
+          if (active?.claim === "turn" && active.dir !== goalDir
+            && !["status", "report", "tree", "pause", "stop", "cancel"].includes(verb ?? "")) {
+            notify("Another run has a turn in flight. Wait for it to settle before using this command.", "warning");
+            return;
+          }
+        }
+        if (goalMode && verb === "start" && readTurnClaim(cwd)) {
+          notify("A turn is in flight. Wait for it to settle before starting another run.", "warning");
+          return;
+        }
 
         /**
          * Load the state, or report WHY it could not be read.
@@ -190,9 +245,6 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
          * The tree/log/report/status verbs all checked `readError`. These four did not.
          * Nothing is changed on this path — the caller returns without writing.
          */
-                /** Load THIS command's state: the sec log. */
-        const loadAudit = (): ReturnType<typeof load> => loadSec(cwd);
-
         const loadOrReport = (): ReturnType<typeof load>['snapshot'] | null => {
           const { snapshot, readError } = loadAudit();
           if (readError) {
@@ -215,6 +267,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
          * naming both when they differ — is the difference between a surprise and a warning.
          */
         const actedOn = (): string => {
+          if (goalDir !== undefined) return `\n  run: ${goalTarget?.run ?? goalDir}`;
           const effective = readActiveRun(cwd);
           if (!effective) return "";
           const turn = readTurnClaim(cwd);
@@ -294,7 +347,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             const pairs =
               configRest === "" ? [] : configRest.split(/[\s,]+/).filter((p) => p.includes("="));
             if (pairs.length === 0) {
-              const { settings, source, provenance } = loadSettings(cwd);
+              const { settings, source, provenance } = loadSettings(cwd, goalDir);
               const probeFrom = provenance?.allowCommandProbes;
               const live = Object.entries(DEFAULT_SETTINGS)
                 .map(([k, v]) => `  ${k} = ${JSON.stringify(settings[k as keyof typeof settings] ?? v)}${source === "defaults" ? "  (default)" : ""}`)
@@ -305,8 +358,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                   "",
                   live,
                   "",
-                  "sec_verify runs the MODEL's command — bounded, and only with an `expect` stated first. Set allowCommandProbes=false in a project to forbid it there.",
-                  ...(settings.allowCommandProbes
+                  goalMode
+                    ? "Goal verification is static by default. /goalsec config goalVerificationMode=local enables local command verification when allowCommandProbes=true."
+                    : "sec_verify runs the MODEL's command — bounded, and only with an `expect` stated first. Set allowCommandProbes=false in a project to forbid it there.",
+                  ...(!goalMode && settings.allowCommandProbes
                     ? [
                         "",
                         probeFrom
@@ -342,6 +397,11 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               else if (typeof value === "string" && value !== "" && !Number.isNaN(Number(value))) value = Number(value);
               patch[key] = value;
             }
+            const active = readActiveRun(cwd);
+            if (goalMode && !configGlobal && active?.claim === "turn" && active.dir !== goalDir) {
+              notify("Another run has a turn in flight. Wait for it to settle before changing project settings.", "warning");
+              return;
+            }
             const saved = saveSettings(cwd, patch as never, { global: configGlobal });
             if (!saved.ok) {
               notify(`REJECTED: ${saved.errors.join("; ")}`, "warning");
@@ -360,6 +420,17 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           }
 
           case "help": {
+            if (goalMode) {
+              notify([
+                GOAL_START_USAGE,
+                "  /goalsec                  show status without starting or resuming",
+                "  /goalsec ls | use <name>  list or select a goal run",
+                "  /goalsec pause [n] | resume [n] | stop [reason]",
+                "  /goalsec status | report | log | note | context | notes",
+                "  /goalsec config goalVerificationMode=static|local  set verification mode",
+              ].join("\n"));
+              return;
+            }
             notify(
               [
                 "/loopsec — the audit round engine (triage mode, state in .pi-loopsec/)",
@@ -391,12 +462,12 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 `  /${loopCommandName(kind)} deep status         the deep run, its sub-questions, its budget`,
                 `  /${loopCommandName(kind)} deep end            stop the deep run (the others keep running)`,
                 "",
-                "  /goalsec \"<objective>\" [plateau=12]   the same engine with a FINISH LINE:",
+                `  ${GOAL_START_USAGE}`,
                 "                                      round 1 declares GOALS + CONSTRAINTS; the run",
-                "                                      COMPLETES when every goal is met or abandoned,",
+                "                                      COMPLETES when goals settle; reached goals also require scope review,",
                 "                                      and a plateau stop is reported as a FAILURE.",
-                "                                      Goals are checked mechanically (impact + preAuth +",
-                "                                      no assumptions + no blockers) — nothing is sealed",
+                "                                      Goals check impact, reachability, auth path,",
+                "                                      evidence, assumptions and blockers; nothing is sealed",
                 "                                      by asserting it. sec_goal / sec_constraint.",
                 "",
                 "The REPORT is the deliverable: findings grouped by severity, each with its",
@@ -440,7 +511,18 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               notify(`Could not read the sec log: ${readError}`, "error");
               return;
             }
-            notify([...renderLoopStatus(snapshot), "", ...renderSecFindings(snapshot)].join("\n"), "info");
+            const title = goalMode ? [`/goalsec${actedOn()}`] : [];
+            const scope = goalMode && Array.isArray(snapshot.loop?.goals)
+              ? (() => {
+                  const audit = goalAuditReadiness(snapshot);
+                  return [
+                    `Goals: ${goalTally(goalStates(snapshot, snapshot.loop.goals))}`,
+                    `Scope: ${audit.complete ? "registered scope assessed" : audit.gaps.join("; ")}`,
+                    `Verification: ${loadSettings(cwd, goalDir).settings.goalVerificationMode}`,
+                  ];
+                })()
+              : [];
+            notify([...title, ...renderLoopStatus(snapshot), ...scope, "", ...renderSecFindings(snapshot)].join("\n"), "info");
             return;
           }
 
@@ -451,8 +533,13 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             const budget = rest.trim();
             const budgetSnapshot = loadOrReport();
             if (!budgetSnapshot) return;
+            if (goalMode && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(budget)
+              && (!validRoundCount(budget, 1) || !Number.isSafeInteger((budgetSnapshot.loop?.round ?? 0) + Number(budget)))) {
+              notify("Invalid /goalsec pause budget. Supply a positive whole number of rounds.", "warning");
+              return;
+            }
             if (budget !== "" && /^\d+$/.test(budget)) {
-              const result = pauseAfterRounds(cwd, budgetSnapshot, Number(budget), undefined, kind);
+              const result = pauseAfterRounds(cwd, budgetSnapshot, Number(budget), undefined, kind, goalDir);
               notify(
                 result.ok ? `${result.message}${actedOn()}` : `REJECTED: ${result.errors.join("\n")}`,
                 result.ok ? "info" : "warning",
@@ -464,9 +551,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             // `pause <reason>` while returning before anything could be paused with one — a message that
             // names a dead end, which is the class of bug this file has fixed twice before.
             const pauseReason = budget !== "" ? budget : "paused by the user";
-            const pauseSnapshot = loadOrReport();
-            if (!pauseSnapshot) return;
-            const result = pauseLoop(cwd, pauseSnapshot, pauseReason, undefined, kind);
+            const result = pauseLoop(cwd, budgetSnapshot, pauseReason, undefined, kind, goalDir);
             notify(
               result.ok ? `${result.message}${actedOn()}` : `REJECTED: ${result.errors.join("; ")}`,
               result.ok ? "info" : "warning",
@@ -481,12 +566,17 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             // `pause <n>`, for the case where the clock is already stopped.
             const forText = rest.trim();
             if (forText !== "" && !/^\d+$/.test(forText)) {
-              notify(`REJECTED: "${forText}" is not a round count. /${loopCommandName(kind)} resume <n> runs n more rounds.`, "warning");
+              notify(`REJECTED: "${forText}" is not a round count. /${goalMode ? "goalsec" : loopCommandName(kind)} resume <n> runs n more rounds.`, "warning");
               return;
             }
             const forRounds = forText === "" ? undefined : Number(forText);
             const resumeSnapshot = loadOrReport();
             if (!resumeSnapshot) return;
+            if (goalMode && forRounds !== undefined && (!validRoundCount(forText, 1)
+              || !Number.isSafeInteger((resumeSnapshot.loop?.round ?? 0) + forRounds))) {
+              notify("Invalid /goalsec resume budget. Supply a positive whole number of rounds.", "warning");
+              return;
+            }
             const result = resumeLoop(
               cwd,
               resumeSnapshot,
@@ -496,6 +586,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               },
               undefined,
               kind,
+              goalDir,
             );
             if (!result.ok) {
               notify(`REJECTED: ${result.errors.join("\n")}`, "warning");
@@ -510,19 +601,31 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           case "cancel": {
             const stopSnapshot = loadOrReport();
             if (!stopSnapshot) return;
-            const result = stopLoop(cwd, stopSnapshot, rest || "stopped by the user", undefined, kind);
+            const result = stopLoop(cwd, stopSnapshot, rest || "stopped by the user", undefined, kind, goalDir);
             notify(
               result.ok ? `${result.message}${actedOn()}` : `REJECTED: ${result.errors.join("; ")}`,
               result.ok ? "info" : "warning",
             );
+            if (result.ok && result.loop && goalDir !== undefined) {
+              const stopped = { ...stopSnapshot, loop: result.loop };
+              const report = writeSecReport(cwd, stopped, result.loop, {
+                runDir: goalDir,
+                coverageReport: secCoverage(stopped, cwd, { fresh: true }),
+              });
+              notify(
+                report.ok ? `Report written to ${report.value}` : `Run stopped. Report could not be written: ${report.errors.join("; ")}`,
+                report.ok ? "info" : "error",
+              );
+            }
             refreshWidget(ctx);
             return;
           }
 
           case "next": {
             const snapshot = loadAudit().snapshot;
-            if (!snapshot.loop) {
-              notify(`No audit ${loopCommandName(kind)} is running. Start one with /${loopCommandName(kind)} "<objective>".`, "warning");
+            if (!snapshot.loop || (goalMode && snapshot.loop.status !== "running")) {
+              notify(goalMode ? "The selected /goalsec run is inactive. Use /goalsec resume or start."
+                : `No audit ${loopCommandName(kind)} is running. Start one with /${loopCommandName(kind)} "<objective>".`, "warning");
               return;
             }
             runRound();
@@ -544,14 +647,14 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           case "report": {
             const { snapshot, readError } = loadAudit();
             if (readError) {
-              notify(`Could not read the hypothesis log: ${readError}`, "error");
+              notify(`Could not read the audit log: ${readError}`, "error");
               return;
             }
             {
               // FRESH: an operator asking for the report wants the coverage number now, not whatever the
               // last tick memoised (see `secCoverage`).
               const coverageReport = secCoverage(snapshot, cwd, { fresh: true });
-              const written = writeSecReport(cwd, snapshot, snapshot.loop, { coverageReport });
+              const written = writeSecReport(cwd, snapshot, snapshot.loop, { coverageReport, runDir: goalDir });
               if (!written.ok) {
                 notify(`The report could not be written: ${written.errors.join("; ")}`, "error");
                 return;
@@ -562,7 +665,9 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                   "",
                   `${snapshot.findings.length} finding(s) · ${coverageHeadline(coverageReport)}`,
                   "Findings that were RUN carry the 已复现 mark; the rest are static claims — the summary gives both counts.",
-                  "Every finding carries an artifact you can open; nothing else about them is checked.",
+                  goalMode
+                    ? "The goal section distinguishes matched chains, assessed scope and remaining unknowns."
+                    : "Every finding carries an artifact you can open; nothing else about them is checked.",
                 ].join("\n"),
                 "info",
               );
@@ -688,20 +793,24 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           // the word "ls", which is the worst kind of wrong: it looks like it worked.
           case "ls":
           case "runs": {
-            const runs = listRuns(cwd);
+            const runs = goalMode
+              ? listRuns(cwd).filter((run) => Array.isArray(loadSecIn(cwd, run.dir)?.snapshot.loop?.goals))
+              : listRuns(cwd);
             if (runs.length === 0) {
               notify(
                 [
-                  "No runs in this project yet.",
+                  goalMode ? "No /goalsec runs in this project yet." : "No runs in this project yet.",
                   "",
-                  '  /loopsec "挖掘认证前漏洞"     starts one in .pi-loopsec/runs/sec001-挖掘认证前漏洞/',
-                  "  /loopsec deep F-0008        starts one that works a single finding",
+                  ...(goalMode ? [GOAL_START_USAGE] : [
+                    '  /loopsec "挖掘认证前漏洞"     starts one in .pi-loopsec/runs/sec001-挖掘认证前漏洞/',
+                    "  /loopsec deep F-0008        starts one that works a single finding",
+                  ]),
                 ].join("\n"),
                 "info",
               );
               return;
             }
-            const activeNow = readActiveRun(cwd);
+            const activeNow = goalMode ? goalTarget : readActiveRun(cwd);
             const lines = [`${runs.length} run(s) under ${SEC_STATE_DIR_NAME}/${RUNS_DIR_NAME}/ (creation order):`];
             for (const r of runs) {
               const current = activeNow?.dir === r.dir ? "▶" : " ";
@@ -715,7 +824,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             }
             lines.push("");
             lines.push("`use <name>` points your next command at one. Rounds pick their own run, so this");
-            lines.push("only changes what /loopsec status|report|note mean when you type them.");
+            lines.push(`only changes what /${goalMode ? "goalsec" : "loopsec"} status|report|note mean when you type them.`);
             notify(lines.join("\n"), "info");
             return;
           }
@@ -726,7 +835,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               const runs = listRuns(cwd);
               notify(
                 [
-                  "Usage: `/loopsec use <name>` — point your next command at one run.",
+                  `Usage: \`/${goalMode ? "goalsec" : "loopsec"} use <name>\` — point your next command at one run.`,
                   "",
                   runs.length > 0 ? runs.map((r) => `  ${r.run}`).join("\n") : "  (no runs yet)",
                 ].join("\n"),
@@ -751,7 +860,12 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               );
               return;
             }
-            if (readTurnClaim(cwd)) {
+            if (goalMode && !Array.isArray(loadSecIn(cwd, found.dir)?.snapshot.loop?.goals)) {
+              notify(`${found.run} is a /loopsec run. Select a goal run from /goalsec ls.`, "warning");
+              return;
+            }
+            // Goal controls use the operator's selection. Updating it leaves the in-flight claim intact.
+            if (!goalMode && readTurnClaim(cwd)) {
               notify(
                 "A round is in flight. Its tools resolve the run when they are CALLED, so switching now would\n" +
                   "send that round's findings to the wrong log. Wait for it to settle, or `/loopsec cancel` first.",
@@ -986,8 +1100,13 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           }
           // Re-read through the new claim, so the loop state and the first round land in the NEW run
           // rather than in whichever run answered a moment ago.
-          started = startLoop(cwd, loadSec(cwd).snapshot, {
-          ...(goalMode ? { goals: [] } : {}),
+          const newRun = goalMode ? loadSecIn(cwd, dir) : loadSec(cwd);
+          if (!newRun || newRun.readError) {
+            notify(`Could not read the new run: ${newRun?.readError ?? dir}`, "error");
+            return;
+          }
+          started = startLoop(cwd, newRun.snapshot, {
+            ...(goalMode ? { goals: [], runDir: dir } : {}),
             kind,
             objective: rest.trim(),
             ...(flags.maxRounds !== undefined && Number.isInteger(Number(flags.maxRounds)) ? { maxRounds: Number(flags.maxRounds) } : {}),
@@ -1004,7 +1123,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 `New run: ${runName}`,
                 `  ${clip(rest.trim(), 120)}`,
                 `  folder: ${SEC_STATE_DIR_NAME}/${dir}/`,
-                `  /loopsec ls to see them all · /loopsec use <name> to point your commands at one`,
+                ...(goalMode ? [
+                  `  budget: ${started.loop.maxRounds > 0 ? `${started.loop.maxRounds} rounds` : "no round cap"} · plateau: ${started.loop.plateauWindow}`,
+                  "  /goalsec ls to list goal runs · /goalsec use <name> to select one",
+                ] : ["  /loopsec ls to see them all · /loopsec use <name> to point your commands at one"]),
               ].join("\n"),
               "info",
             );
@@ -1042,8 +1164,8 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
         notify(
           [
             `SEC loop started: ${clip(objective, 120)}`,
-            `  drive it with /${loopCommandName(kind)} — status, pause, report, help`,
-            `  unbounded; plateau after ${started.loop.plateauWindow} unproductive rounds`,
+            `  drive it with /${goalMode ? "goalsec" : loopCommandName(kind)} — status, pause, report, help`,
+            ...(!goalMode ? [`  unbounded; plateau after ${started.loop.plateauWindow} unproductive rounds`] : []),
             `  findings ledger: ${secLedgerPath(cwd)}`,
           ].join("\n"),
           "info",
@@ -1100,11 +1222,9 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
   // plateau", "/goalsec X" means "I want X, and I want to be told whether I got it". The report leads with
   // goals; the round count is metadata.
   pi.registerCommand("goalsec", {
-    description:
-      '/goalsec "<objective>" [plateau=12] — the same audit engine with a FINISH LINE. Round 1 declares GOALS (final verifiable results, with operation constraints extracted first); every later round is an ordinary audit round; the run COMPLETES when every goal is met or abandoned, and a plateau stop is reported as a FAILURE with the tally. Goals are checked MECHANICALLY against findings (impact + preAuth + no assumptions + no blockers) — nothing can be sealed by asserting it. Everything else is identical to /loopsec: status | pause | resume | stop | next | log | report | note | context | notes | config | deep | ls | use | help.',
+    description: `${GOAL_START_USAGE} · Goal-oriented audit; static verification by default. Run /goalsec to view status.`,
     getArgumentCompletions: (prefix: string) => {
-      const goalVerbs = ["start", "status", "pause", "resume", "stop", "next", "log", "report", "note", "context", "config", "deep", "ls", "use", "help"];
-      return goalVerbs
+      return GOAL_VERBS
         .filter((v) => v.startsWith((prefix ?? "").trim()))
         .map((v) => ({ value: v + " ", label: v, description: `the /goalsec ${v}` }));
     },
@@ -1169,6 +1289,23 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
     try {
       const advanced = advanceRuns(ctx.cwd);
       if (advanced.settled?.summary) ctx.ui.notify(advanced.settled.summary.join("\n"), "info");
+      const settled = advanced.settled;
+      let goalSettlementReported = false;
+      if (settled && (settled.action === "complete" || settled.action === "stopped" || settled.action === "paused")) {
+        const after = loadSecIn(ctx.cwd, settled.dir)?.snapshot;
+        if (after?.loop && Array.isArray(after.loop.goals)) {
+          const report = writeSecReport(ctx.cwd, after, after.loop, {
+            runDir: settled.dir,
+            coverageReport: secCoverage(after, ctx.cwd, { fresh: true }),
+          });
+          ctx.ui.notify([
+            `/goalsec ${settled.run} · ${after.loop.status} · ${settled.reason}`,
+            ...renderStopSummary(after),
+            report.ok ? `Report: ${report.value}` : `Report could not be written: ${report.errors.join("; ")}`,
+          ].join("\n"), report.ok ? "info" : "error");
+          goalSettlementReported = true;
+        }
+      }
       // One shape for the rest of this handler: what it used to do with a single tick's result.
       const result: TickResult = {
         action: advanced.sent ? "sent" : "idle",
@@ -1200,7 +1337,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
         // once and stop. Treating it as terminal rewrote the whole report and announced "idle" on every
         // settle of a locked project.
         ctx.ui.notify(`No round here: ${advanced.idleReason ?? "another process holds the round lock"}`, "info");
-      } else if (result.action !== "sent") {
+      } else if (result.action !== "sent" && !goalSettlementReported) {
         // A terminal tick produces neither a summary nor a brief, so without
         // this branch the goal ends SILENTLY: the only signal is the widget
         // glyph changing. Say what happened and why, and what is still open.
@@ -1213,7 +1350,6 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
         // The REPORT is the deliverable, so it is written the moment the run
         // ends — not left for the user to remember to ask for.
         const written = writeSecReport(ctx.cwd, after, after.loop, {
-          language: reportLanguageOf(ctx.cwd),
           // The run that just ended, NOT the one the operator's commands point at.
           ...(settledDir ? { runDir: settledDir } : {}),
         });

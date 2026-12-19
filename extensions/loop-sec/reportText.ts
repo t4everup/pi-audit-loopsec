@@ -172,6 +172,8 @@ export interface SecStrings {
   goalMetLine: (id: string, text: string, evidence: string) => string;
   goalOpenLine: (id: string, text: string, condition: string) => string;
   goalAbandonedLine: (id: string, text: string, reason: string) => string;
+  goalBlockedLine: (id: string, text: string, reason: string) => string;
+  goalNoReason: string;
   constraintsTitle: string;
   constraintsNote: string;
   constraintLine: (kind: "allow" | "deny", text: string) => string;
@@ -398,6 +400,8 @@ const SEC_ZH: SecStrings = {
   goalMetLine: (id, text, evidence) => `- ✅ **${id}** ${text}\n  - 达成物证：${evidence}`,
   goalOpenLine: (id, text, condition) => `- ○ **${id}** ${text}\n  - **未达成** —— 达成条件是 ${condition}，没有任何发现满足它`,
   goalAbandonedLine: (id, text, reason) => `- ⊘ **${id}** ${text}\n  - **放弃**：${reason}`,
+  goalBlockedLine: (id, text, reason) => `- ⏸ **${id}** ${text}\n  - **被阻塞，需要操作者**：${reason}`,
+  goalNoReason: "未记录理由",
   constraintsTitle: "## 操作约束（这次运行应遵守的边界）",
   constraintsNote: "来自目标的明确要求，已注入每一轮简报。边界被越过的部分是**这次审计的可信度问题**，不是漏洞。",
   constraintLine: (kind, text) => `- **${kind === "allow" ? "允许" : "禁止"}**：${text}`,
@@ -607,6 +611,8 @@ const SEC_EN: SecStrings = {
   goalMetLine: (id, text, evidence) => `- ✅ **${id}** ${text}\n  - met by: ${evidence}`,
   goalOpenLine: (id, text, condition) => `- ○ **${id}** ${text}\n  - **NOT REACHED** — the condition was ${condition}, and no finding satisfies it`,
   goalAbandonedLine: (id, text, reason) => `- ⊘ **${id}** ${text}\n  - **abandoned**: ${reason}`,
+  goalBlockedLine: (id, text, reason) => `- ⏸ **${id}** ${text}\n  - **blocked, waiting for the operator**: ${reason}`,
+  goalNoReason: "No reason recorded",
   constraintsTitle: "## Operation constraints (the boundary this run was given)",
   constraintsNote:
     "Stated in the objective and injected into every briefing. Crossing one is a credibility problem for the audit, not a vulnerability.",

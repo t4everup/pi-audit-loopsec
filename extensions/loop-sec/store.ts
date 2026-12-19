@@ -235,7 +235,7 @@ export function activeRunPath(projectRoot: string): string {
  * `.` IS allowed, and only for the legacy root run: its directory predates `runs/`, and moving it
  * would need a rename — which this module forbids everywhere for the non-NTFS reason.
  */
-function resolveRunDir(projectRoot: string, dir: string): string | null {
+export function resolveRunDir(projectRoot: string, dir: string): string | null {
   if (typeof dir !== "string") return null;
   const trimmed = dir.trim();
   if (trimmed === "" || path.isAbsolute(trimmed)) return null;
@@ -532,9 +532,10 @@ export function claimTurn(
  * A claim that is never released is worse than no claim at all: every later command would resolve to a
  * run whose round nobody is working on, and the operator's `use` would appear to have been ignored.
  */
-export function releaseTurnClaim(projectRoot: string): { ok: boolean; errors: string[] } {
+export function releaseTurnClaim(projectRoot: string, runDir?: string): { ok: boolean; errors: string[] } {
   const claims = readClaims(projectRoot);
   if (!claims || !claims.turn) return { ok: true, errors: [] };
+  if (runDir !== undefined && claims.turn.dir !== runDir) return { ok: true, errors: [] };
   const { turn: _drop, ...rest } = claims;
   void _drop;
   return writeClaims(projectRoot, rest)
@@ -1120,6 +1121,8 @@ function normalizeFinding(value: unknown): SecFinding | null {
     category: typeof o.category === "string" && o.category ? o.category : "other",
     ...(severity ? { severity } : {}),
     ...(typeof o.preAuth === "boolean" ? { preAuth: o.preAuth } : {}),
+    ...(typeof o.publicReach === "boolean" ? { publicReach: o.publicReach } : {}),
+    ...(o.authPath === "direct" || o.authPath === "bypass" ? { authPath: o.authPath } : {}),
     ...(location ? { location } : {}),
     ...(evidence ? { evidence } : {}),
     ...(typeof o.reasoning === "string" && o.reasoning ? { reasoning: o.reasoning } : {}),
@@ -1334,6 +1337,25 @@ function normalizeResearch(value: unknown): SecResearch | null {
   }
   const str = (v: unknown): string | undefined =>
     typeof v === "string" && v.trim() ? v.trim() : undefined;
+  const coverage = (Array.isArray(o.coverage) ? o.coverage : []).flatMap((value): NonNullable<SecResearch["coverage"]> => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const item = value as Record<string, unknown>;
+    if (!(["entry", "auth", "flow", "sink", "deployment", "baseline"] as unknown[]).includes(item.axis)) return [];
+    if (!(["open", "assessed", "excluded", "blocked"] as unknown[]).includes(item.status)) return [];
+    return [{ axis: item.axis as "entry", status: item.status as "open", note: str(item.note) ?? "", evidenceIds: lines(item.evidenceIds, 20) }];
+  });
+  const threads = (Array.isArray(o.threads) ? o.threads : []).flatMap((value): NonNullable<SecResearch["threads"]> => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const item = value as Record<string, unknown>;
+    if (!str(item.id) || !str(item.hypothesis) || !(["open", "parked", "closed"] as unknown[]).includes(item.status)) return [];
+    const hops = (Array.isArray(item.hops) ? item.hops : []).flatMap((value): NonNullable<NonNullable<SecResearch["threads"]>[number]["hops"]> => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const hop = value as Record<string, unknown>;
+      if (!str(hop.from) || !str(hop.to) || !(["supported", "missing", "refuted"] as unknown[]).includes(hop.status)) return [];
+      return [{ from: str(hop.from)!, to: str(hop.to)!, status: hop.status as "supported", evidenceIds: lines(hop.evidenceIds, 20), note: str(hop.note) ?? "" }];
+    });
+    return [{ id: str(item.id)!, hypothesis: str(item.hypothesis)!, status: item.status as "open", evidenceIds: lines(item.evidenceIds, 20), missing: lines(item.missing, 20), ...(hops.length > 0 ? { hops } : {}), ...(str(item.next) ? { next: str(item.next)! } : {}), ...(str(item.closure) ? { closure: str(item.closure)! } : {}) }];
+  });
   return {
     at: typeof o.at === "string" ? o.at : "",
     round: typeof o.round === "number" && Number.isFinite(o.round) ? Math.max(0, Math.floor(o.round)) : 0,
@@ -1346,6 +1368,9 @@ function normalizeResearch(value: unknown): SecResearch | null {
     open: lines(o.open, 60),
     model: lines(o.model, 60),
     ruledOut,
+    ...(coverage.length > 0 ? { coverage } : {}),
+    ...(threads.length > 0 ? { threads } : {}),
+    ...(str(o.activeThread) ? { activeThread: str(o.activeThread)! } : {}),
   };
 }
 
@@ -1476,6 +1501,8 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
     patch.severity = o.severity as Severity;
   }
   if (typeof o.preAuth === "boolean") patch.preAuth = o.preAuth;
+  if (typeof o.publicReach === "boolean") patch.publicReach = o.publicReach;
+  if (o.authPath === "direct" || o.authPath === "bypass") patch.authPath = o.authPath;
   const location = normalizeLocation(o.location);
   if (location) patch.location = location;
   if (typeof o.evidence === "string" && o.evidence.trim()) patch.evidence = o.evidence;
@@ -1531,6 +1558,8 @@ function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFind
     ...(patch.category !== undefined ? { category: patch.category } : {}),
     ...(patch.severity !== undefined ? { severity: patch.severity } : {}),
     ...(patch.preAuth !== undefined ? { preAuth: patch.preAuth } : {}),
+    ...(patch.publicReach !== undefined ? { publicReach: patch.publicReach } : {}),
+    ...(patch.authPath !== undefined ? { authPath: patch.authPath } : {}),
     ...(patch.location !== undefined ? { location: patch.location } : {}),
     ...(patch.evidence !== undefined ? { evidence: patch.evidence } : {}),
     ...(patch.reasoning !== undefined ? { reasoning: patch.reasoning } : {}),
@@ -1784,6 +1813,8 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
     text,
     impact: typeof o.impact === "string" ? o.impact : "",
     ...(typeof o.preAuth === "boolean" ? { preAuth: o.preAuth } : {}),
+    ...(o.publicReach === true ? { publicReach: true } : {}),
+    ...(o.authPath === "direct" || o.authPath === "bypass" || o.authPath === "either" ? { authPath: o.authPath } : {}),
     count,
     ...(o.requireReproduced === true ? { requireReproduced: true } : {}),
     state,
@@ -2572,6 +2603,11 @@ export function appendEvent(projectRoot: string, event: TreeEvent): boolean {
 /** The `/loopsec` twin of `appendEvent`. */
 export function appendSecEvent(projectRoot: string, event: TreeEvent): boolean {
   return appendTo(secTreeLogPath(projectRoot), event);
+}
+
+export function appendSecEventIn(projectRoot: string, dir: string, event: TreeEvent): boolean {
+  const resolved = resolveRunDir(projectRoot, dir);
+  return resolved !== null && appendTo(path.join(resolved, TREE_LOG_NAME), event);
 }
 
 function appendTo(file: string, event: TreeEvent): boolean {

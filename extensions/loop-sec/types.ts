@@ -1217,6 +1217,10 @@ export interface SecGoal {
   impact: FindingImpact;
   /** Required authentication position, when the goal names one. */
   preAuth?: boolean;
+  /** The objective requires an externally reachable entry, supported by a located path. */
+  publicReach?: boolean;
+  /** How an unauthenticated attacker reaches the result. */
+  authPath?: "direct" | "bypass" | "either";
   /** How many findings must match. Default 1. */
   count: number;
   /**
@@ -1306,6 +1310,40 @@ export interface SecResearch {
    * ("the whole plugin subsystem is disabled in this build"), which is what stops a run re-walking it.
    */
   ruledOut: { text: string; reason: string; at: string }[];
+  /** Goal audit coverage, kept separately from the narrative memory. */
+  coverage?: GoalCoverageItem[];
+  /** Persistent candidate chains, including parked and ruled-out lines. */
+  threads?: GoalThread[];
+  activeThread?: string;
+}
+
+export type GoalCoverageAxis = "entry" | "auth" | "flow" | "sink" | "deployment" | "baseline";
+export interface GoalCoverageItem {
+  axis: GoalCoverageAxis;
+  status: "open" | "assessed" | "excluded" | "blocked";
+  /** IDs of located observations, findings or examined surfaces supporting the disposition. */
+  evidenceIds: string[];
+  note: string;
+}
+
+export interface GoalThread {
+  id: string;
+  hypothesis: string;
+  status: "open" | "parked" | "closed";
+  evidenceIds: string[];
+  /** Directed transitions between capabilities, with evidence for each supported or refuted edge. */
+  hops?: GoalThreadHop[];
+  missing: string[];
+  next?: string;
+  closure?: string;
+}
+
+export interface GoalThreadHop {
+  from: string;
+  to: string;
+  status: "supported" | "missing" | "refuted";
+  evidenceIds: string[];
+  note: string;
 }
 
 /**
@@ -1934,6 +1972,10 @@ export interface SecFinding {
    * them either inflates the finding or silently drops it.
    */
   preAuth?: boolean;
+  /** External reachability has been established from code or deployment evidence. */
+  publicReach?: boolean;
+  /** Direct unauthenticated access, or a recorded authentication bypass chain. */
+  authPath?: "direct" | "bypass";
   /** Where it is. One of this and `evidence` is required. */
   location?: EvidenceLocation;
   /** The verbatim artifact. One of this and `location` is required. */
@@ -2208,6 +2250,8 @@ export interface SecFindingPatch {
   category?: string;
   severity?: Severity;
   preAuth?: boolean;
+  publicReach?: boolean;
+  authPath?: "direct" | "bypass";
   location?: EvidenceLocation;
   evidence?: string;
   reasoning?: string;

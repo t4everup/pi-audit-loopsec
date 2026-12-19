@@ -51,17 +51,14 @@ import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.js"
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, secStateDir } from "./store.js";
+import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import {
-  allowCommandProbesOf,
   allowDestructiveProbesOf,
   coverageEveryRoundsOf,
-  fenceLanguageOf,
   loadSettings,
   pursuitRoundsOf,
-  reportLanguageOf,
 } from "./settings.js";
 import { ladderFor } from "./ladders.js";
 import {
@@ -80,6 +77,9 @@ import {
   type RoundRecord,
   type EvidenceState,
   type SecResearch,
+  type GoalCoverageAxis,
+  type GoalCoverageItem,
+  type GoalThread,
   type SecSurface,
   type SecClearedClass,
   type SecSurfaceKind,
@@ -258,6 +258,8 @@ export interface FindingInput {
   category: string;
   severity?: Severity;
   preAuth?: boolean;
+  publicReach?: boolean;
+  authPath?: "direct" | "bypass";
   file?: string;
   line?: number;
   evidence?: string;
@@ -302,6 +304,8 @@ export interface FindingInput {
  */
 export function validateFinding(input: FindingInput): Result<FindingInput> {
   const errors: string[] = [];
+  if (input?.publicReach !== undefined && typeof input.publicReach !== "boolean") errors.push("publicReach must be boolean when supplied");
+  if (input?.authPath !== undefined && input.authPath !== "direct" && input.authPath !== "bypass") errors.push("authPath must be direct or bypass");
   if (typeof input.title !== "string" || input.title.trim() === "") {
     errors.push("title is required — say what the finding is");
   }
@@ -453,6 +457,8 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
     category: input.category.trim(),
     ...(input.severity ? { severity: input.severity } : {}),
     ...(typeof input.preAuth === "boolean" ? { preAuth: input.preAuth } : {}),
+    ...(typeof input.publicReach === "boolean" ? { publicReach: input.publicReach } : {}),
+    ...(input.authPath ? { authPath: input.authPath } : {}),
     ...(typeof input.file === "string" && input.file
       ? { location: { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } }
       : {}),
@@ -605,6 +611,9 @@ export function verifyFinding(
   at = nowIso(),
 ): Result<SecVerification> {
   const snapshot = loadSec(projectRoot).snapshot;
+  if (Array.isArray(snapshot.loop?.goals) && loadSettings(projectRoot).settings.goalVerificationMode !== "local") {
+    return { ok: false, errors: ["/goalsec is in static verification mode. The operator can set /goalsec config goalVerificationMode=local for local command verification."] };
+  }
   const finding = snapshot.findings.find((f) => f.id === id);
   if (!finding) {
     const known = snapshot.findings.map((f) => f.id).join(", ") || "(none yet)";
@@ -1288,9 +1297,35 @@ export function renderWrapUp(loop: AuditLoopState | null | undefined): string {
  *   count         one goal may ask for more than one instance
  *   reproduced    only when the goal itself asked for proof
  */
-export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean): boolean {
+function locatedChain(f: SecFinding): boolean {
+  return (f.path?.length ?? 0) >= 2 && f.path!.every((step) =>
+    typeof step.file === "string" && step.file.trim() !== "" &&
+    typeof step.line === "number" && Number.isInteger(step.line) && step.line > 0);
+}
+
+function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
+  if (f.authPath !== "bypass" || !locatedChain(f) || !snapshot || (f.chainOf?.length ?? 0) < 2) return false;
+  return f.chainOf!.some((id) => {
+    const part = snapshot.findings.find((item) => item.id === id);
+    return part?.impact === "auth-bypass" && part.preAuth === true &&
+      !part.pursuitClosed && (part.assumptions ?? []).length === 0 && (part.blockers ?? []).length === 0;
+  });
+}
+
+export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot): boolean {
   if (f.impact !== goal.impact) return false;
+  if (f.pursuitClosed) return false;
   if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
+  if (goal.publicReach) {
+    const deployment = snapshot?.loop?.research?.coverage?.find((item) => item.axis === "deployment");
+    const baseline = snapshot?.loop?.research?.coverage?.find((item) => item.axis === "baseline");
+    if (f.publicReach !== true || !locatedChain(f) || !snapshot || deployment?.status !== "assessed" ||
+        checkedCoverage(snapshot, [deployment]).length > 0 || baseline?.status !== "assessed" ||
+        checkedCoverage(snapshot, [baseline]).length > 0) return false;
+  }
+  if (goal.authPath === "direct" && f.preAuth !== true) return false;
+  if (goal.authPath === "bypass" && !bypassChain(f, snapshot)) return false;
+  if (goal.authPath === "either" && !((f.preAuth === true && f.authPath !== "bypass") || bypassChain(f, snapshot))) return false;
   if ((f.assumptions ?? []).length > 0) return false;
   if ((f.blockers ?? []).length > 0) return false;
   if (requireReproduced && f.verification?.verdict !== "reproduced") return false;
@@ -1357,6 +1392,11 @@ export interface ResearchPatch {
    * warned about loudly (never refused — refusing would leave the run pointed at a dead line with no way out).
    */
   closedThread?: string;
+  /** Upsert goal audit coverage by axis. Closed items must cite recorded evidence. */
+  coverage?: GoalCoverageItem[];
+  /** Upsert candidate chains by ID. Leaving an active line requires a disposition. */
+  threads?: GoalThread[];
+  activeThread?: string;
 }
 
 /** Keep the memory readable in a prompt: a research state is a summary, not an archive. */
@@ -1373,6 +1413,64 @@ function cleanLines(value: unknown, limit: number): string[] {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+const COVERAGE_AXES: readonly GoalCoverageAxis[] = ["entry", "auth", "flow", "sink", "deployment", "baseline"];
+
+function recordedEvidence(snapshot: TreeSnapshot, id: string): boolean {
+  if (snapshot.observations.some((o) => o.id === id && (o.location || (o.files?.length ?? 0) > 0))) return true;
+  if (snapshot.findings.some((f) => f.id === id && (f.location || f.evidence || (f.path?.length ?? 0) > 0))) return true;
+  return snapshot.surfaces.some((s) => s.id === id && (s.status === "examined" || s.status === "cleared"));
+}
+
+function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[]): string[] {
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!COVERAGE_AXES.includes(item.axis)) errors.push(`unknown coverage axis: ${item.axis}`);
+    if (seen.has(item.axis)) errors.push(`coverage axis repeated: ${item.axis}`);
+    seen.add(item.axis);
+    if (!["open", "assessed", "excluded", "blocked"].includes(item.status)) errors.push(`invalid coverage status: ${item.axis}`);
+    if (item.status !== "open" && !item.note?.trim()) errors.push(`${item.axis} needs a disposition note`);
+    if ((item.status === "assessed" || item.status === "excluded") &&
+        (!item.evidenceIds?.length || item.evidenceIds.some((id) => !recordedEvidence(snapshot, id)))) {
+      errors.push(`${item.axis} needs recorded, locatable evidence IDs (O-, F-, or examined S-)`);
+    }
+  }
+  return errors;
+}
+
+function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads: GoalThread[], activeThread?: string): string[] {
+  const errors: string[] = [];
+  const ids = new Set<string>();
+  for (const thread of threads) {
+    if (!/^T-\d+$/.test(thread.id) || ids.has(thread.id)) errors.push(`thread id must be unique T-number: ${thread.id}`);
+    ids.add(thread.id);
+    if (!thread.hypothesis?.trim()) errors.push(`${thread.id} needs a hypothesis`);
+    if (!["open", "parked", "closed"].includes(thread.status)) errors.push(`${thread.id} has an invalid status`);
+    if (thread.status !== "open" && !thread.closure?.trim()) errors.push(`${thread.id} needs a closure or parking reason`);
+    if (thread.evidenceIds?.some((id) => !recordedEvidence(snapshot, id))) errors.push(`${thread.id} cites unknown evidence`);
+    if (thread.status === "open" && !thread.next?.trim()) errors.push(`${thread.id} needs a concrete next step`);
+    for (const hop of thread.hops ?? []) {
+      if (!hop.from?.trim() || !hop.to?.trim() || hop.from === hop.to) errors.push(`${thread.id} has an invalid hop endpoint`);
+      if (!["supported", "missing", "refuted"].includes(hop.status)) errors.push(`${thread.id} has an invalid hop status`);
+      if (!hop.note?.trim()) errors.push(`${thread.id} hop ${hop.from} → ${hop.to} needs a note`);
+      if (hop.evidenceIds?.some((id) => !recordedEvidence(snapshot, id)) ||
+          (hop.status !== "missing" && !hop.evidenceIds?.length)) {
+        errors.push(`${thread.id} hop ${hop.from} → ${hop.to} needs located evidence`);
+      }
+    }
+    if (thread.status === "closed" && thread.hops?.some((hop) => hop.status === "missing")) {
+      errors.push(`${thread.id} still has a missing hop; park it or resolve the hop before closing`);
+    }
+  }
+  for (const old of previous) {
+    if (old.status === "open" && !threads.some((thread) => thread.id === old.id)) errors.push(`${old.id} is open; close or park it before removing it`);
+  }
+  if (activeThread && !threads.some((thread) => thread.id === activeThread && thread.status === "open")) {
+    errors.push(`activeThread ${activeThread} must name an open thread`);
+  }
+  return errors;
 }
 
 /**
@@ -1410,6 +1508,30 @@ export function recordResearch(
   // REPLACE semantics for the two "current state" lists: what you hold now is what the next round reads.
   const open = patch.open !== undefined ? cleanLines(patch.open, RESEARCH_LIMITS.open) : [...prev.open];
   const model = patch.model !== undefined ? cleanLines(patch.model, RESEARCH_LIMITS.model) : [...prev.model];
+  const coverage = [...(prev.coverage ?? [])];
+  for (const item of patch.coverage ?? []) {
+    const index = coverage.findIndex((previous) => previous.axis === item.axis);
+    if (index >= 0) coverage[index] = item;
+    else coverage.push(item);
+  }
+  const threads = [...(prev.threads ?? [])];
+  for (const item of patch.threads ?? []) {
+    const index = threads.findIndex((previous) => previous.id === item.id);
+    if (index >= 0) threads[index] = item;
+    else threads.push(item);
+  }
+  const requestedActive = patch.activeThread !== undefined ? patch.activeThread.trim() : prev.activeThread;
+  const activeThread = requestedActive && threads.some((thread) => thread.id === requestedActive && thread.status === "open")
+    ? requestedActive : undefined;
+  const structuredErrors = [
+    ...checkedCoverage(snapshot, coverage),
+    ...checkedThreads(snapshot, prev.threads ?? [], threads, requestedActive),
+  ];
+  if (prev.activeThread && prev.activeThread !== requestedActive &&
+      threads.some((thread) => thread.id === prev.activeThread && thread.status === "open")) {
+    structuredErrors.push(`close or park ${prev.activeThread} before switching activeThread`);
+  }
+  if (structuredErrors.length > 0) return { ok: false, errors: structuredErrors };
 
   // APPEND semantics for dead ends — deduped by text so repeating one is a no-op, not a duplicate.
   const ruledOut = [...prev.ruledOut];
@@ -1441,6 +1563,9 @@ export function recordResearch(
     (next ?? "") === (prev.next ?? "") &&
     JSON.stringify(openAfter) === JSON.stringify(prev.open) &&
     JSON.stringify(model) === JSON.stringify(prev.model) &&
+    JSON.stringify(coverage) === JSON.stringify(prev.coverage ?? []) &&
+    JSON.stringify(threads) === JSON.stringify(prev.threads ?? []) &&
+    (activeThread ?? "") === (prev.activeThread ?? "") &&
     // BY CONTENT, not by length: adding one dead end while the trim drops the oldest keeps the length the
     // same, and a length check would call that "nothing changed" and skip a real edit.
     JSON.stringify(ruledOut) === JSON.stringify(prev.ruledOut);
@@ -1501,6 +1626,9 @@ export function recordResearch(
     open: openAfter,
     model,
     ruledOut,
+    ...(coverage.length > 0 ? { coverage } : {}),
+    ...(threads.length > 0 ? { threads } : {}),
+    ...(activeThread ? { activeThread } : {}),
   };
 
   if (!appendSecEvent(projectRoot, { type: "research_updated", at, research })) {
@@ -1585,6 +1713,17 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
             : "认证位置未评估",
       );
     }
+    if (goal.publicReach && (f.publicReach !== true || !locatedChain(f))) gaps.push("公网入口或逐跳位置未证实");
+    if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
+      item.axis === "deployment" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
+      gaps.push("部署可达性缺少可定位证据");
+    }
+    if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
+      item.axis === "baseline" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
+      gaps.push("版本基线缺少可定位证据");
+    }
+    if (goal.authPath === "bypass" && !bypassChain(f, snapshot)) gaps.push("未连接认证绕过到终点");
+    if (goal.authPath === "either" && !(f.preAuth === true && f.authPath !== "bypass") && !bypassChain(f, snapshot)) gaps.push("认证前或绕过路径未成立");
     if (blockers > 0) gaps.push(`${blockers} 个门未开`);
     if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
     if (goal.requireReproduced === true && f.verification?.verdict !== "reproduced") gaps.push("未复现（目标要求 PoC）");
@@ -1627,7 +1766,8 @@ export function renderStopSummary(snapshot: TreeSnapshot): string[] {
     `${rounds} 轮 · 发现 ${findings.length} 条${sevCounts ? `（${sevCounts}）` : ""} · 判定有守卫 ${progress.cleared} 处 · 观察 ${snapshot.observations.length} 条`,
   );
   const goals = Array.isArray(snapshot.loop?.goals) ? snapshot.loop!.goals! : [];
-  for (const g of goals) {
+  for (const st of goalStates(snapshot, goals)) {
+    const g = st.goal;
     // A SETTLED-BY-DECISION GOAL IS NOT "NOT REACHED".
     //
     // Both branches used to fall through to the same "未达成 · 没有任何发现属于..." line, which hid the
@@ -1638,12 +1778,10 @@ export function renderStopSummary(snapshot: TreeSnapshot): string[] {
       out.push(`目标 ${g.id} ⊘ 已放弃：${clip(g.abandonedReason ?? "(未记录理由)", 140)}`);
       continue;
     }
-    if (g.state === "blocked") {
+    if (g.state === "blocked" && !st.met) {
       out.push(`目标 ${g.id} ⏸ 被阻塞，需要操作者：${clip(g.blockedReason ?? "(未记录需要什么)", 140)}`);
       continue;
     }
-    const st = goalStates(snapshot, [g])[0];
-    if (!st) continue;
     if (st.met) {
       out.push(`目标 ${g.id} ✅ 由 ${st.matched.join(", ")} 达成`);
       continue;
@@ -1697,7 +1835,7 @@ export function describeApproach(a: GoalApproach): string {
 
 export function goalMatches(snapshot: TreeSnapshot, goal: SecGoal): SecFinding[] {
   const requireReproduced = goal.requireReproduced === true;
-  return snapshot.findings.filter((f) => goalSatisfiedBy(goal, f, requireReproduced));
+  return snapshot.findings.filter((f) => goalSatisfiedBy(goal, f, requireReproduced, snapshot));
 }
 
 export interface GoalState {
@@ -1741,6 +1879,53 @@ export function allGoalsSettled(states: readonly GoalState[]): boolean {
   return states.every((st) => st.met || st.goal.state === "abandoned");
 }
 
+/** A reached finding is a milestone; the audit is complete only when its declared scope is accounted for. */
+export function goalAuditReadiness(snapshot: TreeSnapshot): { complete: boolean; gaps: string[] } {
+  const loop = snapshot.loop;
+  if (!loop || !Array.isArray(loop.goals)) return { complete: true, gaps: [] };
+  const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
+  if (objectiveRequirements(loop.objective).publicReach) required.push("deployment", "baseline");
+  const coverage = loop.research?.coverage ?? [];
+  const gaps: string[] = [];
+  for (const axis of required) {
+    const item = coverage.find((entry) => entry.axis === axis);
+    const authMayBeExcluded = axis === "auth" && loop.goals.every((goal) =>
+      goal.authPath === undefined && goal.preAuth === undefined);
+    if (!item || (item.status !== "assessed" && !(authMayBeExcluded && item.status === "excluded"))) {
+      gaps.push(`${axis} 未评估`);
+    } else if (checkedCoverage(snapshot, [item]).length > 0) {
+      gaps.push(`${axis} 缺少可定位证据`);
+    }
+  }
+  for (const axis of required) {
+    const item = coverage.find((entry) => entry.axis === axis);
+    if (!item || item.status !== "assessed") continue;
+    const otherIds = new Set(coverage.filter((entry) => entry.axis !== axis).flatMap((entry) => entry.evidenceIds));
+    if (!item.evidenceIds.some((id) => !otherIds.has(id))) gaps.push(`${axis} 缺少独立证据`);
+  }
+  const entry = coverage.find((item) => item.axis === "entry");
+  if (entry?.status === "assessed" && !snapshot.surfaces.some((item) => item.kind === "entrypoint")) {
+    gaps.push("尚未列出入口攻击面");
+  }
+  const openSurfaces = snapshot.surfaces.filter((item) => item.status === "open" || item.status === "digging");
+  if (openSurfaces.length > 0) gaps.push(`${openSurfaces.length} 个攻击面仍待评估`);
+  const pendingThreads = (loop.research?.threads ?? []).filter((thread) => thread.status !== "closed");
+  if (pendingThreads.length > 0) gaps.push(`${pendingThreads.length} 条候选链仍未结案`);
+  return { complete: gaps.length === 0, gaps };
+}
+
+function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
+  if (lang === "zh") return gap;
+  const axis = /^(entry|auth|flow|sink|deployment|baseline) (未评估|缺少可定位证据|缺少独立证据)$/.exec(gap);
+  if (axis) return `${axis[1]} ${axis[2] === "未评估" ? "not assessed" : axis[2] === "缺少独立证据" ? "lacks distinct evidence" : "lacks located evidence"}`;
+  const surfaces = /^(\d+) 个攻击面仍待评估$/.exec(gap);
+  if (surfaces) return `${surfaces[1]} surface items remain open`;
+  const threads = /^(\d+) 条候选链仍未结案$/.exec(gap);
+  if (threads) return `${threads[1]} candidate chains remain unresolved`;
+  if (gap === "尚未列出入口攻击面") return "no entrypoint has been enumerated";
+  return gap;
+}
+
 /**
  * Is every goal either done, given up, or WAITING ON THE OPERATOR?
  *
@@ -1765,12 +1950,13 @@ export function blockedNeeds(states: readonly GoalState[]): string[] {
 
 
 /** A one-line tally for the summary and the report: `2/3 goals met, 1 abandoned`. */
-export function goalTally(states: readonly GoalState[]): string {
+export function goalTally(states: readonly GoalState[], language: ReportLanguage = "zh"): string {
   // ZERO GOALS IS NOT "0/0 REACHED" — it is a run that never declared what it was for, and saying "0/0"
   // makes that look like a complete tally of nothing.
-  if (states.length === 0) return "尚未声明目标";
+  if (states.length === 0) return language === "zh" ? "尚未声明目标" : "No goals declared";
   const met = states.filter((st) => st.met).length;
   const abandoned = states.filter((st) => !st.met && st.goal.state === "abandoned").length;
+  if (language === "en") return `${met}/${states.length} goals met` + (abandoned > 0 ? `, ${abandoned} abandoned` : "");
   return `${met}/${states.length} 目标达成` + (abandoned > 0 ? `，${abandoned} 个放弃` : "");
 }
 
@@ -1799,9 +1985,27 @@ export interface GoalInput {
   text: string;
   impact: string;
   preAuth?: boolean;
+  publicReach?: boolean;
+  authPath?: "direct" | "bypass" | "either";
   count?: number;
   /** Mentioning 复现 / PoC / 可复现 in the goal makes proof a requirement. */
   requireReproduced?: boolean;
+}
+
+/** Keep the operator's reachability requirements when a broad objective becomes findings-based goals. */
+export function objectiveRequirements(objective: string): { publicReach: boolean; authPath?: "direct" | "bypass" | "either"; needsRce: boolean } {
+  const publicReach = /公网|互联网可达|internet-facing|(?:exposed|reachable) (?:to|from) (?:the )?internet|publicly (?:reachable|accessible)|public-facing|public endpoint|external(?:ly)? reachable/i.test(objective);
+  const direct = /认证前|无认证|未认证|无需认证|pre.auth|unauthenticated|unauth/i.test(objective);
+  const bypass = /认证绕过|绕过认证|auth(?:entication)?[ -]?bypass/i.test(objective);
+  const needsRce = /\bRCE\b|代码执行|命令执行|code execution|remote command execution/i.test(objective);
+  return { publicReach, ...(direct || bypass ? { authPath: direct && bypass ? "either" : bypass ? "bypass" : "direct" } : {}), needsRce };
+}
+
+export function goalDeclarationNeeded(snapshot: TreeSnapshot): boolean {
+  const goals = snapshot.loop?.goals;
+  if (!Array.isArray(goals)) return false;
+  if (goals.length === 0) return true;
+  return objectiveRequirements(snapshot.loop!.objective).needsRce && !goals.some((goal) => goal.impact.startsWith("rce-"));
 }
 
 export interface ConstraintInput {
@@ -1830,6 +2034,10 @@ export function validateGoalInput(input: GoalInput, id: string): Result<GoalInpu
     errors.push(
       `impact must be one of ${FINDING_IMPACTS.join("|")} — it is what the goal is CHECKED against, so it cannot be free text`,
     );
+  }
+  if (input?.publicReach !== undefined && typeof input.publicReach !== "boolean") errors.push("publicReach must be boolean when supplied");
+  if (input?.authPath !== undefined && input.authPath !== "direct" && input.authPath !== "bypass" && input.authPath !== "either") {
+    errors.push("authPath must be direct, bypass or either");
   }
   // A PROCESS is not a goal: it can never be checked as done, which is the whole point of a goal.
   if (text.length > 0 && PROCESS_WORDS.test(text) && !RESULT_WORDS.test(text)) {
@@ -1905,6 +2113,10 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
   const validated = validateGoalInput(input, id);
   if (!validated.ok) return { ok: false, errors: validated.errors };
   const text = validated.value.text;
+  const requirements = objectiveRequirements(loop.objective);
+  const outcomeGoal = !requirements.needsRce || validated.value.impact.startsWith("rce-");
+  const authPath = outcomeGoal ? requirements.authPath ?? input.authPath : input.authPath;
+  const publicReach = outcomeGoal && (requirements.publicReach || input.publicReach === true);
   // A goal that asks for proof says so in its own words; that is the only signal available, and requiring a
   // probe unconditionally would make a goal unreachable in a project that forbids them.
   const requireReproduced =
@@ -1914,7 +2126,11 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
     at,
     text,
     impact: validated.value.impact,
-    ...(typeof input.preAuth === "boolean" ? { preAuth: input.preAuth } : {}),
+    ...(authPath === "direct" ? { preAuth: true }
+      : authPath === "either" || authPath === "bypass" ? {}
+        : typeof input.preAuth === "boolean" ? { preAuth: input.preAuth } : {}),
+    ...(publicReach ? { publicReach: true } : {}),
+    ...(authPath ? { authPath } : {}),
     count: typeof input.count === "number" && Number.isFinite(input.count) ? Math.max(1, Math.floor(input.count)) : 1,
     ...(requireReproduced ? { requireReproduced: true } : {}),
     state: "open",
@@ -2068,6 +2284,14 @@ export function renderSecGoalBrief(
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
+  const required = objectiveRequirements(objective);
+  if (required.needsRce && !declared.some((goal) => goal.impact.startsWith("rce-"))) {
+    lines.push("**原目标要求 RCE 结果：至少声明一条 RCE impact 目标。认证绕过只能作为链中的能力，不能单独替代终点。**");
+  }
+  if (required.publicReach || required.authPath) {
+    lines.push(`**原目标的路径条件**：${required.publicReach ? "公网入口必须有可定位证据；" : ""}${required.authPath ? `认证路径=${required.authPath}。` : ""}这些条件会自动附在结果目标上。`);
+  }
+  lines.push("");
   lines.push("这一轮**不分析代码**。这一轮决定「**什么算完**」——之后每一轮都朝这里走，跑完也按这个收尾。");
   // A REPEATED DECLARATION ROUND IS A DEADLOCK SOMEBODY SHOULD SEE. The loop cannot leave this phase until a
   // goal exists, so a model that keeps reading code instead of declaring burns rounds — and the plateau would
@@ -2088,10 +2312,12 @@ export function renderSecGoalBrief(
   lines.push("  - 攻击步骤、利用手段");
   lines.push("  - 结果验证步骤");
   lines.push("");
-  lines.push("一条目标要能被**记录在案的东西**判定为完成。在这个模式里，判据是发现的三个字段：");
+  lines.push("一条目标要能被**记录在案的东西**判定为完成。判据包括：");
   lines.push("  - `impact` —— 攻击者得到什么（`rce-arbitrary` / `auth-bypass` / `file-read` …）");
   lines.push("  - `preAuth` —— 从不认证的位置算起吗");
   lines.push("  - 没有 `assumptions`（[假设] 的跳不算）、没有 `blockers`（被门挡住的不算达成）");
+  lines.push("  - 若目标要求公网可达，需有可定位的入口到终点路径、部署可达性的观察记录和版本基线");
+  lines.push("  - 若目标允许认证绕过，需把认证前绕过发现与后续终点连接成一条链");
   lines.push("");
   lines.push("所以目标要写成**那个结果**，然后给出同口径的 impact：");
   lines.push("```");
@@ -2118,6 +2344,7 @@ export function renderSecGoalBrief(
   lines.push("```");
   lines.push("");
   lines.push("约束会进入**每一轮简报的顶部**，并且印在报告里 —— 声明的边界要能压过「再看一个入口」的冲动。");
+  lines.push("下一轮先登记与目标有关的入口、认证边界、数据流、危险操作；公网目标还需部署可达性和版本基线的证据。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
   lines.push("");
   if (declared.length > 0 || constraints.length > 0) {
     lines.push("--- 已声明 ---");
@@ -2154,13 +2381,15 @@ export function renderGoalBlock(snapshot: TreeSnapshot): string {
           : st.shortBy > 0 && g.count > 1
             ? ` —— 还差 ${st.shortBy} 条`
             : "";
-    lines.push(`  ${g.id} [${tag}]  ${g.impact}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
+    lines.push(`  ${g.id} [${tag}]  ${g.impact}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.publicReach ? " · 公网入口" : ""}${g.authPath ? ` · 路径 ${g.authPath}` : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
     lines.push(`      ${clip(g.text, 110)}`);
     // What would satisfy it, said at the point of use rather than in a rule the model read in round 1.
     if (!st.met && g.state === "open") {
       lines.push(
         `      达成条件：一条 finding 满足 impact=${g.impact}` +
           (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
+          (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
+          (g.authPath ? `、认证路径=${g.authPath}` : "") +
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
@@ -2209,6 +2438,11 @@ export function renderGoalBlock(snapshot: TreeSnapshot): string {
       }
     }
   }
+  if (states.length > 0) {
+    const audit = goalAuditReadiness(snapshot);
+    lines.push(`  审计范围：${audit.complete ? "已交代" : `待补 ${audit.gaps.join("；")}`}`);
+    lines.push("  目标命中是里程碑；已评估范围、未解线索和部署未知项仍须在报告中交代。");
+  }
   if (constraints.length > 0) {
     lines.push("");
     lines.push("--- 操作约束（最高优先级，压过下面一切「再看一个入口」的冲动）---");
@@ -2249,7 +2483,7 @@ export const COMBINE_MIN_FINDINGS = 2;
  * would be a worse answer.
  */
 export function shouldCombine(snapshot: TreeSnapshot): boolean {
-  if (snapshot.findings.length < COMBINE_MIN_FINDINGS) return false;
+  if (snapshot.findings.length === 0) return false;
   // COMBINE IS TRIGGERED BY WHAT LANDED, NOT BY HOW MANY TURNS PASSED.
   //
   // The old rule was "no combine in the last six rounds". That is a cadence, and a cadence is exactly what a
@@ -2271,6 +2505,9 @@ export function shouldCombine(snapshot: TreeSnapshot): boolean {
   }
   const fresh = snapshot.findings.length - findingsAtLastCombine;
   if (fresh < COMBINE_MIN_FINDINGS) {
+    if (Array.isArray(snapshot.loop?.goals) && snapshot.observations.some((observation) =>
+      observation.findingId && snapshot.findings.some((finding) => finding.id === observation.findingId) &&
+      (lastCombineAt === null || observation.round > lastCombineAt))) return true;
     // Nothing new to combine. A SWEEP keeps its old cadence (that is what the window was for); a goal run
     // simply does not combine this round.
     const isGoal = Array.isArray(snapshot.loop?.goals);
@@ -2366,6 +2603,14 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
     lines.push(`      ${clip(f.title, 120)}`);
     lines.push(`      能提供：${capabilityOf(f)}`);
     if (f.poc) lines.push(`      PoC 已有`);
+  }
+  const linked = snapshot.observations.filter((observation) => observation.findingId &&
+    snapshot.findings.some((finding) => finding.id === observation.findingId));
+  if (linked.length > 0) {
+    lines.push("", "--- 与发现相关的代码事实 ---");
+    for (const observation of linked.slice(-20)) {
+      lines.push(`  ${observation.id} → ${observation.findingId}: ${clip(observation.text, 160)}${observation.location ? ` @ ${observation.location.file}:${observation.location.line}` : ""}`);
+    }
   }
   lines.push("");
   lines.push("--- 怎么判断一条链 ---");
@@ -4344,6 +4589,8 @@ export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "dig
       r.direction ? `方向：${clip(r.direction, 120)}` : "",
       r.next ? `下一步：${clip(r.next, 120)}` : "",
       r.open.length > 0 ? `未解决 ${r.open.length} 条` : "",
+      (r.threads ?? []).filter((thread) => thread.status === "open").length > 0
+        ? `开放链 ${(r.threads ?? []).filter((thread) => thread.status === "open").length} 条` : "",
     ].filter(Boolean);
     if (bits.length > 0) out.push(`> ${bits.join(" · ")}`);
     return out;
@@ -4365,6 +4612,21 @@ export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "dig
     out.push("");
     out.push(`**未解决的问题**（${r.open.length}）：`);
     for (const q of r.open) out.push(`- ${q}`);
+  }
+  if ((r.threads?.length ?? 0) > 0) {
+    out.push("", "**候选链**：");
+    for (const thread of r.threads ?? []) {
+      out.push(`- ${thread.id} [${thread.status}${r.activeThread === thread.id ? " · 当前" : ""}] ${thread.hypothesis}`);
+      if (thread.evidenceIds.length > 0) out.push(`  已有证据：${thread.evidenceIds.join(", ")}`);
+      for (const hop of thread.hops ?? []) out.push(`  ${hop.from} → ${hop.to} [${hop.status}] ${hop.note}${hop.evidenceIds.length > 0 ? ` — ${hop.evidenceIds.join(", ")}` : ""}`);
+      if (thread.missing.length > 0) out.push(`  缺失：${thread.missing.join("；")}`);
+      if (thread.next && thread.status === "open") out.push(`  下一步：${thread.next}`);
+      if (thread.closure) out.push(`  处置：${thread.closure}`);
+    }
+  }
+  if ((r.coverage?.length ?? 0) > 0) {
+    out.push("", "**目标相关覆盖**：");
+    for (const item of r.coverage ?? []) out.push(`- ${item.axis} [${item.status}] ${item.note}${item.evidenceIds.length > 0 ? ` — ${item.evidenceIds.join(", ")}` : ""}`);
   }
   if (r.ruledOut.length > 0) {
     out.push("");
@@ -4427,7 +4689,8 @@ export function renderContinueBrief(
   const r = snapshot.loop?.research;
   const lines: string[] = [];
   const spent = r?.threadRound ?? 1;
-  lines.push(`[SEC ROUND ${round} — RESEARCH · CONTINUE: ${clip(r?.direction ?? "", 80)}]`);
+  const active = (r?.threads ?? []).find((thread) => thread.id === r?.activeThread && thread.status === "open");
+  lines.push(`[SEC ROUND ${round} — RESEARCH · CONTINUE: ${clip(active?.hypothesis ?? r?.direction ?? "", 80)}]`);
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
@@ -4435,7 +4698,13 @@ export function renderContinueBrief(
     `## 你还在这条线上（第 ${spent} 轮）`,
   );
   lines.push("");
-  if (r?.direction) lines.push(`**正在追**：${r.direction}`);
+  if (active) {
+    lines.push(`**正在追 ${active.id}**：${active.hypothesis}`);
+    if (active.evidenceIds.length > 0) lines.push(`**已钉住**：${active.evidenceIds.join(", ")}`);
+    for (const hop of active.hops ?? []) lines.push(`- ${hop.from} → ${hop.to} [${hop.status}] ${hop.note}${hop.evidenceIds.length > 0 ? `（${hop.evidenceIds.join(", ")}）` : ""}`);
+    if (active.missing.length > 0) lines.push(`**还缺的跳**：${active.missing.join("；")}`);
+    if (active.next) lines.push(`**下一步**：${active.next}`);
+  } else if (r?.direction) lines.push(`**正在追**：${r.direction}`);
   if (r?.why) lines.push(`**为什么值得追**：${r.why}`);
   lines.push("");
   lines.push("**这一轮继续它。不要换题。**");
@@ -4447,8 +4716,9 @@ export function renderContinueBrief(
     lines.push(`上一轮的实际结果：${clip(prior.detail, 300)}`);
     lines.push("");
   }
-  if (r?.next) {
-    lines.push(`**你自己定的下一步**：${r.next}`);
+  const continuationNext = active?.next ?? r?.next;
+  if (continuationNext) {
+    lines.push(`**你自己定的下一步**：${continuationNext}`);
     lines.push(
       "如果它已经做完了，先说清结果是什么，再定下一个 —— 但仍在**同一条线**上。",
     );
@@ -4475,6 +4745,7 @@ export function renderContinueBrief(
   );
   lines.push("");
   lines.push("这条线只有三种方式**结束**（都要写进 `sec_research`）：");
+  if (active) lines.push(`当前是 ${active.id}：改追另一条链前，在 threads 中把它设为 closed 或 parked 并写 closure。`);
   lines.push("");
   lines.push(
     "1. **成立了** —— `sec_finding` 补上物证，`sec_update` 去掉 `assumptions`，它变成「已证实」。",
@@ -4543,6 +4814,18 @@ export function renderResearchBrief(
   const memory = renderResearchMemory(snapshot, "full");
   lines.push(...memory);
   lines.push("");
+  const audit = goalAuditReadiness(snapshot);
+  if (!audit.complete) {
+    if (Array.isArray(snapshot.loop?.goals) && allGoalsSettled(goalStates(snapshot, snapshot.loop.goals))) {
+      lines.push("**目标已有命中记录。现在优先交代审计范围与未解线索，完成后运行才会结束。**");
+    }
+    if (!snapshot.surfaces.some((item) => item.kind === "entrypoint")) {
+      lines.push("**先建立入口清单**：查路由注册、服务监听与外部调用入口，把能定位的入口记为 `sec_surface`。无法证明的部署条件保持未知。");
+    }
+    lines.push(`**尚未交代的审计范围**：${audit.gaps.join("；")}`);
+    lines.push("用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。公网目标还要对齐版本基线。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
+    lines.push("");
+  }
 
   // ---- WHAT I ALREADY HOLD, WITH ITS COST OF BEING WRONG --------------------------------
   const counts = evidenceCounts(snapshot);
@@ -5187,7 +5470,8 @@ export function renderSecReport(
   lines.push(`- **${t.objective}**: \`${snapshot.objective || loop?.objective || "(none)"}\``);
   lines.push(`- **${t.generatedAt}**: ${at}`);
   if (loop) {
-    lines.push(`- **${t.run}**: sec · ${loop.status} · round ${loop.round}${loop.maxRounds > 0 ? `/${loop.maxRounds}` : ""}`);
+    const mode = Array.isArray(loop.goals) ? "goalsec" : "sec";
+    lines.push(`- **${t.run}**: ${mode} · ${loop.status} · round ${loop.round}${loop.maxRounds > 0 ? `/${loop.maxRounds}` : ""}`);
     const timing = loopTiming(loop, Date.parse(at) || Date.now());
     if (timing) lines.push(`- **${t.duration}**: ${formatDuration(timing.activeMs)}`);
     lines.push(`- **${t.stoppedBecause}**: ${loop.stopReason ?? loop.pausedReason ?? t.stillRunning}`);
@@ -5308,9 +5592,9 @@ export function renderSecReport(
   // answered at the top: did it get what it went for.
   if (Array.isArray(snapshot.loop?.goals)) {
     const states = goalStates(snapshot, snapshot.loop!.goals);
+    lines.push(t.goalsTitle(goalTally(states, lang)));
+    lines.push("");
     if (states.length > 0) {
-      lines.push(t.goalsTitle(goalTally(states)));
-      lines.push("");
       lines.push(t.goalsNote);
       lines.push("");
       for (const st of states) {
@@ -5318,7 +5602,9 @@ export function renderSecReport(
         if (st.met) {
           lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
         } else if (g.state === "abandoned") {
-          lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? "(no reason recorded)"));
+          lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? t.goalNoReason));
+        } else if (g.state === "blocked") {
+          lines.push(t.goalBlockedLine(g.id, g.text, g.blockedReason ?? t.goalNoReason));
         } else {
           lines.push(
             t.goalOpenLine(
@@ -5326,13 +5612,21 @@ export function renderSecReport(
               g.text,
               `impact=${g.impact}` +
                 (g.preAuth !== undefined ? `, preAuth=${g.preAuth}` : "") +
-                ", 无 assumptions, 无 blockers" +
-                (g.requireReproduced ? ", 已复现" : ""),
+                (lang === "zh" ? ", 无 assumptions, 无 blockers" : ", no assumptions or blockers") +
+                (g.requireReproduced ? (lang === "zh" ? ", 已复现" : ", reproduced") : ""),
             ),
           );
         }
       }
       lines.push("");
+      const audit = goalAuditReadiness(snapshot);
+      lines.push(lang === "zh"
+        ? `**审计范围状态**：${audit.complete ? "已评估所登记的范围" : "仍有未交代项目"}`
+        : `**Audit scope**: ${audit.complete ? "registered scope assessed" : "open scope gaps"}`);
+      if (!audit.complete) for (const gap of audit.gaps) lines.push(`- ${scopeGapForLanguage(gap, lang)}`);
+      lines.push(lang === "zh"
+        ? "该状态只覆盖已登记的攻击面与证据；未列入的代码和部署差异仍需单独说明。"
+        : "This status covers registered surfaces and evidence; unlisted code and deployment differences remain unknown.", "");
     }
     const constraints = snapshot.loop?.constraints ?? [];
     if (constraints.length > 0) {
@@ -5955,26 +6249,28 @@ export function writeSecReport(
   loop: AuditLoopState | null,
   opts: SecReportOptions = {},
 ): Result<string> {
-  const reportPath = opts.runDir
-    ? path.join(projectRoot, SEC_STATE_DIR_NAME, opts.runDir, SEC_REPORT_FILE)
-    : secReportPath(projectRoot);
+  const dir = opts.runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, opts.runDir);
+  if (dir === null) return { ok: false, errors: ["the report directory is outside the audit state directory"] };
+  const reportPath = path.join(dir, SEC_REPORT_FILE);
   try {
-    fs.mkdirSync(secStateDir(projectRoot), { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
+    const settings = loadSettings(projectRoot, opts.runDir).settings;
     const text = renderSecReport(snapshot, loop, {
       ...opts,
       // Read here rather than taken from the caller, for the same reason
       // `writeReport` does: a caller that forgets the language produces an English
       // report for a Chinese operator, and the setting looks broken.
-      language: opts.language ?? reportLanguageOf(projectRoot),
-      fenceLanguage: opts.fenceLanguage ?? fenceLanguageOf(projectRoot),
+      language: opts.language ?? settings.reportLanguage,
+      fenceLanguage: opts.fenceLanguage ?? settings.fenceLanguage,
       projectRoot,
       ...(opts.runDir && opts.runDir !== "." ? { runName: path.basename(opts.runDir) } : {}),
       coverageReport: opts.coverageReport ?? secCoverage(snapshot, projectRoot),
       // Read here for the same reason as the language: a caller that forgets them would print a depth
       // budget of 0/M and silently omit the `unproven` reason, making the report describe a judgement
       // the run did not make.
-      probesAllowed: opts.probesAllowed ?? allowCommandProbesOf(projectRoot),
-      pursuitBudget: opts.pursuitBudget ?? pursuitRoundsOf(projectRoot),
+      probesAllowed: (opts.probesAllowed ?? settings.allowCommandProbes) &&
+        (!Array.isArray(loop?.goals) || settings.goalVerificationMode === "local"),
+      pursuitBudget: opts.pursuitBudget ?? settings.pursuitRounds,
     });
     // Only the append-and-truncate pair this project uses everywhere: no rename,
     // no held fd, so a non-NTFS volume cannot fail the write.
@@ -6053,9 +6349,8 @@ export function secRoundBrief(
   // to know BEFORE it spends the round reading something it will never get to write down.
   const wrapUp = renderWrapUp(opts.loop ?? snapshot.loop);
 
-  // A GOAL RUN DECLARES BEFORE IT EXPLORES. `goals` present-and-empty is the declaration round; once a goal
-  // exists the run behaves exactly like a sweep, with the goals as its finish line.
-  if (Array.isArray(snapshot.loop?.goals) && snapshot.loop!.goals!.length === 0) {
+  // A GOAL RUN DECLARES BEFORE IT EXPLORES. An RCE objective stays in declaration until it has an RCE goal.
+  if (goalDeclarationNeeded(snapshot)) {
     return withWrapUp(renderSecGoalBrief(snapshot, objective, round, opts.loop ?? snapshot.loop), wrapUp);
   }
   // THE RECON PHASE IS COUNTED IN SECTIONS — see `reconSections`. The brief is told which round
@@ -6065,6 +6360,8 @@ export function secRoundBrief(
   // A GOAL RUN HAS NO RECON PHASE — see the same guard in `tickLoop`. Its understanding is recorded by the
   // model as its own first research note, not by a stage it was marched through.
   const autonomous = Array.isArray(snapshot.loop?.goals);
+  const scopeReview = autonomous && allGoalsSettled(goalStates(snapshot, snapshot.loop!.goals!)) &&
+    !goalAuditReadiness(snapshot).complete;
   const reconRounds = opts.reconRounds ?? 1;
   if (!autonomous && !reconPhaseOver(snapshot, reconRounds)) {
     return withWrapUp(renderSecReconBrief(snapshot, objective, round, reconSections(snapshot) + 1, reconRounds), wrapUp);
@@ -6073,7 +6370,7 @@ export function secRoundBrief(
   // objective, and finishing it is what converts a lead into a result — so it is deepened before
   // the next item on the plan. Two things bound it: the per-finding budget, and the RUN's share
   // (`pursuitAllowed`, see `depthAllowed`) so the sweep cannot be starved.
-  const pursuitTarget = nextPursuit(snapshot, opts.pursuitBudget ?? 0, opts.probesAllowed === true);
+  const pursuitTarget = scopeReview ? null : nextPursuit(snapshot, opts.pursuitBudget ?? 0, opts.probesAllowed === true);
   const depthBlocked = pursuitTarget !== null && opts.pursuitAllowed === false;
   // FULL AXES ONCE, DIGEST AFTER — decided HERE rather than threaded from the loop, because this function
   // already looks the target up and the caller should not have to know how the brief is laid out. An
@@ -6091,7 +6388,7 @@ export function secRoundBrief(
   // A COMBINE ROUND SITS BETWEEN DEPTH AND THE WORK LIST: a gate to open outranks it (that is a
   // specific finding one hop from the objective), and the plan sits below it (a pair that reaches
   // further is worth more than the next item's turn).
-  if (shouldCombine(snapshot)) return withWrapUp(renderSecCombineBrief(snapshot, objective, round), wrapUp);
+  if (!scopeReview && shouldCombine(snapshot)) return withWrapUp(renderSecCombineBrief(snapshot, objective, round), wrapUp);
   // THE ENUMERATION PHASE, in the SAME position the loop puts it: AFTER depth and AFTER combine.
   //
   // `surfaceSections` counted against `surfaceRounds`, and two sides one rule — a round labelled `surface`
@@ -6115,7 +6412,8 @@ export function secRoundBrief(
     // fresh assignment. That distinction is what makes depth possible: a fresh brief every round invites the
     // model to treat an inconclusive attempt as a finished line and pick something easier.
     const threadRound = snapshot.loop?.research?.threadRound ?? 0;
-    if (threadRound >= 2) {
+    if (threadRound >= 2 || (snapshot.loop?.research?.threads ?? []).some((thread) =>
+      thread.id === snapshot.loop?.research?.activeThread && thread.status === "open")) {
       return withWrapUp(renderContinueBrief(snapshot, objective, round, opts), wrapUp);
     }
     return withWrapUp(renderResearchBrief(snapshot, objective, round, opts), wrapUp);

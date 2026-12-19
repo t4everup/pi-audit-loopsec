@@ -88,6 +88,7 @@ import {
   TREE_LOG_NAME,
   appendEvent,
   appendSecEvent,
+  appendSecEventIn,
   load,
   RUNS_DIR_NAME,
   type RunInfo,
@@ -143,6 +144,8 @@ import {
   objectiveHits,
   allGoalsBlockedOrSettled,
   allGoalsSettled,
+  goalAuditReadiness,
+  goalDeclarationNeeded,
   blockedNeeds,
   goalStates,
   goalTally,
@@ -412,6 +415,7 @@ export function contractMet(snapshot: TreeSnapshot, contract: CompletionContract
 export interface StartLoopOptions {
   kind: AuditLoopKind;
   objective: string;
+  runDir?: string;
   contract?: CompletionContract | null;
   maxRounds?: number;
   plateauWindow?: number;
@@ -544,15 +548,16 @@ export function startLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Sta
     pausedAt: null,
     endedAt: null,
   };
-  if (!appendLoopEvent(projectRoot, opts.kind, { type: "loop_updated", at, loop })) {
+  if (!writeLoop(projectRoot, loop, at, opts.runDir)) {
     return { ok: false, errors: ["the loop state could not be written — nothing changed"] };
   }
   return { ok: true, errors: [], loop };
 }
 
 /** Write an updated loop state (latest wins). `null` clears it. */
-export function writeLoop(projectRoot: string, loop: AuditLoopState, at = nowIso()): boolean {
+export function writeLoop(projectRoot: string, loop: AuditLoopState, at = nowIso(), runDir?: string): boolean {
   const next = { ...loop, updatedAt: at };
+  if (runDir !== undefined) return appendSecEventIn(projectRoot, runDir, { type: "loop_updated", at, loop: next });
   return appendLoopEvent(projectRoot, loop.kind, { type: "loop_updated", at, loop: next });
 }
 
@@ -860,7 +865,9 @@ export function pickNextRun(projectRoot: string): RunInfo | null {
   return [...candidates].sort((a, b) => {
     const ta = Date.parse(a.updatedAt ?? "") || 0;
     const tb = Date.parse(b.updatedAt ?? "") || 0;
-    return ta - tb || a.run.localeCompare(b.run);
+    // Millisecond timestamps can tie when two fast rounds settle together. In that case the run
+    // with fewer completed rounds goes first, so name order cannot hand one run consecutive turns.
+    return ta - tb || (a.round ?? 0) - (b.round ?? 0) || a.run.localeCompare(b.run);
   })[0]!;
 }
 
@@ -1071,7 +1078,7 @@ function noLoopKind(snapshot: TreeSnapshot, kindHint?: AuditLoopKind): AuditLoop
   return kindHint ?? snapshot.loop?.kind ?? "sec";
 }
 
-export function pauseLoop(projectRoot: string, snapshot: TreeSnapshot, reason: string, at = nowIso(), kindHint?: AuditLoopKind): LoopControlResult {
+export function pauseLoop(projectRoot: string, snapshot: TreeSnapshot, reason: string, at = nowIso(), kindHint?: AuditLoopKind, runDir?: string): LoopControlResult {
   const loop = snapshot.loop;
   if (!loop) return { ok: false, errors: noLoopErrors(projectRoot, noLoopKind(snapshot, kindHint)) };
   if (loop.status !== "running") {
@@ -1098,7 +1105,6 @@ export function pauseLoop(projectRoot: string, snapshot: TreeSnapshot, reason: s
   // `readTurnClaim` — and a pause is the operator overriding the loop, so abandoning the in-flight round
   // is the expected cost. The message says so rather than discarding it quietly.
   const abandoned = loop.awaitingRound;
-  releaseTurnClaim(projectRoot);
   const next: AuditLoopState = {
     ...loop,
     status: "paused",
@@ -1106,7 +1112,8 @@ export function pauseLoop(projectRoot: string, snapshot: TreeSnapshot, reason: s
     pausedReason: reason,
     pausedAt: at,
   };
-  if (!writeLoop(projectRoot, next, at)) return { ok: false, errors: ["the loop state could not be written"] };
+  if (!writeLoop(projectRoot, next, at, runDir)) return { ok: false, errors: ["the loop state could not be written"] };
+  releaseTurnClaim(projectRoot, runDir);
   return {
     ok: true,
     errors: [],
@@ -1129,6 +1136,7 @@ export function pauseAfterRounds(
   rounds: number,
   at = nowIso(),
   kindHint?: AuditLoopKind,
+  runDir?: string,
 ): LoopControlResult {
   const loop = snapshot.loop;
   if (!loop) return { ok: false, errors: noLoopErrors(projectRoot, noLoopKind(snapshot, kindHint)) };
@@ -1146,7 +1154,7 @@ export function pauseAfterRounds(
   }
   const until = loop.round + rounds;
   const next: AuditLoopState = { ...loop, pauseAfterRound: until };
-  if (!writeLoop(projectRoot, next, at)) return { ok: false, errors: ["the loop state could not be written"] };
+  if (!writeLoop(projectRoot, next, at, runDir)) return { ok: false, errors: ["the loop state could not be written"] };
   return {
     ok: true,
     errors: [],
@@ -1164,12 +1172,13 @@ export function resumeLoop(
   optsIn: { maxRounds?: number; forRounds?: number } = {},
   at = nowIso(),
   kindHint?: AuditLoopKind,
+  runDir?: string,
 ): LoopControlResult {
   // A null options object is not a crash (see startDeepRun).
   const opts = optsIn ?? {};
   const loop = snapshot.loop;
   if (!loop) return { ok: false, errors: noLoopErrors(projectRoot, noLoopKind(snapshot, kindHint)) };
-  if (loop.status === "complete") return { ok: false, errors: ["this run already met its contract — start a new one instead of resuming"] };
+  if (loop.status === "complete") return { ok: false, errors: ["this run is already complete. Start a new run to continue."] };
   if (loop.status === "running") {
     return { ok: false, errors: [`the /${loopCommandName(loop.kind)} audit is already RUNNING at round ${loop.round} — nothing to resume.`] };
   }
@@ -1236,7 +1245,7 @@ export function resumeLoop(
       ? { pauseAfterRound: loop.round + opts.forRounds }
       : {}),
   };
-  if (!writeLoop(projectRoot, next, at)) return { ok: false, errors: ["the loop state could not be written"] };
+  if (!writeLoop(projectRoot, next, at, runDir)) return { ok: false, errors: ["the loop state could not be written"] };
   return {
     ok: true,
     errors: [],
@@ -1274,7 +1283,7 @@ export function parkOnSendFailure(projectRoot: string, reason: string, at = nowI
   return appendLoopEvent(projectRoot, loop.kind, { type: "loop_updated", at, loop: { ...loop, status: "paused", awaitingRound: null, pausedReason: reason, updatedAt: at } });
 }
 
-export function stopLoop(projectRoot: string, snapshot: TreeSnapshot, reason: string, at = nowIso(), kindHint?: AuditLoopKind): LoopControlResult {
+export function stopLoop(projectRoot: string, snapshot: TreeSnapshot, reason: string, at = nowIso(), kindHint?: AuditLoopKind, runDir?: string): LoopControlResult {
   const loop = snapshot.loop;
   if (!loop) return { ok: false, errors: noLoopErrors(projectRoot, noLoopKind(snapshot, kindHint)) };
   if (loop.status === "stopped" || loop.status === "complete") return { ok: false, errors: [`the /${loopCommandName(loop.kind)} audit is already ${loop.status}`] };
@@ -1283,9 +1292,9 @@ export function stopLoop(projectRoot: string, snapshot: TreeSnapshot, reason: st
   // A STOPPED RUN HAS NO ROUND IN FLIGHT, so its turn claim is stale by definition. Releasing it here is
   // what makes `stop`/`cancel` an escape hatch: without it, an abandoned turn left a claim that `use`
   // refuses to overrule, and the project could not be pointed at another run at all.
-  releaseTurnClaim(projectRoot);
   const next: AuditLoopState = { ...loop, status: "stopped", stopReason: reason, awaitingRound: null, endedAt: at };
-  if (!writeLoop(projectRoot, next, at)) return { ok: false, errors: ["the loop state could not be written"] };
+  if (!writeLoop(projectRoot, next, at, runDir)) return { ok: false, errors: ["the loop state could not be written"] };
+  releaseTurnClaim(projectRoot, runDir);
   return { ok: true, errors: [], loop: next, message: `Stopped at round ${loop.round} after ${formatDuration(loopTiming(next)?.activeMs ?? 0)}: ${reason}` };
 }
 
@@ -1580,8 +1589,8 @@ function judgeRound(snapshot: TreeSnapshot, record: RoundRecord): RoundOutcome {
     //     would punish exactly the behaviour the round exists for.
     //   * a finding, a surface item or an observation landed (the signals every other kind uses).
     //
-    // Bounded on purpose: the memory is capped (12 open / 24 cognition lines / 40 dead ends) and it REPLACES
-    // rather than accumulates, so this cannot be farmed the way an append-only counter could be.
+    // This is a soft liveness signal. Completion is checked separately against goal evidence and registered
+    // scope; editing research prose alone cannot make a goal or the scope complete.
     const added = snapshot.findings.length - (record.findingCountAtStart ?? 0);
     const surfacesAdded = snapshot.surfaces.length - (record.surfaceCountAtStart ?? 0);
     const observed =
@@ -2241,7 +2250,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   // run before it said what it was for.
   if (Array.isArray(current.goals)) {
     const states = goalStates(snapshot, current.goals);
-    if (allGoalsSettled(states)) {
+    if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
+        (states.every((st) => !st.met) || goalAuditReadiness(snapshot).complete)) {
       const met = states.filter((st) => st.met);
       const abandoned = states.filter((st) => !st.met);
       const done: AuditLoopState = {
@@ -2250,7 +2260,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         endedAt: at,
         awaitingRound: null,
         stopReason:
-          `goal reached — ${goalTally(states)}` +
+          `${abandoned.length > 0 ? "goals settled" : "goal reached"} — ${goalTally(states)}` +
           (met.length > 0 ? `: ${met.map((st) => `${st.goal.id} ← ${st.matched.join(", ")}`).join("; ")}` : "") +
           (abandoned.length > 0 ? `; abandoned: ${abandoned.map((st) => st.goal.id).join(", ")}` : ""),
       };
@@ -2353,6 +2363,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       ? goalStates(snapshot, current.goals)
       : [];
     const unmet = goalStatesNow.filter((st) => !st.met && st.goal.state !== "abandoned");
+    const scopeGaps = goalAuditReadiness(snapshot).gaps;
     const approaches = unmet
       .map((st) => ({ goal: st.goal, close: closestToGoal(snapshot, st.goal) }))
       .filter((x): x is { goal: SecGoal; close: GoalApproach } => x.close !== null);
@@ -2385,12 +2396,15 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         endedAt: at,
         stopReason:
         `plateau — ${current.stallRounds} consecutive round(s) produced no verdict and no new evidence ` +
-        `(window ${current.plateauWindow}); the well looks dry` +
+        `(window ${current.plateauWindow})` +
           // A goal run stopped by the plateau FAILED to reach its goals. Saying so is the difference
           // between "an audit that finished" and "an audit that ran out of road".
           (Array.isArray(current.goals)
             ? current.goals.length > 0
-              ? ` — ${goalTally(goalStatesNow)}, the rest were not reached` +
+              ? ` — ${goalTally(goalStatesNow)}` +
+                (unmet.length === 0 && scopeGaps.length > 0
+                  ? `；目标已命中，审计范围仍有未交代项目：${scopeGaps.join("；")}`
+                  : unmet.length > 0 ? "；其余目标未达成" : "") +
                 // NAME them. "0/1 目标达成" tells the operator a count; the id and the goal text tell them
                 // what to re-scope, and they are the thing a following run would be told to pick up.
                 (unmet.length > 0
@@ -2533,7 +2547,11 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // A GRANTED BUDGET IS PART OF THE DECISION, not a footnote: `nextPursuit` filters on the budget, so a
     // finding the model escalated for has to be measured against its OWN effective budget.
     const budgetFor = (f: { pursuitBonus?: number }): number => pursuitBudget + (f.pursuitBonus ?? 0);
-    const probesAllowed = loadSettings(projectRoot).settings.allowCommandProbes;
+    const probeSettings = loadSettings(projectRoot).settings;
+    const probesAllowed = probeSettings.allowCommandProbes &&
+      (!Array.isArray(snapshot.loop?.goals) || probeSettings.goalVerificationMode === "local");
+    const scopeReview = Array.isArray(snapshot.loop?.goals) &&
+      allGoalsSettled(goalStates(snapshot, snapshot.loop.goals)) && !goalAuditReadiness(snapshot).complete;
     // THE GLOBAL DEPTH GUARD. The per-finding budget bounds ONE finding; this bounds the run — see
     // `depthAllowed`. When it blocks, the finding keeps its remaining budget and is picked again
     // after the sweep has caught up, so this is "not yet", never "no".
@@ -2542,7 +2560,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const targetGranted = snapshot.findings.some((f) => (f.pursuitBonus ?? 0) > 0 && !f.pursuitClosed);
     const pursuitAllowed = depthAllowed(snapshot, targetGranted);
     const pursuitTarget =
-      reconPhaseOver(snapshot, reconRounds) && pursuitAllowed
+      reconPhaseOver(snapshot, reconRounds) && pursuitAllowed && !scopeReview
         ? nextPursuit(snapshot, Math.max(...[pursuitBudget, ...snapshot.findings.map((f) => budgetFor(f))]), probesAllowed)
         : null;
     // THE RECON PHASE OUTRANKS AN ITEM, and the two must agree: `secRoundBrief` uses the same
@@ -2555,8 +2573,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // further is worth more than another item, and less than finishing the gate you are already inside.
     // THE DECLARATION ROUND COMES FIRST — before recon, because the recon should know what it is for.
     // Same predicate as the brief (`goals` present and empty), so the label and the brief cannot disagree.
-    const declaringGoals = Array.isArray(snapshot.loop?.goals) && snapshot.loop!.goals!.length === 0;
-    const combineDue = !inReconPhase && !pursuitTarget && shouldCombine(snapshot);
+    const declaringGoals = goalDeclarationNeeded(snapshot);
+    const combineDue = !scopeReview && !inReconPhase && !pursuitTarget && shouldCombine(snapshot);
     // ---- WHAT KIND OF ROUND IS NEXT ---------------------------------------------------------
     //
     // A /goalsec run is a RESEARCHER, not a pipeline. Its default round is `research`: the model reads its

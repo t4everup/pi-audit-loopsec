@@ -115,6 +115,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
               "Can an UNAUTHENTICATED request reach it? Omit when you have not determined it — the report prints that as 'not assessed' and does NOT count it as pre-auth.",
           }),
         ),
+        publicReach: Type.Optional(Type.Boolean({ description: "Has an externally reachable entry been established from source or deployment evidence? Omit when unknown." })),
+        authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass")], { description: "How an unauthenticated attacker reaches the sink." })),
         reasoning: Type.Optional(Type.String({ description: "How it is reached and why it matters." })),
         poc: Type.Optional(Type.String({ description: "A copy-pasteable request, when there is one." })),
         surfaceId: Type.Optional(
@@ -177,6 +179,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
           ...(params.evidence ? { evidence: params.evidence } : {}),
           ...(params.severity ? { severity: params.severity as Severity } : {}),
           ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
+          ...(typeof params.publicReach === "boolean" ? { publicReach: params.publicReach } : {}),
+          ...(params.authPath ? { authPath: params.authPath } : {}),
           ...(params.reasoning ? { reasoning: params.reasoning } : {}),
           ...(params.poc ? { poc: params.poc } : {}),
           ...(params.surfaceId ? { surfaceId: params.surfaceId } : {}),
@@ -514,6 +518,11 @@ export function registerSecTools(pi: ExtensionAPI): void {
             description: "Omit to keep what is there. Tri-state, so 'not assessed' stays 'not assessed'.",
           }),
         ),
+        publicReach: Type.Optional(Type.Boolean({ description: "Correct external reachability after checking the entry and deployment evidence." })),
+        authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass")])),
+        impact: Type.Optional(Type.String({ description: "Correct the outcome label when further evidence changes it." })),
+        chainOf: Type.Optional(Type.Array(Type.String(), { description: "Finding ids forming this combined chain." })),
+        path: Type.Optional(Type.Array(Type.Object({ detail: Type.String(), file: Type.Optional(Type.String()), line: Type.Optional(Type.Number()) }), { description: "Replace the located entry-to-sink path." })),
         file: Type.Optional(Type.String()),
         line: Type.Optional(Type.Number()),
         evidence: Type.Optional(Type.String()),
@@ -583,6 +592,12 @@ export function registerSecTools(pi: ExtensionAPI): void {
         const patch: SecFindingPatch = {};
         if (params.title) patch.title = params.title;
         if (params.category) patch.category = params.category;
+        if (typeof params.preAuth === "boolean") patch.preAuth = params.preAuth;
+        if (typeof params.publicReach === "boolean") patch.publicReach = params.publicReach;
+        if (params.authPath) patch.authPath = params.authPath;
+        if (params.impact) patch.impact = params.impact;
+        if (Array.isArray(params.chainOf)) patch.chainOf = params.chainOf;
+        if (Array.isArray(params.path)) patch.path = params.path;
         if (params.severity) patch.severity = params.severity as Severity;
         if (typeof params.preAuth === "boolean") patch.preAuth = params.preAuth;
         if (params.file) patch.location = { file: params.file, line: typeof params.line === "number" ? params.line : 1 };
@@ -624,7 +639,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
       name: "sec_verify",
       label: "Run the claim and record what came back",
       description:
-        "Run ONE command against a recorded finding and store exactly what it produced — the command line, its exit code, its output, and whether it matched the expectation you stated. This is the only tool in this mode that touches anything outside the source tree, so it is OFF unless the project enables allowCommandProbes. A confirmed run is what turns a static claim into a REPRODUCED finding, and the report separates the two.",
+        "Run one command against a recorded finding and record its exit code, output, and whether it matched the stated expectation. /goalsec uses static verification by default; the operator can set goalVerificationMode=local to enable this tool when allowCommandProbes=true.",
       promptSnippet: "sec_verify — run it and record what actually came back",
       promptGuidelines: [
         "State `expect` BEFORE you run: what do you predict this shows? It is required, and the verdict is computed from it — not from your reading of the output.",
@@ -895,11 +910,13 @@ pi.registerTool(
     name: "sec_research",
     label: "Read or update the research memory",
     description:
-      "THE MEMORY THAT MAKES THE NEXT ROUND A CONTINUATION. Call with no arguments to read what the run already knows and where it was heading. Call with `update` to record where you got to: `direction` (what you are researching now), `why` (why THIS is the most valuable thing — the justification a later round can argue with), `next` (the concrete next action, small enough for one round), `open` (questions still unanswered; REPLACES the list), `model` (project cognition: architecture, auth scheme, key data flows, trust boundaries; REPLACES the list), `ruledOut` (ideas you disproved, with the reason; APPENDS). At the end of a research round you MUST update it — a round that records nothing leaves the next one starting from zero.",
+      "THE MEMORY THAT MAKES THE NEXT ROUND A CONTINUATION. Read it without arguments. Update direction, why, next, open questions, project model, goal coverage and candidate chains. Coverage and threads UPSERT by axis or ID; assessed axes cite recorded evidence, and active chains require an explicit disposition before switching. Ruled-out ideas APPEND. Update it at the end of a research round.",
     promptSnippet: "sec_research — read or update the run's research memory",
     promptGuidelines: [
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
       "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
+      "For /goalsec, maintain `coverage` for entry/auth/flow/sink, plus deployment and baseline when public reachability matters. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
+      "Maintain `threads` as candidate chains: evidence IDs, missing hops, next step, and a closure or parking reason. Set `activeThread` to the open line you are pursuing.",
       "STAYING ON A LINE: keep `direction` unchanged and update `next`/`open`. An attempt that came back inconclusive refutes ONE hypothesis, not the line.",
       "LEAVING A LINE: change `direction` AND pass `closedThread` saying why it is finished. Only three things finish a line — it holds, it is refuted at the last hop, or it needs something only the operator can give.",
       "`ruledOut` appends — use it for a dead end that is not a finding and not a surface clearance (\"the whole plugin subsystem is disabled in this build\").",
@@ -951,6 +968,29 @@ pi.registerTool(
                   "WHEN YOU CHANGE `direction`: why the line you are leaving is finished. \"执行了但没发现\" is not finished — say what the last hop proves, or that it needs something only the operator can give. Without this the change is recorded as a line abandoned at its hardest point, and the report says so.",
               }),
             ),
+            coverage: Type.Optional(Type.Array(Type.Object({
+              axis: Type.Union([Type.Literal("entry"), Type.Literal("auth"), Type.Literal("flow"), Type.Literal("sink"), Type.Literal("deployment"), Type.Literal("baseline")]),
+              status: Type.Union([Type.Literal("open"), Type.Literal("assessed"), Type.Literal("excluded"), Type.Literal("blocked")]),
+              evidenceIds: Type.Array(Type.String()),
+              note: Type.String(),
+            }), { description: "UPSERT coverage by axis. Each assessed axis needs its own recorded O-, F-, or examined S- evidence ID." })),
+            threads: Type.Optional(Type.Array(Type.Object({
+              id: Type.String({ description: "Stable T-number, e.g. T-0001." }),
+              hypothesis: Type.String(),
+              status: Type.Union([Type.Literal("open"), Type.Literal("parked"), Type.Literal("closed")]),
+              evidenceIds: Type.Array(Type.String()),
+              hops: Type.Optional(Type.Array(Type.Object({
+                from: Type.String({ description: "Capability or component producing a value." }),
+                to: Type.String({ description: "Capability or component consuming it." }),
+                status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
+                evidenceIds: Type.Array(Type.String()),
+                note: Type.String({ description: "How the output reaches the input, or why the edge fails." }),
+              }), { description: "Directed transitions. Supported/refuted edges cite recorded evidence IDs." })),
+              missing: Type.Array(Type.String()),
+              next: Type.Optional(Type.String()),
+              closure: Type.Optional(Type.String()),
+            }), { description: "UPSERT candidate chains by ID. Park or close an active line with a reason before leaving it." })),
+            activeThread: Type.Optional(Type.String({ description: "ID of the currently open candidate chain; empty string clears it." })),
           },
           { description: "The parts of the memory to update. Anything omitted keeps its previous value." },
         ),
@@ -1016,7 +1056,7 @@ pi.registerTool(
         name: "sec_goal",
         label: "Declare, block or abandon a goal",
         description:
-          "Declare ONE goal for a /goalsec run, or abandon one with a reason. A goal is a FINAL VERIFIABLE RESULT — not reconnaissance, not analysis, not an attack step, not a verification step: none of those can be checked as done. It is met MECHANICALLY by a finding with the same `impact`, from the same auth position, with no `assumptions` and no `blockers`; you cannot seal it by asserting it. Pass `abandon` + `reason` to give one up — that is recorded as an outcome, not deleted.",
+          "Declare ONE outcome goal for a /goalsec run, or abandon one with a reason. Public reachability and auth-path conditions named by the operator are retained on RCE goals. Matching requires the impact, the relevant path evidence, and no unresolved assumptions or blockers. Goal matching is a milestone; the run also accounts for its registered audit scope before completion.",
         promptSnippet: "sec_goal — what counts as done",
         promptGuidelines: [
           "A goal is the RESULT, not the process. '找到一条从无认证入口到命令执行的完整链' is a goal; '侦察入口' is not.",
@@ -1040,6 +1080,8 @@ pi.registerTool(
           preAuth: Type.Optional(
             Type.Boolean({ description: "Must the finding be reachable without authentication? Omit to accept either." }),
           ),
+          publicReach: Type.Optional(Type.Boolean({ description: "Require a located, externally reachable entry. The objective also supplies this automatically when it says 公网可达." })),
+          authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass"), Type.Literal("either")], { description: "Direct unauthenticated path, bypass chain, or either. Inferred from the operator objective when stated." })),
           count: Type.Optional(Type.Number({ description: "How many findings must match. Default 1." })),
           requireReproduced: Type.Optional(
             Type.Boolean({
@@ -1099,6 +1141,8 @@ pi.registerTool(
             text: params.text ?? "",
             impact: params.impact ?? "",
             ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
+            ...(typeof params.publicReach === "boolean" ? { publicReach: params.publicReach } : {}),
+            ...(params.authPath ? { authPath: params.authPath } : {}),
             ...(typeof params.count === "number" ? { count: params.count } : {}),
             ...(typeof params.requireReproduced === "boolean" ? { requireReproduced: params.requireReproduced } : {}),
           });
@@ -1112,6 +1156,8 @@ pi.registerTool(
               `Declared ${g.id}: ${g.text}`,
               `  达成条件：impact=${g.impact}` +
                 (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
+                (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
+                (g.authPath ? `、认证路径=${g.authPath}` : "") +
                 "、无 assumptions、无 blockers" +
                 (g.requireReproduced ? "、且已复现" : ""),
               `  现在：${goalTally(states)}`,
