@@ -2,7 +2,7 @@
 import * as path from "node:path";
 import type { HopVerification, PathPoint, SourceFile } from "./pathVerifier.js";
 import type { VerificationAdapter } from "./structuredAdapters.js";
-import { hasEffectRule, matchEffect } from "./terminalEffects.js";
+import { hasEffectRule, hasPriorExit, matchEffect } from "./terminalEffects.js";
 
 type Language = "kotlin" | "ruby" | "rust";
 interface Scope { name: string; params: string[]; start: number; end: number; kind: "function" | "route" }
@@ -165,7 +165,8 @@ function terminal(source: SourceFile, point: PathPoint, impact: string, received
     source.codeLines.slice(Math.max(0, scope.start - 5), scope.start).join("\n"))) return UNKNOWN("终点方法有未核实的权限注解");
   if (hasEffectRule(impact)) {
     const effect = matchEffect(source, point, impact, received);
-    return effect && unguarded(source, scope, point, effect.at)
+    return effect && unguarded(source, scope, point, effect.at) &&
+      !hasPriorExit(source, scope.start, point, effect.at)
       ? { status: "supported", reason: effect.reason } : UNKNOWN(`未确认 ${received} 进入 ${impact} 的 ${language} 实际操作`);
   }
   const code = source.codeLines[point.line - 1] ?? "";
@@ -197,17 +198,22 @@ function axumModuleRoute(root: string, source: SourceFile, target: SourceFile,
   const raw = source.lines[from.line - 1] ?? "";
   const code = source.codeLines[from.line - 1] ?? "";
   if (!/^\s*\.route\s*\(/.test(code)) return undefined;
-  const route = /^\s*\.route\s*\(\s*"\/[^"\n]*"\s*,\s*(?:get|post|put|patch|delete)\s*\(\s*([A-Za-z_]\w*)::([A-Za-z_]\w*)\s*\)\s*\)\s*,?\s*$/.exec(raw);
+  const route = /^\s*\.route\s*\(\s*"\/[^"\n]*"\s*,\s*(get|post|put|patch|delete)\s*\(\s*([A-Za-z_]\w*)::([A-Za-z_]\w*)\s*\)\s*\)\s*,?\s*$/.exec(raw);
   if (!route || !/^\s*\.route\s*\(/.test(code) || !NAME.test(carrier)) return UNKNOWN("Axum 路由形态或载体不可绑定");
-  const module = route[1]!;
-  const handler = route[2]!;
+  const verb = route[1]!;
+  const module = route[2]!;
+  const handler = route[3]!;
   if (path.resolve(root, to.file) !== path.resolve(root, path.dirname(from.file), `${module}.rs`) ||
       source.codeLines.filter((line) => new RegExp(String.raw`^\s*mod\s+${exact(module)}\s*;\s*$`).test(line)).length !== 1) {
     return UNKNOWN("Axum 处理函数缺少唯一的本地模块声明");
   }
   const prior = source.codeLines.slice(Math.max(0, from.line - 45), from.line - 1);
   const router = prior.findLastIndex((line) => /\blet\s+[A-Za-z_]\w*\s*=\s*Router::new\s*\(\s*\)/.test(line));
-  if (router < 0 || !source.codeLines.some((line) => /^\s*use\s+axum::\s*\{/.test(line)) ||
+  const importAt = source.codeLines.findIndex((line) => /^\s*use\s+axum::\s*\{/.test(line));
+  const imported = importAt < 0 ? "" : source.lines.slice(importAt, importAt + 8).join("\n");
+  const verbImported = new RegExp(`routing\\s*::\\s*(?:\\{[^}]*\\b${verb}\\b|${verb}\\b)`).test(imported);
+  if (router < 0 || !verbImported || !/\bRouter\b/.test(imported) ||
+      source.codeLines.some((line) => new RegExp(`^\\s*(?:fn|let|const)\\s+${exact(verb)}\\b`).test(line)) ||
       prior.slice(router + 1).some((line) => line.trim() && !/^\s*\.route\s*\(/.test(line))) {
     return UNKNOWN("Axum 路由链或前置层无法排除额外包装");
   }
@@ -229,7 +235,8 @@ function axumModuleRoute(root: string, source: SourceFile, target: SourceFile,
     body.push(line);
   }
   const use = new RegExp(String.raw`${exact(carrier)}\.[A-Za-z_]\w*`).exec(body.join("\n"));
-  if (depth !== 0 || !use || GUARD.test(body.join("\n").slice(0, use.index))) {
+  if (depth !== 0 || !use || GUARD.test(body.join("\n").slice(0, use.index)) ||
+      /(?:^|[;{}\n])\s*(?:return|break|continue)\b/.test(body.join("\n").slice(0, use.index))) {
     return UNKNOWN("Form 参数在处理函数中的直接使用或守卫无法确认");
   }
   return { status: "supported", reason: `Axum 路由经 mod ${module} 绑定 ${handler}；Form 参数 ${carrier} 在函数体直接使用`, received: carrier };

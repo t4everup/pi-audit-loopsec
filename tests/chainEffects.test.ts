@@ -48,6 +48,10 @@ test("a cross-function file handoff needs a located post-write trigger", () => {
   lines[3] = " process.nextTick(other);";
   write();
   assert.equal(verifyStoredFileHop(root, { file: "app.ts", line: 3 }, { file: "app.ts", line: 7 }, "input", transfer).status, "unknown");
+  lines[1] = "function run(input, consume) {";
+  lines[3] = " process.nextTick(consume);";
+  write();
+  assert.equal(verifyStoredFileHop(root, { file: "app.ts", line: 3 }, { file: "app.ts", line: 7 }, "input", transfer).status, "unknown");
 });
 
 test("a nextTick edge carries an argument into the callback parameter", () => {
@@ -59,6 +63,10 @@ test("a nextTick edge carries an argument into the callback parameter", () => {
   assert.equal(result.received, "code");
   assert.equal(verifyDeferredCallHop(root, { file: "app.js", line: 2 }, { file: "app.js", line: 4 }, "input",
     { ...transfer, object: "other" }).status, "unknown");
+  const shadowed = source("shadow.js", ["function run(input, handle) {", " process.nextTick(handle, input);", "}",
+    "function handle(code) {", " eval(code);", "}"]);
+  assert.equal(verifyDeferredCallHop(shadowed.root, { file: "shadow.js", line: 2 },
+    { file: "shadow.js", line: 4 }, "input", transfer).status, "unknown");
 });
 
 test("effect rules distinguish actual file writes, deserialization and SQL execution", () => {
@@ -101,6 +109,46 @@ test("a comment cannot borrow a later call's syntax marker on the same line", ()
   assert.equal(verifyTerminalImpact(js.root, { file: "app.js", line: 3 }, "file-write", "data").status, "unknown");
 });
 
+test("dead code and shadowed fs cannot prove an actual file effect", () => {
+  const dead = source("dead.js", ['const fs = require("node:fs");', "function save(data) {", " return;",
+    ' fs.writeFileSync("/tmp/a", data);', "}"]);
+  assert.equal(verifyTerminalImpact(dead.root, { file: "dead.js", line: 4 }, "file-write", "data").status, "unknown");
+  const shadowed = source("shadow.js", ['const fs = require("node:fs");', "function save(fs, data) {",
+    ' fs.writeFileSync("/tmp/a", data);', "}"]);
+  assert.equal(verifyTerminalImpact(shadowed.root, { file: "shadow.js", line: 3 }, "file-write", "data").status, "unknown");
+  const directReturn = source("return.js", ['const fs = require("node:fs");', "function save(data) {",
+    ' return fs.writeFileSync("/tmp/a", data);', "}"]);
+  assert.equal(verifyTerminalImpact(directReturn.root, { file: "return.js", line: 3 }, "file-write", "data").status, "supported");
+});
+
+test("a cursor-like method needs a bound SQLite cursor", () => {
+  const fake = source("fake.py", ["import sqlite3", "def run(query):", "    cursor = FakeCursor()",
+    "    cursor.execute(query)"]);
+  assert.equal(verifyTerminalImpact(fake.root, { file: "fake.py", line: 4 }, "sqli", "query").status, "unknown");
+  const actual = source("actual.py", ["import sqlite3", "def run(query):",
+    '    conn = sqlite3.connect(":memory:")', "    cursor = conn.cursor()", "    cursor.execute(query)"]);
+  assert.equal(verifyTerminalImpact(actual.root, { file: "actual.py", line: 5 }, "sqli", "query").status, "supported");
+});
+
+test("imported module names shadowed by parameters cannot establish effects", () => {
+  const python = source("shadow.py", ["import pickle", "def load(pickle, data):", "    return pickle.loads(data)"]);
+  assert.equal(verifyTerminalImpact(python.root, { file: "shadow.py", line: 3 }, "deserialization", "data").status, "unknown");
+  const go = source("shadow.go", ["package main", 'import "os"',
+    "func save(os FakeFS, data []byte) {", ' os.WriteFile("/tmp/a", data, 0600)', "}"]);
+  assert.equal(verifyTerminalImpact(go.root, { file: "shadow.go", line: 4 }, "file-write", "data").status, "unknown");
+  const actualGo = source("actual.go", ["package main", 'import "os"',
+    "func save(data []byte) {", ' os.WriteFile("/tmp/a", data, 0600)', "}"]);
+  assert.equal(verifyTerminalImpact(actualGo.root, { file: "actual.go", line: 4 }, "file-write", "data").status, "supported");
+});
+
+test("another file mutation between write and read prevents a storage-edge verdict", () => {
+  const { root } = source("app.js", ['const fs = require("node:fs");', "function run(input) {",
+    ' fs.writeFileSync("/tmp/a", input);', ' fs.copyFileSync("/tmp/b", "/tmp/a");',
+    ' const code = fs.readFileSync("/tmp/a", "utf8");', " eval(code);", "}"]);
+  assert.equal(verifyStoredFileHop(root, { file: "app.js", line: 3 }, { file: "app.js", line: 5 }, "input",
+    { product: "file-content", object: "/tmp/a", consumption: "file-read" }).status, "unknown");
+});
+
 test("an Axum module route binds only its declared handler and rejects an added layer", () => {
   const lines = ["mod cmdi;", "mod fixed;", "use axum::{routing::post, Router};", "async fn main() {",
     " let app = Router::new()", ' .route("/ping", post(cmdi::ping))', " ;", "}"];
@@ -116,4 +164,8 @@ test("an Axum module route binds only its declared handler and rejects an added 
   app.write();
   assert.equal(verifyDirectCallHop(app.root, { file: "main.rs", line: 7 },
     { file: "cmdi.rs", line: 2 }, "params").status, "unknown");
+  lines.splice(5, 1);
+  lines[2] = "use axum::{Router};";
+  app.write();
+  assert.equal(verifyDirectCallHop(app.root, from, { file: "cmdi.rs", line: 2 }, "params").status, "unknown");
 });

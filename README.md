@@ -269,7 +269,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
-| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and evidence IDs anchored at both ends. The verifier checks direct calls, narrow local flows, simple PHP/Laravel routes, and limited Node file and nextTick handoffs with exact product, consumer and trigger evidence. The received value must match the next hop's carrier |
+| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and different evidence IDs anchored at its two ends. The verifier checks direct calls, narrow local flows, simple PHP/Laravel routes, and limited Node file and nextTick handoffs with exact product, consumer and trigger evidence. The received value must match the next hop's carrier |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |

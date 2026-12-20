@@ -1403,8 +1403,8 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
     if (previousReceived && link.carrier !== previousReceived) {
       gaps.push(`第 ${index}→${index + 1} 跳收到 ${previousReceived}，下一跳却传递 ${link.carrier}；缺少变量变换证据`);
     }
-    let fromSeen = false;
-    let toSeen = false;
+    const fromEvidence: string[] = [];
+    const toEvidence: string[] = [];
     let invalidEvidence = false;
     for (const id of link.evidenceIds ?? []) {
       const observation = snapshot.observations.find((item) => item.id === id);
@@ -1417,10 +1417,12 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
       const atTrigger = Boolean(link.transfer?.trigger && locations.some((location) =>
         location?.file === link.transfer!.trigger!.file && location?.line === link.transfer!.trigger!.line));
       if (!atFrom && !atTo && !atTrigger) invalidEvidence = true;
-      if (atFrom) fromSeen = true;
-      if (atTo) toSeen = true;
+      if (atFrom) fromEvidence.push(id);
+      if (atTo) toEvidence.push(id);
     }
-    if (!fromSeen || !toSeen || invalidEvidence) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少两端可定位的独立证据`);
+    if (invalidEvidence || !fromEvidence.some((left) => toEvidence.some((right) => left !== right))) {
+      gaps.push(`第 ${index + 1}→${index + 2} 跳缺少两端可定位的独立证据`);
+    }
     if (link.transfer?.trigger && !link.evidenceIds.some((id) => {
       const observation = snapshot.observations.find((item) => item.id === id);
       return Boolean(observation?.location && observation.location.file === link.transfer!.trigger!.file &&

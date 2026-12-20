@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { splitLines } from "./executor.js";
 import { languageForFile, type MaskMode, type VerifierFamily } from "./languageRegistry.js";
 import { adapterFor } from "./structuredAdapters.js";
-import { hasEffectRule, matchEffect } from "./terminalEffects.js";
+import { hasEffectRule, hasPriorExit, matchEffect, nodeFsBound } from "./terminalEffects.js";
 
 export interface PathPoint { file: string; line: number }
 export interface HopVerification { status: "supported" | "unknown"; reason: string; received?: string }
@@ -419,11 +419,7 @@ export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: Pat
 const SCRIPT_SOURCE = /\.(?:js|mjs|cjs|ts|mts|cts)$/i;
 const SIMPLE_NAME = /^[A-Za-z_$][\w$]*$/;
 const UNKNOWN_HOP = (reason: string): HopVerification => ({ status: "unknown", reason });
-
-function nodeFsImported(source: SourceFile): boolean {
-  return source.lines.some((line) => /^\s*import\s+\*\s+as\s+fs\s+from\s+["'](?:node:)?fs["']\s*;?\s*$/.test(line) ||
-    /^\s*const\s+fs\s*=\s*require\(\s*["'](?:node:)?fs["']\s*\)\s*;?\s*$/.test(line));
-}
+const FILE_MUTATION = /\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|copyFile(?:Sync)?|rename(?:Sync)?|truncate(?:Sync)?|rm(?:Sync)?|unlink(?:Sync)?|createWriteStream|openSync)\b/;
 
 function globalNodeProcess(source: SourceFile): boolean {
   return !source.codeLines.some((line) => /\b(?:const|let|var)\s+process\b|\bfunction\s+\w+\s*\([^)]*\bprocess\b/.test(line));
@@ -432,6 +428,13 @@ function globalNodeProcess(source: SourceFile): boolean {
 function sourcePrefix(source: SourceFile, scope: Definition, point: PathPoint, offset: number): string {
   return source.codeLines.slice(scope.startLine, point.line - 1).join("\n") + "\n" +
     (source.codeLines[point.line - 1] ?? "").slice(0, offset);
+}
+
+function callbackUnshadowed(source: SourceFile, scope: Definition, point: PathPoint, name: string): boolean {
+  if (scope.params.includes(name)) return false;
+  const prefix = sourcePrefix(source, scope, point, 0);
+  return !new RegExp(`(?:^|[;\\s])(?:const|let|var)\\s+${exactName(name)}\\b`).test(prefix) &&
+    !new RegExp(`(?:^|[;\\s])${exactName(name)}\\s*=(?!=)`).test(prefix);
 }
 
 /** A bounded file handoff: synchronous write, identical literal path, actual read and proven order. */
@@ -443,7 +446,7 @@ export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: Pa
   }
   const source = readSource(projectRoot, from);
   const target = readSource(projectRoot, to);
-  if (!source || !target || !nodeFsImported(source)) return UNKNOWN_HOP("文件交接源码或 Node fs 绑定不可核验");
+  if (!source || !target || !nodeFsBound(source)) return UNKNOWN_HOP("文件交接源码或 Node fs 绑定不可核验");
   const writer = enclosingDefinition(source, from.line - 1);
   const reader = enclosingDefinition(target, to.line - 1);
   if (!writer || !reader) return UNKNOWN_HOP("写入和读取函数不可定位");
@@ -458,13 +461,15 @@ export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: Pa
     return UNKNOWN_HOP("写入值、持久化路径或实际读取操作未能对应");
   }
   if (hasGuardBefore(sourcePrefix(source, writer, from, write.index), Number.MAX_SAFE_INTEGER) ||
-      hasGuardBefore(sourcePrefix(target, reader, to, read.index), Number.MAX_SAFE_INTEGER)) {
+      hasGuardBefore(sourcePrefix(target, reader, to, read.index), Number.MAX_SAFE_INTEGER) ||
+      hasPriorExit(source, writer.startLine, from, write.index) ||
+      hasPriorExit(target, reader.startLine, to, read.index)) {
     return UNKNOWN_HOP("文件写入或读取前有未核实的守卫");
   }
   if (writer.startLine === reader.startLine) {
+    const between = source.codeLines.slice(from.line, to.line - 1).join("\n");
     if (transfer.trigger || from.line >= to.line ||
-        /\b(?:return|throw|break|continue|await|writeFileSync|unlinkSync)\b/.test(
-          source.codeLines.slice(from.line, to.line - 1).join("\n"))) {
+        /\b(?:return|throw|break|continue|await)\b/.test(between) || FILE_MUTATION.test(between)) {
       return UNKNOWN_HOP("同次调用中的写入到读取顺序未证实");
     }
     return { status: "supported", reason: `${carrier} 写入 ${transfer.object} 后在同一函数内读为 ${read[1]}`, received: read[1] };
@@ -474,12 +479,12 @@ export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: Pa
       !SIMPLE_NAME.test(reader.name)) return UNKNOWN_HOP("跨函数文件消费缺少写入后的明确触发点");
   const scheduleRaw = source.lines[trigger.line - 1] ?? "";
   const scheduleCode = source.codeLines[trigger.line - 1] ?? "";
-  if (!globalNodeProcess(source) ||
+  const between = source.codeLines.slice(from.line, trigger.line - 1).join("\n");
+  if (!globalNodeProcess(source) || !callbackUnshadowed(source, writer, trigger, reader.name) ||
       !new RegExp(`^\\s*process\\.nextTick\\s*\\(\\s*${exactName(reader.name)}\\s*\\)\\s*;?\\s*$`).test(scheduleRaw) ||
       !/^\s*process\.nextTick\s*\(/.test(scheduleCode) ||
       source.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(reader.name)}\\s*\\(`).test(line)).length !== 1 ||
-      /\b(?:if|switch|while|for|return|throw|await|writeFileSync|unlinkSync)\b/.test(
-        source.codeLines.slice(from.line, trigger.line - 1).join("\n"))) {
+      /\b(?:if|switch|while|for|return|throw|await)\b/.test(between) || FILE_MUTATION.test(between)) {
     return UNKNOWN_HOP("写入后触发的消费者函数或顺序未证实");
   }
   return { status: "supported", reason: `${carrier} 同步写入 ${transfer.object}，随后 nextTick 调用读取函数 ${reader.name}`, received: read[1] };
@@ -503,9 +508,11 @@ export function verifyDeferredCallHop(projectRoot: string, from: PathPoint, to: 
   const raw = source.lines[from.line - 1] ?? "";
   const code = source.codeLines[from.line - 1] ?? "";
   const call = new RegExp(`^\\s*process\\.nextTick\\s*\\(\\s*${exactName(callee.name)}\\s*,\\s*${exactName(carrier)}\\s*\\)\\s*;?\\s*$`).exec(raw);
-  if (!globalNodeProcess(source) || !call || !/^\s*process\.nextTick\s*\(/.test(code) ||
+  if (!globalNodeProcess(source) || !callbackUnshadowed(source, caller, from, callee.name) ||
+      !call || !/^\s*process\.nextTick\s*\(/.test(code) ||
       source.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(callee.name)}\\s*\\(`).test(line)).length !== 1 ||
-      hasGuardBefore(sourcePrefix(source, caller, from, 0), Number.MAX_SAFE_INTEGER)) {
+      hasGuardBefore(sourcePrefix(source, caller, from, 0), Number.MAX_SAFE_INTEGER) ||
+      hasPriorExit(source, caller.startLine, from, 0)) {
     return UNKNOWN_HOP("nextTick 调度或调用前守卫未证实");
   }
   return { status: "supported", reason: `${carrier} 经 nextTick 交给 ${callee.name} 的参数 ${callee.params[0]}`, received: callee.params[0] };
@@ -526,7 +533,8 @@ export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impa
     if (!effect) return { status: "unknown", reason: `终点未显示 ${received} 进入已执行的 ${impact} 操作` };
     const prefix = source.codeLines.slice(enclosing.startLine, point.line - 1).join("\n") + "\n" +
       (source.codeLines[point.line - 1] ?? "").slice(0, effect.at);
-    if (hasGuardBefore(prefix, prefix.length) || hasConditionalSuffix(source.codeLines[point.line - 1] ?? "", effect.at)) {
+    if (hasGuardBefore(prefix, prefix.length) || hasPriorExit(source, enclosing.startLine, point, effect.at) ||
+        hasConditionalSuffix(source.codeLines[point.line - 1] ?? "", effect.at)) {
       return { status: "unknown", reason: "终点操作前存在未核实的守卫" };
     }
     return { status: "supported", reason: effect.reason };

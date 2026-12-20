@@ -8445,6 +8445,18 @@ test("a public route, handler call and same-function flow can form a source-chec
     authPath: "direct", path: steps });
   assert.equal(finding.ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  const singleSource = recordFinding(cwd, { title: "One claim cites the whole path", category: "other",
+    file: "routes.ts", line: 2, path: [
+      { file: "routes.ts", line: 2, detail: "route" },
+      { file: "handler.ts", line: 1, detail: "handler" },
+      { file: "handler.ts", line: 2, detail: "operation" },
+    ] });
+  assert.equal(singleSource.ok, true);
+  if (!singleSource.ok) return;
+  steps[0]!.toNext!.evidenceIds = [singleSource.value.id];
+  steps[1]!.toNext!.evidenceIds = [singleSource.value.id];
+  assert.equal(updateFinding(cwd, finding.value.id, { path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
 });
 
 test("a file handoff closes a goal only when its artifact and later trigger are independently evidenced", () => {

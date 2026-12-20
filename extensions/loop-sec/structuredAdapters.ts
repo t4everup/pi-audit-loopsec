@@ -2,7 +2,7 @@
 import * as path from "node:path";
 import type { HopVerification, PathPoint, SourceFile } from "./pathVerifier.js";
 import { kotlinAdapter, rubyAdapter, rustAdapter } from "./additionalAdapters.js";
-import { hasEffectRule, matchEffect } from "./terminalEffects.js";
+import { hasEffectRule, hasPriorExit, matchEffect } from "./terminalEffects.js";
 
 export interface VerificationAdapter {
   entry(source: SourceFile, point: PathPoint): HopVerification;
@@ -173,7 +173,7 @@ function terminalIsUnguarded(source: SourceFile, point: PathPoint, sinkAt: numbe
   if (language === "csharp" && CSHARP_AUTH_ATTRIBUTE.test(source.codeLines.slice(Math.max(0, definition.start - 5), definition.start).join("\n"))) return false;
   const prefix = source.codeLines.slice(definition.start, point.line - 1).join("\n") + "\n" +
     (source.codeLines[point.line - 1] ?? "").slice(0, sinkAt);
-  return !GUARD.test(prefix);
+  return !GUARD.test(prefix) && !hasPriorExit(source, definition.start, point, sinkAt);
 }
 
 function goPackageShadowed(source: SourceFile, point: PathPoint, qualifier: string, sinkAt: number): boolean {
@@ -222,7 +222,8 @@ const goAdapter: VerificationAdapter = {
     if (!NAME.test(received)) return UNKNOWN("终点接收值必须是单一变量");
     if (hasEffectRule(impact)) {
       const effect = matchEffect(source, point, impact, received);
-      return effect && terminalIsUnguarded(source, point, effect.at, "go")
+      return effect && !goPackageShadowed(source, point, "os", effect.at) &&
+        terminalIsUnguarded(source, point, effect.at, "go")
         ? { status: "supported", reason: effect.reason } : UNKNOWN(`未确认 ${received} 进入 ${impact} 的 Go 实际操作`);
     }
     const line = source.codeLines[point.line - 1] ?? "";
