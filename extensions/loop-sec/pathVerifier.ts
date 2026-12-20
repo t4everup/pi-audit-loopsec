@@ -57,10 +57,14 @@ export function codeOnly(lines: string[], language: MaskMode): string[] {
         continue;
       }
       if (language !== "python" && language !== "none" && pair === "/*") { blockComment = true; result += "  "; index += 2; continue; }
-      if ((language !== "python" && pair === "//") || (language !== "brace" && char === "#")) {
+      if ((language !== "python" && pair === "//") || (language !== "brace" && language !== "rust" && char === "#")) {
         result += " ".repeat(line.length - index); break;
       }
-      if (char === "'" || char === '"' || (language === "brace" && char === "`")) {
+      // A Rust lifetime such as &'a is not a character literal. Masking the rest of
+      // the line as a quote here would erase real calls and route registrations.
+      const rustLifetime = language === "rust" && char === "'" && /^[A-Za-z_]\w*/.test(line.slice(index + 1)) &&
+        !/^'[A-Za-z_]\w*'/.test(line.slice(index));
+      if (!rustLifetime && (char === "'" || char === '"' || ((language === "brace" || language === "rust") && char === "`"))) {
         quote = char;
         triple = language === "python" && line.slice(index, index + 3) === char.repeat(3);
         const width = triple ? 3 : 1;

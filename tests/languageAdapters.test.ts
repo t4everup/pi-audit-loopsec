@@ -164,10 +164,12 @@ test("language coverage distinguishes candidate scanning from implemented hop ch
   fs.writeFileSync(path.join(root, "handler.go"), 'package main\n// http.HandleFunc("/fake", handler)\nfunc run(input string) { /* exec.Command(input) */ }\n');
   fs.writeFileSync(path.join(root, "Handler.java"), 'class Handler { String note = "Runtime.getRuntime().exec(input)"; }\n');
   fs.writeFileSync(path.join(root, "Task.kt"), 'class Task { fun run() {} }\n');
+  fs.writeFileSync(path.join(root, "Other.scala"), 'object Other { def run(): Unit = {} }\n');
   const inventory = sourceCandidateInventory(root, ["rce-arbitrary"]);
   assert.equal(inventory.candidates.length, 0, "comments and strings do not become candidates");
   assert.deepEqual(inventory.languageCoverage.map((item) => [item.language, item.files, item.checks.length]),
-    [["go", 1, 4], ["java", 1, 4], ["kotlin", 1, 0]]);
-  assert.equal(languageForFile("Task.kt")?.verifier, "none");
+    [["go", 1, 4], ["java", 1, 4], ["kotlin", 1, 4], ["scala", 1, 0]]);
+  assert.equal(languageForFile("Task.kt")?.verifier, "kotlin");
+  assert.equal(languageForFile("Other.scala")?.verifier, "none");
   assert.equal(verifyTerminalImpact(root, { file: "Task.kt", line: 1 }, "rce-arbitrary", "input").status, "unknown");
 });

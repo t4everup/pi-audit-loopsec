@@ -1,6 +1,7 @@
 /** Narrow, source-checked adapters. A syntax match is never a proof of an indirect edge. */
 import * as path from "node:path";
 import type { HopVerification, PathPoint, SourceFile } from "./pathVerifier.js";
+import { kotlinAdapter, rubyAdapter, rustAdapter } from "./additionalAdapters.js";
 
 export interface VerificationAdapter {
   entry(source: SourceFile, point: PathPoint): HopVerification;
@@ -337,5 +338,6 @@ const csharpAdapter: VerificationAdapter = {
 };
 
 export function adapterFor(language: string): VerificationAdapter | undefined {
-  return language === "go" ? goAdapter : language === "java" ? javaAdapter : language === "csharp" ? csharpAdapter : undefined;
+  return language === "go" ? goAdapter : language === "java" ? javaAdapter : language === "csharp" ? csharpAdapter :
+    language === "kotlin" ? kotlinAdapter : language === "ruby" ? rubyAdapter : language === "rust" ? rustAdapter : undefined;
 }

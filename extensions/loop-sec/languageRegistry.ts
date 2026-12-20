@@ -1,8 +1,8 @@
 /** One registry for source scanning and independent path verification. */
 import * as path from "node:path";
 
-export type MaskMode = "brace" | "python" | "php" | "none";
-export type VerifierFamily = "brace" | "python" | "php" | "go" | "java" | "csharp" | "none";
+export type MaskMode = "brace" | "python" | "php" | "rust" | "none";
+export type VerifierFamily = "brace" | "python" | "php" | "go" | "java" | "csharp" | "kotlin" | "ruby" | "rust" | "none";
 export type HopCapability = "entry" | "call" | "flow" | "terminal";
 
 export interface LanguageSupport {
@@ -24,9 +24,9 @@ export const LANGUAGE_SUPPORT: readonly LanguageSupport[] = [
   { id: "go", extensions: [".go"], mask: "brace", verifier: "go", checks: ["entry", "call", "flow", "terminal"] },
   { id: "java", extensions: [".java"], mask: "brace", verifier: "java", checks: ["entry", "call", "flow", "terminal"] },
   { id: "csharp", extensions: [".cs"], mask: "brace", verifier: "csharp", checks: ["entry", "call", "flow", "terminal"] },
-  { id: "kotlin", extensions: [".kt"], mask: "brace", verifier: "none", checks: [] },
-  { id: "ruby", extensions: [".rb"], mask: "python", verifier: "none", checks: [] },
-  { id: "rust", extensions: [".rs"], mask: "brace", verifier: "none", checks: [] },
+  { id: "kotlin", extensions: [".kt"], mask: "brace", verifier: "kotlin", checks: ["entry", "call", "flow", "terminal"] },
+  { id: "ruby", extensions: [".rb"], mask: "python", verifier: "ruby", checks: ["entry", "call", "flow", "terminal"] },
+  { id: "rust", extensions: [".rs"], mask: "rust", verifier: "rust", checks: ["entry", "call", "flow", "terminal"] },
   { id: "scala", extensions: [".scala"], mask: "brace", verifier: "none", checks: [] },
   { id: "vue", extensions: [".vue"], mask: "brace", verifier: "none", checks: [] },
 ];

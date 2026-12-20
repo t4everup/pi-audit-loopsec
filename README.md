@@ -241,12 +241,15 @@ their matches cannot silently complete an entry-to-sink path.
 | Go | Direct `net/http` handler registration, same-package direct calls, local flow, and executed `exec.Command(...).Run/Start/Output/CombinedOutput` or `http.Get` |
 | Java | Controller mapping with explicit `@PermitAll`, typed direct calls, local flow, and fully qualified `java.lang.Runtime.exec` or connected `java.net.URL` I/O |
 | C# | Direct Minimal API routes with `AllowAnonymous`, same-file calls, local flow, and fully qualified `System.Diagnostics.Process.Start` or `System.Net.Http.HttpClient.GetAsync` |
-| Kotlin, Ruby, Rust, Scala, Vue | Candidate scanning; path hops remain unverified |
+| Kotlin | Spring controller mapping with `@PermitAll`, same-file direct calls, local flow, and executed Java process or URL connection operations |
+| Ruby | Simple Sinatra route blocks, same-file direct calls, local flow, `Kernel.system`, and `Net::HTTP.get(URI.parse(...))` |
+| Rust | Direct axum route registration, same-file direct calls, local flow, started `std::process::Command`, and awaited `reqwest::get` |
+| Scala, Vue | Candidate scanning; path hops remain unverified |
 
 These are deliberately bounded source checks, not full language parsers or framework-wide authorization
 models. For example, a Go `exec.Command` object without execution and a Java `URL.openConnection()`
 without I/O remain unverified. Built-in terminal API rules currently recognize narrow RCE and SSRF
-forms. Other impacts rely on the located path and cited evidence without an API-specific terminal
+forms. Ruby filters, Rust layers, ambiguous bindings and guards remain unknown. Other impacts rely on the located path and cited evidence without an API-specific terminal
 verdict; the report does not claim such a check. Add a language by declaring its extensions and checks in the registry
 and implementing the `VerificationAdapter` interface in `structuredAdapters.ts`; the central path
 evaluator and report then use it without changing the goal contract. Unsupported constructs remain
