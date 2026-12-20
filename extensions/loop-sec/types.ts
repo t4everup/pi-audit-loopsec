@@ -2261,6 +2261,13 @@ export interface SecFindingStep {
     carrier: string;
     evidenceIds: string[];
     note: string;
+    /** The actual artifact handed over; mandatory for source-checked storage or event edges. */
+    transfer?: {
+      product: string;
+      object: string;
+      consumption: string;
+      trigger?: { file: string; line: number };
+    };
   };
 }
 

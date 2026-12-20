@@ -95,7 +95,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "`preAuth` is tri-state: true (reachable without authentication), false (needs one), or omitted. Omitting it means NOT ASSESSED, which the report prints as such and does NOT count as pre-auth.",
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
         "Use sec_update to correct a finding you already recorded rather than recording a second one.",
-        "Give the CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: kind=call|flow|storage|trigger, status=supported, an exact carrier, an explanation, and independent observation or component-finding IDs located at both ends. Source verification recognizes direct calls, simple JS/TS route registrations and narrow same-function flows. Storage and later-event hops need separate proof and remain leads until then.",
+        "Give the CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: kind=call|flow|storage|trigger, status=supported, an exact carrier, an explanation, and independent observation or component-finding IDs located at both ends. For storage/trigger also record `transfer` with product, object, consumption and any later trigger file:line. Only source-checked transitions can close a goal; unrecognized forms remain leads.",
         "ASK THE COMBINATION QUESTION EVERY TIME: does what you just found, together with something ALREADY recorded, reach somewhere neither reaches alone? If so, record the chain as its own finding with chainOf=[...] — it is usually the heaviest finding the run produces, and the report cannot state it unless you record it.",
       ],
       parameters: Type.Object({
@@ -136,11 +136,18 @@ export function registerSecTools(pi: ExtensionAPI): void {
                 carrier: Type.String({ description: "The exact caller-side argument expression for a direct call (e.g. input or request.url), or the handler request parameter for a direct JS/TS route registration. Prose labels cannot be source-verified." }),
                 evidenceIds: Type.Array(Type.String(), { description: "Observation or earlier finding IDs anchored at both ends of this transition." }),
                 note: Type.String({ description: "Why the next step consumes this output; name any guard or transformation." }),
+                transfer: Type.Optional(Type.Object({
+                  product: Type.String({ description: "Produced capability or value, e.g. file-content." }),
+                  object: Type.String({ description: "Exact shared artifact or event identifier, e.g. /tmp/payload." }),
+                  consumption: Type.String({ description: "How the next step consumes it, e.g. file-read." }),
+                  trigger: Type.Optional(Type.Object({ file: Type.String(), line: Type.Number(),
+                  }, { description: "Located later-event registration that orders the consumer after the producer." })),
+                })),
               })),
             }),
             {
               description:
-                "The CHAIN, one step per hop, from entrypoint to result. Each transition needs independent evidence IDs at both ends. Direct calls and simple same-function flows can be source-checked; storage or later-event edges remain unverified without producer, persisted artifact, consumer and trigger proof.",
+                "The CHAIN, one step per hop, from entrypoint to result. Each transition needs independent evidence IDs at both ends. Storage and later-event edges must identify the produced artifact, exact consumer, and a located trigger when needed; only recognized source-verified forms close a goal.",
             },
           ),
         ),
@@ -545,6 +552,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
             status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
             carrier: Type.String({ description: "Exact caller-side argument expression, or request parameter for a simple JS/TS route registration." }),
             evidenceIds: Type.Array(Type.String()), note: Type.String(),
+            transfer: Type.Optional(Type.Object({ product: Type.String(), object: Type.String(),
+              consumption: Type.String(), trigger: Type.Optional(Type.Object({ file: Type.String(), line: Type.Number() })) })),
           })),
         }), { description: "Replace the located entry-to-sink path and its evidenced transitions." })),
         file: Type.Optional(Type.String()),

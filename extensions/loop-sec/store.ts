@@ -1225,11 +1225,19 @@ function normalizeStep(value: unknown): SecFindingStep | null {
   const location = normalizeLocation({ file: o.file, line: o.line });
   const link = o.toNext && typeof o.toNext === "object" && !Array.isArray(o.toNext)
     ? o.toNext as Record<string, unknown> : null;
+  const transferRaw = link?.transfer && typeof link.transfer === "object" && !Array.isArray(link.transfer)
+    ? link.transfer as Record<string, unknown> : null;
+  const transfer = transferRaw && [transferRaw.product, transferRaw.object, transferRaw.consumption].every((item) =>
+    typeof item === "string" && item.trim().length > 0 && item.trim().length <= 300)
+    ? { product: (transferRaw.product as string).trim(), object: (transferRaw.object as string).trim(),
+        consumption: (transferRaw.consumption as string).trim(),
+        ...(normalizeLocation(transferRaw.trigger) ? { trigger: normalizeLocation(transferRaw.trigger)! } : {}) } : undefined;
   const toNext = link && (link.status === "supported" || link.status === "missing" || link.status === "refuted") &&
     typeof link.carrier === "string" && link.carrier.trim() && typeof link.note === "string" && link.note.trim()
     ? { status: link.status as "supported" | "missing" | "refuted", carrier: link.carrier.trim(), note: link.note.trim(),
         ...(link.kind === "call" || link.kind === "flow" || link.kind === "storage" || link.kind === "trigger"
           ? { kind: link.kind as "call" | "flow" | "storage" | "trigger" } : {}),
+        ...(transfer ? { transfer } : {}),
         evidenceIds: Array.isArray(link.evidenceIds)
           ? link.evidenceIds.filter((id): id is string => typeof id === "string" && id.trim() !== "") : [] }
     : undefined;

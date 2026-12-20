@@ -6,12 +6,15 @@ import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 
 import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.js";
-import { verifyDirectCallHop, type PathPoint } from "../extensions/loop-sec/pathVerifier.js";
+import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStoredFileHop,
+  verifyTerminalImpact, type PathPoint, type TransferDescriptor } from "../extensions/loop-sec/pathVerifier.js";
 
 interface Site { capability: string; file: string; line: number; expected: "relevant" | "irrelevant"; why: string }
-interface Chain { from: PathPoint; to: PathPoint; carrier: string; connected: boolean; why: string }
+interface Chain { from: PathPoint; to: PathPoint; carrier: string; connected: boolean; why: string;
+  kind?: "call" | "flow" | "storage" | "trigger"; transfer?: TransferDescriptor }
+interface Terminal { point: PathPoint; impact: string; received: string; expected: "supported" | "unknown"; why: string }
 interface Project { id: string; repository: string; revision: string; defaultRoot: string; impacts: string[];
-  sites: Site[]; chains: Chain[]; negativeScope?: string }
+  sites: Site[]; chains: Chain[]; terminals?: Terminal[]; negativeScope?: string }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(here, "real-projects.json"), "utf8")) as { projects: Project[] };
@@ -43,7 +46,7 @@ const results = manifest.projects.map((project) => {
   const scanMs = sortedTimes[Math.floor(sortedTimes.length / 2)]!;
   const targetScans = new Map<string, ReturnType<typeof sourceCandidateInventory>>();
   const siteResults = project.sites.map((site) => {
-    const isTargetSink = site.capability === "rce" || site.capability === "ssrf";
+    const isTargetSink = ["rce", "ssrf", "file-write", "deserialization", "sqli"].includes(site.capability);
     if (isTargetSink && !targetScans.has(site.capability)) {
       targetScans.set(site.capability, sourceCandidateInventory(root, [site.capability]));
     }
@@ -53,17 +56,26 @@ const results = manifest.projects.map((project) => {
         isTargetSink ? item.kind === "sink" : item.kind === "bridge" && item.capability === site.capability));
     return { ...site, detected: hit };
   });
+  const verificationStart = performance.now();
   const chainResults = project.chains.map((chain) => {
-    const result = verifyDirectCallHop(root, chain.from, chain.to, chain.carrier);
+    const result = chain.kind === "flow" ? verifyLocalFlowHop(root, chain.from, chain.to, chain.carrier)
+      : chain.kind === "storage" ? verifyStoredFileHop(root, chain.from, chain.to, chain.carrier, chain.transfer)
+        : chain.kind === "trigger" ? verifyDeferredCallHop(root, chain.from, chain.to, chain.carrier, chain.transfer)
+          : verifyDirectCallHop(root, chain.from, chain.to, chain.carrier);
     return { ...chain, verdict: result.status, reason: result.reason };
   });
+  const terminalResults = (project.terminals ?? []).map((terminal) => {
+    const result = verifyTerminalImpact(root, terminal.point, terminal.impact, terminal.received);
+    return { ...terminal, verdict: result.status, reason: result.reason };
+  });
+  const verificationMs = Math.round((performance.now() - verificationStart) * 100) / 100;
   const relevant = siteResults.filter((site) => site.expected === "relevant");
   const irrelevant = siteResults.filter((site) => site.expected === "irrelevant");
   return {
     project: project.id, repository: project.repository, revision: project.revision,
     scannedFiles: inventory.scannedFiles, scannedLines: inventory.scannedLines,
     candidateCount: inventory.candidates.length, excludedFiles: inventory.excludedFiles,
-    scanMs: Math.round(scanMs * 100) / 100, scanRepeats: repeats, truncated: inventory.truncated,
+    scanMs: Math.round(scanMs * 100) / 100, scanRepeats: repeats, verificationMs, truncated: inventory.truncated,
     modelAuditMs: null,
     candidateRecall: { found: relevant.filter((site) => site.detected).length, total: relevant.length },
     candidateReviewNoise: { found: irrelevant.filter((site) => site.detected).length, total: irrelevant.length },
@@ -71,12 +83,16 @@ const results = manifest.projects.map((project) => {
       total: chainResults.filter((chain) => chain.connected).length },
     chainMisconnections: { wrong: chainResults.filter((chain) => !chain.connected && chain.verdict === "supported").length,
       total: chainResults.filter((chain) => !chain.connected).length },
-    siteResults, chainResults, ...(project.negativeScope ? { negativeScope: project.negativeScope } : {}),
+    terminalMisses: { missed: terminalResults.filter((terminal) => terminal.expected === "supported" && terminal.verdict !== "supported").length,
+      total: terminalResults.filter((terminal) => terminal.expected === "supported").length },
+    terminalOverclaims: { wrong: terminalResults.filter((terminal) => terminal.expected === "unknown" && terminal.verdict === "supported").length,
+      total: terminalResults.filter((terminal) => terminal.expected === "unknown").length },
+    siteResults, chainResults, terminalResults, ...(project.negativeScope ? { negativeScope: project.negativeScope } : {}),
   };
 });
 
 process.stdout.write(JSON.stringify({
-  kind: "source-check-benchmark", benchmarkRevision: 1,
-  note: "Candidate review noise is not a reported vulnerability false-positive rate. scanMs excludes model reasoning and full audit time.",
+  kind: "source-check-benchmark", benchmarkRevision: 2,
+  note: "Candidate review noise is not a reported vulnerability false-positive rate. scanMs and verificationMs exclude model reasoning and full audit time.",
   results,
 }, null, 2) + "\n");

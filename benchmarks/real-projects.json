@@ -31,6 +31,110 @@
       ],
       "chains": [],
       "negativeScope": "Express lib/ has no known direct SSRF or RCE sink in this pinned snapshot; this does not claim the entire project is vulnerability-free"
+    },
+    {
+      "id": "kotlin-http4k-webgoat",
+      "repository": "https://github.com/ShiftLeftSecurity/http4k-webgoat.git",
+      "revision": "c3a0c906e5efb8c16b246ea74ee11ed593197116",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-kotlin-vuln",
+      "impacts": ["rce-arbitrary", "file-write", "sqli"],
+      "sites": [
+        { "capability": "rce", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 67, "expected": "relevant", "why": "http4k /exec route passes cmd to Runtime.exec" },
+        { "capability": "file-write", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 86, "expected": "relevant", "why": "File.writeText writes a path derived from request name" },
+        { "capability": "sqli", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 97, "expected": "relevant", "why": "Statement.execute runs interpolated SQL" }
+      ],
+      "chains": [
+        { "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 82 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 40 }, "carrier": "name", "connected": true, "why": "The /touch_file route closure calls parseParams(name, msg)" },
+        { "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 82 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 46 }, "carrier": "name", "connected": false, "why": "The call at line 82 does not call HelloWorld" }
+      ],
+      "terminals": [
+        { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 67 }, "impact": "rce-arbitrary", "received": "cmd", "expected": "supported", "why": "Command execution occurs inside an http4k route closure" },
+        { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 86 }, "impact": "file-write", "received": "finalMsg", "expected": "supported", "why": "File.writeText performs a write, but the route closure and preceding branch need binding" },
+        { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 97 }, "impact": "sqli", "received": "sql", "expected": "supported", "why": "JDBC statement executes an interpolated query inside an http4k route closure" }
+      ]
+    },
+    {
+      "id": "kotlin-spring-guide",
+      "repository": "https://github.com/spring-guides/gs-spring-boot.git",
+      "revision": "38a8f98982d8055279709e1db1278d48be562412",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-kotlin-safe",
+      "impacts": ["rce-arbitrary", "file-write", "sqli"],
+      "sites": [
+        { "capability": "entry", "file": "complete-kotlin/src/main/kotlin/com/example/springboot/HelloController.kt", "line": 9, "expected": "relevant", "why": "Spring GET mapping is an actual entry" },
+        { "capability": "rce", "file": "complete-kotlin/src/main/kotlin/com/example/springboot/HelloController.kt", "line": 10, "expected": "irrelevant", "why": "The handler returns a constant greeting" }
+      ],
+      "chains": [],
+      "negativeScope": "The labeled Kotlin controller contains no RCE, file-write or SQL operation; this is a site-level negative control, not a whole-project security claim"
+    },
+    {
+      "id": "ruby-railsgoat",
+      "repository": "https://github.com/OWASP/railsgoat.git",
+      "revision": "f5951f13089d85c979de09e7da3c8c0fb982f94a",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-ruby-vuln",
+      "impacts": ["rce-arbitrary", "file-write", "deserialization"],
+      "sites": [
+        { "capability": "deserialization", "file": "app/controllers/password_resets_controller.rb", "line": 6, "expected": "relevant", "why": "Marshal.load processes decoded request input" },
+        { "capability": "file-write", "file": "app/models/benefits.rb", "line": 7, "expected": "relevant", "why": "File.open uses wb+ and the next line writes uploaded bytes" },
+        { "capability": "rce", "file": "app/models/benefits.rb", "line": 15, "expected": "relevant", "why": "system runs a shell command containing upload file names" }
+      ],
+      "chains": [
+        { "from": { "file": "app/models/benefits.rb", "line": 10 }, "to": { "file": "app/models/benefits.rb", "line": 13 }, "carrier": "file", "connected": true, "why": "Benefits.save calls make_backup with file" },
+        { "from": { "file": "app/models/benefits.rb", "line": 10 }, "to": { "file": "app/models/benefits.rb", "line": 19 }, "carrier": "file", "connected": false, "why": "The call does not invoke silence_streams" }
+      ],
+      "terminals": [
+        { "point": { "file": "app/controllers/password_resets_controller.rb", "line": 6 }, "impact": "deserialization", "received": "params", "expected": "supported", "why": "Marshal.load receives Base64-decoded request parameter; expression binding is needed" },
+        { "point": { "file": "app/models/benefits.rb", "line": 7 }, "impact": "file-write", "received": "file", "expected": "unknown", "why": "File.open creates a writable handle but bytes are written on the next line" },
+        { "point": { "file": "app/models/benefits.rb", "line": 8 }, "impact": "file-write", "received": "file", "expected": "supported", "why": "f.write consumes uploaded bytes; handle binding is required" },
+        { "point": { "file": "app/models/benefits.rb", "line": 15 }, "impact": "rce-arbitrary", "received": "file", "expected": "supported", "why": "Shell interpolation reaches system inside a Ruby block" }
+      ]
+    },
+    {
+      "id": "ruby-sinatra",
+      "repository": "https://github.com/sinatra/sinatra.git",
+      "revision": "2e3f79139154b8bfdaad7ad516f35dcb0e70446a",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-ruby-safe",
+      "impacts": ["rce-arbitrary", "file-write", "deserialization"],
+      "sites": [
+        { "capability": "entry", "file": "lib/sinatra/base.rb", "line": 1526, "expected": "irrelevant", "why": "A comment describes a GET handler; it is not route registration" },
+        { "capability": "deserialization", "file": "lib/sinatra/base.rb", "line": 1528, "expected": "irrelevant", "why": "The method defines a route; it does not deserialize data" }
+      ],
+      "chains": [],
+      "negativeScope": "The labeled Sinatra framework lines contain no unsafe deserialization or command execution; no whole-framework security claim"
+    },
+    {
+      "id": "rust-axum-vuln-lab",
+      "repository": "https://github.com/Shubham-0-0-7/axum_vuln_lab.git",
+      "revision": "4f87215ab661ec07a269ca4735a2bb6adc152e2f",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-rust-vuln",
+      "impacts": ["rce-arbitrary", "sqli"],
+      "sites": [
+        { "capability": "rce", "file": "src/cmdi.rs", "line": 12, "expected": "relevant", "why": "The command is sh -c with a formatted request host" },
+        { "capability": "rce", "file": "src/cmdifixed.rs", "line": 16, "expected": "irrelevant", "why": "Fixed variant runs ping with separately passed argument, no shell" },
+        { "capability": "entry", "file": "src/main.rs", "line": 36, "expected": "relevant", "why": "Axum registers the vulnerable ping handler" }
+      ],
+      "chains": [
+        { "from": { "file": "src/main.rs", "line": 36 }, "to": { "file": "src/cmdi.rs", "line": 11 }, "carrier": "params", "connected": true, "why": "Axum route binds cmdi::ping through a framework wrapper" },
+        { "from": { "file": "src/main.rs", "line": 36 }, "to": { "file": "src/cmdifixed.rs", "line": 15 }, "carrier": "params", "connected": false, "why": "This route does not bind the fixed handler" }
+      ],
+      "terminals": [
+        { "point": { "file": "src/cmdi.rs", "line": 12 }, "impact": "rce-arbitrary", "received": "params", "expected": "supported", "why": "The host parameter enters a multi-line sh -c chain" },
+        { "point": { "file": "src/cmdifixed.rs", "line": 16 }, "impact": "rce-arbitrary", "received": "params", "expected": "unknown", "why": "The fixed variant passes host as ping argv without a shell" }
+      ]
+    },
+    {
+      "id": "rust-web-example",
+      "repository": "https://github.com/strozynskiw/rust-web-example.git",
+      "revision": "0f6a068652819c2e11b7e78c58ca1f04dbd8ce5e",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-rust-safe",
+      "impacts": ["rce-arbitrary", "sqli"],
+      "sites": [
+        { "capability": "sqli", "file": "server/src/storage.rs", "line": 136, "expected": "irrelevant", "why": "sqlx::query builds a query from a fixed SQL string with bind parameters" }
+      ],
+      "chains": [],
+      "terminals": [
+        { "point": { "file": "server/src/storage.rs", "line": 136 }, "impact": "sqli", "received": "sql", "expected": "unknown", "why": "sqlx::query constructs an object and SQL is a fixed string; execute occurs later with binds" }
+      ],
+      "negativeScope": "The labeled sqlx query construction uses fixed SQL and bind arguments; this does not claim all server code is vulnerability-free"
     }
   ]
 }

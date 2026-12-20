@@ -41,13 +41,14 @@ export interface SourceInventory {
 }
 
 const ENTRY = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route|resource)\s*\(|\baxum::Router::new\s*\(\s*\)\s*\.route\s*\(|\bapp\s*\.\s*Map(?:Get|Post|Put|Patch|Delete)\s*\(|@\s*(?:GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping|app\.(?:get|post|put|patch|delete|route)|router\.(?:get|post|put|patch|delete))\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(|#\[Route\s*\(/i;
-const RCE = /(?<![\w.])(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|os\.system|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|Process\.Start|vm\.runInNewContext|Kernel\.system|std::process::Command::new)\s*\(/i;
+const RCE = /(?<![\w.])(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|os\.system|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|Process\.Start|vm\.runInNewContext|Kernel\.system|std::process::Command::new|Command::new)\s*\(/i;
 const SSRF = /\b(?:fetch|urlopen|requests\.(?:get|post|request)|axios\.(?:get|post|request)|http\.(?:Get|Post|NewRequest)|client\.Do|HttpClient\(\)\.GetAsync|curl_exec|openConnection|reqwest::get|Net::HTTP\.get)\s*\(/i;
 const FILE_READ = /\b(?:readFileSync|readFile|FileInputStream|fopen|open|Files\.read\w*)\s*\(/i;
-const FILE_WRITE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|fopen|open|Files\.write\w*|os\.WriteFile)\s*\(/i;
-const FILE_WRITE_BRIDGE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|Files\.write\w*|os\.WriteFile)\s*\(/i;
+const FILE_WRITE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|fopen|open|Files\.write\w*|os\.WriteFile|file_put_contents|File\.write|std::fs::write|java\.nio\.file\.Files\.write|writeText)\s*\(/i;
+const FILE_WRITE_BRIDGE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|Files\.write\w*|os\.WriteFile|file_put_contents|File\.write|std::fs::write|java\.nio\.file\.Files\.write|writeText)\s*\(/i;
 const FILE_READ_BRIDGE = /\b(?:readFileSync|readFile|createReadStream|FileInputStream|Files\.read\w*)\s*\(/i;
-const SQL = /\b(?:query|execute|raw|QueryContext|ExecContext)\s*\(/i;
+const SQL = /\b(?:query|execute|raw|QueryContext|ExecContext|mysqli_query|cursor\.execute|ActiveRecord::Base\.connection\.execute)\s*\(/i;
+const DESERIALIZATION = /\b(?:pickle\.loads|yaml\.load|Marshal\.load|unserialize|deserialize|ObjectInputStream)\s*\(/i;
 const AUTH = /\b(?:authorize|authenticate|check_auth|isAuthenticated|hasRole)\s*\(/i;
 const XSS = /\b(?:innerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\()/i;
 const XXE = /\b(?:DocumentBuilderFactory|SAXParserFactory|XMLReaderFactory|etree\.parse|lxml\.etree\.parse)\b/i;
@@ -58,7 +59,7 @@ const BRIDGE_PATTERNS: Readonly<Record<string, RegExp>> = {
   "auth-bypass": AUTH,
   sqli: SQL,
   "file-upload": /\b(?:multer|upload\.single|upload\.array|FileUpload|formidable)\s*\(/i,
-  deserialization: /\b(?:deserialize|unserialize|pickle\.loads|yaml\.load|ObjectInputStream)\s*\(/i,
+  deserialization: DESERIALIZATION,
   ssti: /\b(?:renderString|renderTemplate|render_template_string|compileTemplate)\s*\(/i,
 };
 
@@ -104,6 +105,7 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   if (targets.has("file-read")) sinks.push(FILE_READ);
   if (targets.has("file-write")) sinks.push(FILE_WRITE);
   if (targets.has("sqli")) sinks.push(SQL);
+  if (targets.has("deserialization")) sinks.push(DESERIALIZATION);
   if (targets.has("auth-bypass")) sinks.push(AUTH);
   if (targets.has("xss")) sinks.push(XSS);
   if (targets.has("xxe")) sinks.push(XXE);
@@ -162,7 +164,9 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       const browserOnly = /^(?:public|static)\//i.test(relative);
       const browserLikely = hasServerTree && /^src\/(?:components|pages(?!\/api(?:\/|$))|utils|hooks|contexts?)\//i.test(relative);
       const migration = /(?:^|\/)(?:migration|migrations)\//i.test(relative);
-      if (ENTRY.test(code) || (relative.endsWith(".py") && /\b(?:path|re_path|url)\s*\(/.test(code) &&
+      if (ENTRY.test(code) || (relative.endsWith(".rs") && /^\s*\.route\s*\(/.test(code) &&
+          codeLines.slice(Math.max(0, index - 40), index).some((prior) => /\bRouter::new\s*\(/.test(prior))) ||
+          (relative.endsWith(".py") && /\b(?:path|re_path|url)\s*\(/.test(code) &&
           /\b(?:path|re_path|url)\s*\(\s*["']\//.test(line)) ||
           (relative.endsWith(".rb") && /\b(?:get|post|put|delete)\s+["']\//.test(line) && code.trim() !== "")) {
         candidates.push({ kind: "entry", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 0 });

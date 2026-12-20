@@ -2,6 +2,7 @@
 import * as path from "node:path";
 import type { HopVerification, PathPoint, SourceFile } from "./pathVerifier.js";
 import { kotlinAdapter, rubyAdapter, rustAdapter } from "./additionalAdapters.js";
+import { hasEffectRule, matchEffect } from "./terminalEffects.js";
 
 export interface VerificationAdapter {
   entry(source: SourceFile, point: PathPoint): HopVerification;
@@ -219,6 +220,11 @@ const goAdapter: VerificationAdapter = {
   flow(source, from, to, carrier) { return flowHop(source, from, to, carrier, "go"); },
   terminal(source, point, impact, received) {
     if (!NAME.test(received)) return UNKNOWN("终点接收值必须是单一变量");
+    if (hasEffectRule(impact)) {
+      const effect = matchEffect(source, point, impact, received);
+      return effect && terminalIsUnguarded(source, point, effect.at, "go")
+        ? { status: "supported", reason: effect.reason } : UNKNOWN(`未确认 ${received} 进入 ${impact} 的 Go 实际操作`);
+    }
     const line = source.codeLines[point.line - 1] ?? "";
     const rce = new RegExp(`\\bexec\\.Command\\s*\\(\\s*${exact(received)}\\s*\\)\\s*\\.\\s*(?:Run|Start|Output|CombinedOutput)\\s*\\(`);
     const ssrf = new RegExp(`\\bhttp\\.Get\\s*\\(\\s*${exact(received)}\\s*\\)`);
@@ -273,6 +279,11 @@ const javaAdapter: VerificationAdapter = {
   flow(source, from, to, carrier) { return flowHop(source, from, to, carrier, "java"); },
   terminal(source, point, impact, received) {
     if (!NAME.test(received)) return UNKNOWN("终点接收值必须是单一变量");
+    if (hasEffectRule(impact)) {
+      const effect = matchEffect(source, point, impact, received);
+      return effect && terminalIsUnguarded(source, point, effect.at, "java")
+        ? { status: "supported", reason: effect.reason } : UNKNOWN(`未确认 ${received} 进入 ${impact} 的 Java 实际操作`);
+    }
     const line = source.codeLines[point.line - 1] ?? "";
     const rce = new RegExp(`java\\.lang\\.Runtime\\.getRuntime\\(\\)\\.exec\\s*\\(\\s*${exact(received)}\\s*\\)`);
     const ssrf = new RegExp(`new\\s+java\\.net\\.URL\\s*\\(\\s*${exact(received)}\\s*\\)\\.openConnection\\s*\\(\\s*\\)\\s*\\.\\s*(?:connect|getInputStream)\\s*\\(`);
@@ -322,6 +333,11 @@ const csharpAdapter: VerificationAdapter = {
   flow(source, from, to, carrier) { return flowHop(source, from, to, carrier, "csharp"); },
   terminal(source, point, impact, received) {
     if (!NAME.test(received)) return UNKNOWN("终点接收值必须是单一变量");
+    if (hasEffectRule(impact)) {
+      const effect = matchEffect(source, point, impact, received);
+      return effect && terminalIsUnguarded(source, point, effect.at, "csharp")
+        ? { status: "supported", reason: effect.reason } : UNKNOWN(`未确认 ${received} 进入 ${impact} 的 C# 实际操作`);
+    }
     const line = source.codeLines[point.line - 1] ?? "";
     const rce = new RegExp(`System\\.Diagnostics\\.Process\\.Start\\s*\\(\\s*${exact(received)}\\s*\\)`);
     const ssrf = new RegExp(`new\\s+System\\.Net\\.Http\\.HttpClient\\s*\\(\\s*\\)\\s*\\.GetAsync\\s*\\(\\s*${exact(received)}\\s*\\)`);

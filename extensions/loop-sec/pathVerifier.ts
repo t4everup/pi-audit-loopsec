@@ -5,9 +5,11 @@ import * as path from "node:path";
 import { splitLines } from "./executor.js";
 import { languageForFile, type MaskMode, type VerifierFamily } from "./languageRegistry.js";
 import { adapterFor } from "./structuredAdapters.js";
+import { hasEffectRule, matchEffect } from "./terminalEffects.js";
 
 export interface PathPoint { file: string; line: number }
 export interface HopVerification { status: "supported" | "unknown"; reason: string; received?: string }
+export interface TransferDescriptor { product: string; object: string; consumption: string; trigger?: PathPoint }
 
 export interface SourceFile { lines: string[]; codeLines: string[]; language: VerifierFamily }
 interface Definition { name: string; params: string[]; headerEnd: number; body: string; startLine: number; endLine: number }
@@ -33,6 +35,12 @@ function phpHasUnresolvedMiddleware(source: SourceFile, through: number): boolea
     !/->middleware\(\s*['"]guest['"]\s*\)/.test(source.lines[index] ?? ""));
 }
 
+function escapedAt(line: string, index: number): boolean {
+  let slashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && line[cursor] === "\\"; cursor--) slashes++;
+  return slashes % 2 === 1;
+}
+
 /** Preserve positions and indentation while hiding comments and quoted text from syntax checks. */
 export function codeOnly(lines: string[], language: MaskMode): string[] {
   let blockComment = false;
@@ -51,7 +59,7 @@ export function codeOnly(lines: string[], language: MaskMode): string[] {
       if (quote) {
         if (triple && line.slice(index, index + 3) === quote.repeat(3)) {
           quote = ""; triple = false; result += "   "; index += 3;
-        } else if (!triple && char === quote && line[index - 1] !== "\\") {
+        } else if (!triple && char === quote && !escapedAt(line, index)) {
           quote = ""; result += " "; index++;
         } else { result += " "; index++; }
         continue;
@@ -408,6 +416,101 @@ export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: Pat
   return { status: "supported", reason: `同函数内 ${carrier} 从${parameterOrigin ? "参数" : "赋值点"}传到使用点`, received: carrier };
 }
 
+const SCRIPT_SOURCE = /\.(?:js|mjs|cjs|ts|mts|cts)$/i;
+const SIMPLE_NAME = /^[A-Za-z_$][\w$]*$/;
+const UNKNOWN_HOP = (reason: string): HopVerification => ({ status: "unknown", reason });
+
+function nodeFsImported(source: SourceFile): boolean {
+  return source.lines.some((line) => /^\s*import\s+\*\s+as\s+fs\s+from\s+["'](?:node:)?fs["']\s*;?\s*$/.test(line) ||
+    /^\s*const\s+fs\s*=\s*require\(\s*["'](?:node:)?fs["']\s*\)\s*;?\s*$/.test(line));
+}
+
+function globalNodeProcess(source: SourceFile): boolean {
+  return !source.codeLines.some((line) => /\b(?:const|let|var)\s+process\b|\bfunction\s+\w+\s*\([^)]*\bprocess\b/.test(line));
+}
+
+function sourcePrefix(source: SourceFile, scope: Definition, point: PathPoint, offset: number): string {
+  return source.codeLines.slice(scope.startLine, point.line - 1).join("\n") + "\n" +
+    (source.codeLines[point.line - 1] ?? "").slice(0, offset);
+}
+
+/** A bounded file handoff: synchronous write, identical literal path, actual read and proven order. */
+export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: PathPoint,
+  carrier: string, transfer?: TransferDescriptor): HopVerification {
+  if (!SCRIPT_SOURCE.test(from.file) || from.file !== to.file || !SIMPLE_NAME.test(carrier) ||
+      transfer?.product !== "file-content" || transfer.consumption !== "file-read" || !transfer.object) {
+    return UNKNOWN_HOP("文件交接需要同文件 JS/TS、精确路径、产物与消费方式");
+  }
+  const source = readSource(projectRoot, from);
+  const target = readSource(projectRoot, to);
+  if (!source || !target || !nodeFsImported(source)) return UNKNOWN_HOP("文件交接源码或 Node fs 绑定不可核验");
+  const writer = enclosingDefinition(source, from.line - 1);
+  const reader = enclosingDefinition(target, to.line - 1);
+  if (!writer || !reader) return UNKNOWN_HOP("写入和读取函数不可定位");
+  const writeRaw = source.lines[from.line - 1] ?? "";
+  const readRaw = target.lines[to.line - 1] ?? "";
+  const write = /\bfs\.writeFileSync\s*\(\s*(["'])([^"']+)\1\s*,\s*([A-Za-z_$][\w$]*)\s*\)/.exec(writeRaw);
+  const read = /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*fs\.readFileSync\s*\(\s*(["'])([^"']+)\2\s*,\s*(["'])utf8\4\s*\)/.exec(readRaw);
+  if (!write || !read || write[2] !== transfer.object || read[3] !== transfer.object || write[3] !== carrier ||
+      !/^fs\.writeFileSync\s*\(/.test((source.codeLines[from.line - 1] ?? "").slice(write.index)) ||
+      !/^(?:const|let)\s+[A-Za-z_$][\w$]*\s*=\s*fs\.readFileSync\s*\(/.test(
+        (target.codeLines[to.line - 1] ?? "").slice(read.index))) {
+    return UNKNOWN_HOP("写入值、持久化路径或实际读取操作未能对应");
+  }
+  if (hasGuardBefore(sourcePrefix(source, writer, from, write.index), Number.MAX_SAFE_INTEGER) ||
+      hasGuardBefore(sourcePrefix(target, reader, to, read.index), Number.MAX_SAFE_INTEGER)) {
+    return UNKNOWN_HOP("文件写入或读取前有未核实的守卫");
+  }
+  if (writer.startLine === reader.startLine) {
+    if (transfer.trigger || from.line >= to.line ||
+        /\b(?:return|throw|break|continue|await|writeFileSync|unlinkSync)\b/.test(
+          source.codeLines.slice(from.line, to.line - 1).join("\n"))) {
+      return UNKNOWN_HOP("同次调用中的写入到读取顺序未证实");
+    }
+    return { status: "supported", reason: `${carrier} 写入 ${transfer.object} 后在同一函数内读为 ${read[1]}`, received: read[1] };
+  }
+  const trigger = transfer.trigger;
+  if (!trigger || trigger.file !== from.file || trigger.line <= from.line || trigger.line > writer.endLine ||
+      !SIMPLE_NAME.test(reader.name)) return UNKNOWN_HOP("跨函数文件消费缺少写入后的明确触发点");
+  const scheduleRaw = source.lines[trigger.line - 1] ?? "";
+  const scheduleCode = source.codeLines[trigger.line - 1] ?? "";
+  if (!globalNodeProcess(source) ||
+      !new RegExp(`^\\s*process\\.nextTick\\s*\\(\\s*${exactName(reader.name)}\\s*\\)\\s*;?\\s*$`).test(scheduleRaw) ||
+      !/^\s*process\.nextTick\s*\(/.test(scheduleCode) ||
+      source.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(reader.name)}\\s*\\(`).test(line)).length !== 1 ||
+      /\b(?:if|switch|while|for|return|throw|await|writeFileSync|unlinkSync)\b/.test(
+        source.codeLines.slice(from.line, trigger.line - 1).join("\n"))) {
+    return UNKNOWN_HOP("写入后触发的消费者函数或顺序未证实");
+  }
+  return { status: "supported", reason: `${carrier} 同步写入 ${transfer.object}，随后 nextTick 调用读取函数 ${reader.name}`, received: read[1] };
+}
+
+/** A concrete later-event handoff through Node's nextTick callback argument. */
+export function verifyDeferredCallHop(projectRoot: string, from: PathPoint, to: PathPoint,
+  carrier: string, transfer?: TransferDescriptor): HopVerification {
+  if (!SCRIPT_SOURCE.test(from.file) || from.file !== to.file || !SIMPLE_NAME.test(carrier) ||
+      transfer?.product !== "callback-argument" || transfer.consumption !== "handler-parameter") {
+    return UNKNOWN_HOP("事件交接需要可定位的回调参数和消费者");
+  }
+  const source = readSource(projectRoot, from);
+  const target = readSource(projectRoot, to);
+  if (!source || !target) return UNKNOWN_HOP("事件交接源码不可读");
+  const caller = enclosingDefinition(source, from.line - 1);
+  const callee = definitionAt(target, to.line - 1);
+  if (!caller || !callee || !caller.params.includes(carrier) || callee.name !== transfer.object || !callee.params[0]) {
+    return UNKNOWN_HOP("回调函数或传递参数未绑定");
+  }
+  const raw = source.lines[from.line - 1] ?? "";
+  const code = source.codeLines[from.line - 1] ?? "";
+  const call = new RegExp(`^\\s*process\\.nextTick\\s*\\(\\s*${exactName(callee.name)}\\s*,\\s*${exactName(carrier)}\\s*\\)\\s*;?\\s*$`).exec(raw);
+  if (!globalNodeProcess(source) || !call || !/^\s*process\.nextTick\s*\(/.test(code) ||
+      source.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(callee.name)}\\s*\\(`).test(line)).length !== 1 ||
+      hasGuardBefore(sourcePrefix(source, caller, from, 0), Number.MAX_SAFE_INTEGER)) {
+    return UNKNOWN_HOP("nextTick 调度或调用前守卫未证实");
+  }
+  return { status: "supported", reason: `${carrier} 经 nextTick 交给 ${callee.name} 的参数 ${callee.params[0]}`, received: callee.params[0] };
+}
+
 /** Check known terminal capabilities against the actual callee body and received parameter. */
 export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impact: string, received: string): HopVerification {
   const source = readSource(projectRoot, point);
@@ -417,6 +520,16 @@ export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impa
   const enclosing = source && (definition ?? enclosingDefinition(source, point.line - 1));
   if (!source || !enclosing || (definition && !definition.params.includes(received))) {
     return { status: "unknown", reason: "终点函数或接收参数不可识别" };
+  }
+  if (hasEffectRule(impact)) {
+    const effect = matchEffect(source, point, impact, received);
+    if (!effect) return { status: "unknown", reason: `终点未显示 ${received} 进入已执行的 ${impact} 操作` };
+    const prefix = source.codeLines.slice(enclosing.startLine, point.line - 1).join("\n") + "\n" +
+      (source.codeLines[point.line - 1] ?? "").slice(0, effect.at);
+    if (hasGuardBefore(prefix, prefix.length) || hasConditionalSuffix(source.codeLines[point.line - 1] ?? "", effect.at)) {
+      return { status: "unknown", reason: "终点操作前存在未核实的守卫" };
+    }
+    return { status: "supported", reason: effect.reason };
   }
   const rce = "(?:(?<![\\w.])(?:system|popen|exec|eval|spawn|execFile|shell_exec|passthru|proc_open|ProcessBuilder|runInNewContext)|(?:os\\.system|child_process\\.(?:exec|spawn|execFile)|subprocess\\.(?:run|Popen|call)|vm\\.runInNewContext))";
   const ssrf = "(?:fetch|http_get|urlopen|curl_exec|openConnection|requests\\.(?:get|post|request)|axios\\.(?:get|post|request)|http\\.(?:Get|Post)|client\\.Do)";

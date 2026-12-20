@@ -248,8 +248,10 @@ their matches cannot silently complete an entry-to-sink path.
 
 These are deliberately bounded source checks, not full language parsers or framework-wide authorization
 models. For example, a Go `exec.Command` object without execution and a Java `URL.openConnection()`
-without I/O remain unverified. Built-in terminal API rules currently recognize narrow RCE and SSRF
-forms. Ruby filters, Rust layers, ambiguous bindings and guards remain unknown. Other impacts rely on the located path and cited evidence without an API-specific terminal
+without I/O remain unverified. Built-in terminal API rules recognize narrow RCE, SSRF, file-write,
+deserialization and raw SQL execution forms. A constructor or query builder alone is not treated as an
+effect, and even an executed SQL call does not establish injection without data-flow evidence. Ruby filters,
+Rust layers, ambiguous bindings and guards remain unknown. Other impacts rely on the located path and cited evidence without an API-specific terminal
 verdict; the report does not claim such a check. Add a language by declaring its extensions and checks in the registry
 and implementing the `VerificationAdapter` interface in `structuredAdapters.ts`; the central path
 evaluator and report then use it without changing the goal contract. Unsupported constructs remain
@@ -267,7 +269,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
-| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and evidence IDs anchored at both ends; the source verifier checks direct calls, narrow same-function assignment/use flows, and simple PHP/Laravel route-to-controller references. Storage and later-event edges remain unverified until independently established |
+| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and evidence IDs anchored at both ends. The verifier checks direct calls, narrow local flows, simple PHP/Laravel routes, and limited Node file and nextTick handoffs with exact product, consumer and trigger evidence. The received value must match the next hop's carrier |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
@@ -281,9 +283,9 @@ because giving up is a decision the record cannot contradict. Goal acceptance ch
 transition evidence. Missing or refuted transitions leave the goal open; earlier records with only two located
 lines remain leads until updated. The source verifier currently recognizes simple direct calls in C-family,
 Python and JS/TS source, plus direct two-argument JS/TS route registrations and narrow same-function assignment/use flows. It checks a caller parameter,
-the call target and argument, the callee parameter's use, and known RCE/SSRF terminal operations. It masks
+the call target and argument, the callee parameter's use, and known RCE/SSRF/file-write/deserialization/SQL terminal operations. It masks
 comments and strings, checks cross-file imports or declarations, and leaves unproven guards unresolved.
-Callbacks, storage-to-consumer transitions, later requests, cross-service transitions, indirect calls, returned values and other forms remain unverified and
+Only a bounded synchronous Node file write/read and `process.nextTick` handoff can currently verify a storage or deferred edge. Other callbacks, later requests, cross-service transitions, indirect calls, returned values and other forms remain unverified and
 do not satisfy the goal automatically. Live goal evaluation requires the audited project root; without it the
 goal remains open. All goal scopes recheck cited project files and line numbers; goals with `exposureMode="verified"`
 also check deployment and baseline references. This is an auditable evidence trail, not automatic proof that
@@ -295,7 +297,7 @@ For goal runs, a bounded source scan independently lists likely entry registrati
 
 These matches are review prompts, not vulnerability findings. The scan excludes tests, fixtures, examples and shipped code-fix snippets, and counts the excluded paths in its scope report. Browser request calls are not treated as server-side SSRF candidates; migration SQL calls are not considered RCE bridge obligations. Distant capability-graph ancestors and requests in likely browser code remain optional exploratory leads rather than mandatory per-line review. It can still miss unfamiliar frameworks, generated routes, other languages, configuration-driven entrypoints, indirect calls, and deployment differences. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
 
-For RCE and other goals, a bounded capability graph also proposes intermediate review candidates such as SSRF, file write, authentication bypass, deserialization and template interpretation. Each possible conversion states the condition that must be checked; it never proves an edge or satisfies a goal by itself. Pending bridge candidates carry their capability slug and appear in the goal brief with priority based on distance to the target and already recorded findings. A pinned, source-only comparison against Juice Shop and Express is in [`benchmarks/README.md`](benchmarks/README.md); it records labeled misses, candidate noise, unrelated-chain checks and scan time separately from full model audit time.
+For RCE and other goals, a bounded capability graph also proposes intermediate review candidates such as SSRF, file write, authentication bypass, deserialization and template interpretation. Each possible conversion states the condition that must be checked; it never proves an edge or satisfies a goal by itself. Pending bridge candidates carry their capability slug and appear in the goal brief with priority based on distance to the target and already recorded findings. A pinned, source-only comparison across eight repositories, including Kotlin, Ruby and Rust positive and negative controls, is in [`benchmarks/README.md`](benchmarks/README.md); it records labeled misses, candidate noise, unrelated-chain checks and scan time separately from full model audit time.
 
 ### Constraints — extracted first, injected above everything
 

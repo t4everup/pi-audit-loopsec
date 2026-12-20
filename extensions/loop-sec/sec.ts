@@ -55,7 +55,8 @@ import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, res
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
-import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "./pathVerifier.js";
+import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry,
+  verifyStoredFileHop, verifyTerminalImpact } from "./pathVerifier.js";
 import { hasAnonymousEntryCheck, verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
@@ -1389,13 +1390,18 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
     Boolean(location?.file && location.line && location.file === step.file && location.line === step.line &&
       (!projectRoot || sourceCoordinateExists(projectRoot, location.file, location.line)));
   let terminalReceived: string | undefined;
+  let previousReceived: string | undefined;
   for (let index = 0; index < f.path!.length - 1; index++) {
     const from = f.path![index]!;
     const to = f.path![index + 1]!;
     const link = from.toNext;
     if (!link || link.status !== "supported" || !link.carrier?.trim() || !link.note?.trim()) {
       gaps.push(`第 ${index + 1}→${index + 2} 跳缺少已证实的数据或能力传递`);
+      previousReceived = undefined;
       continue;
+    }
+    if (previousReceived && link.carrier !== previousReceived) {
+      gaps.push(`第 ${index}→${index + 1} 跳收到 ${previousReceived}，下一跳却传递 ${link.carrier}；缺少变量变换证据`);
     }
     let fromSeen = false;
     let toSeen = false;
@@ -1408,31 +1414,53 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
         component ? [component.location, ...(component.path ?? [])] : [];
       const atFrom = locations.some((location) => at(location, from));
       const atTo = locations.some((location) => at(location, to));
-      if (!atFrom && !atTo) invalidEvidence = true;
+      const atTrigger = Boolean(link.transfer?.trigger && locations.some((location) =>
+        location?.file === link.transfer!.trigger!.file && location?.line === link.transfer!.trigger!.line));
+      if (!atFrom && !atTo && !atTrigger) invalidEvidence = true;
       if (atFrom) fromSeen = true;
       if (atTo) toSeen = true;
     }
     if (!fromSeen || !toSeen || invalidEvidence) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少两端可定位的独立证据`);
+    if (link.transfer?.trigger && !link.evidenceIds.some((id) => {
+      const observation = snapshot.observations.find((item) => item.id === id);
+      return Boolean(observation?.location && observation.location.file === link.transfer!.trigger!.file &&
+        observation.location.line === link.transfer!.trigger!.line &&
+        (!projectRoot || sourceCoordinateExists(projectRoot, observation.location.file, observation.location.line)));
+    })) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少独立的触发点证据`);
     if (projectRoot && from.file && from.line && to.file && to.line) {
       const kind = link.kind ?? "call";
       const verified = kind === "call" ? verifyDirectCallHop(projectRoot,
         { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) :
         kind === "flow" ? verifyLocalFlowHop(projectRoot,
-          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) : undefined;
-      if (!verified) gaps.push(`第 ${index + 1}→${index + 2} 跳 ${kind === "storage" ? "写入到读取" : "后续事件触发"} 缺少可独立核验的生产、持久化、消费及触发关系`);
-      else if (verified.status !== "supported") gaps.push(`第 ${index + 1}→${index + 2} 跳源码关系未证实：${verified.reason}`);
+          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) :
+        kind === "storage" ? verifyStoredFileHop(projectRoot,
+          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier, link.transfer) :
+        verifyDeferredCallHop(projectRoot,
+          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier, link.transfer);
+      if (verified.status !== "supported") gaps.push(`第 ${index + 1}→${index + 2} 跳${kind === "storage" ? "写入到读取" : kind === "trigger" ? "后续事件触发" : ""}源码关系未证实：${verified.reason}`);
+      previousReceived = verified.status === "supported" ? verified.received : undefined;
       if (index === f.path!.length - 2) terminalReceived = verified?.received;
     }
   }
   // A terminal API rule exists only for these impacts. Other outcomes still rely on
   // the located, independently checked path; do not invent an API verdict for them.
   if (projectRoot && terminalReceived && f.impact &&
-      (f.impact === "ssrf" || f.impact === "rce" || f.impact.startsWith("rce-"))) {
+      (f.impact === "ssrf" || f.impact === "rce" || f.impact.startsWith("rce-") ||
+        f.impact === "file-write" || f.impact === "deserialization" || f.impact === "sqli")) {
     const last = f.path!.at(-1)!;
     const terminal = verifyTerminalImpact(projectRoot, { file: last.file!, line: last.line! }, f.impact, terminalReceived);
     if (terminal.status !== "supported") gaps.push(`终点能力未证实：${terminal.reason}`);
   }
   return gaps;
+}
+
+function pathTransitionText(step: SecFindingStep): string {
+  const link = step.toNext!;
+  const transfer = link.transfer
+    ? `；产物 ${link.transfer.product}，对象 ${link.transfer.object}，消费 ${link.transfer.consumption}` +
+      (link.transfer.trigger ? `，触发 ${link.transfer.trigger.file}:${link.transfer.trigger.line}` : "")
+    : "";
+  return `→ ${link.kind ?? "call"}/${link.status}: ${link.carrier} — ${link.note}${transfer} [${link.evidenceIds.join(", ")}]`;
 }
 
 function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
@@ -3124,7 +3152,7 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
       (goal?.preAuth === true ? " preAuth=true" : ""));
     lines.push('            path=[{file:"…",line:1,detail:"调用下一跳",toNext:{kind:"call",status:"supported",carrier:"input",evidenceIds:["O-0001","O-0002"],note:"把 input 作为实参传入"}},{file:"…",line:9,detail:"接收并使用参数"}]');
     lines.push("仅在证据支持时填写该 impact；链尚未到终点就记录当前能力与未证跳，不要照抄示例。");
-    lines.push("源码核验可识别简单直接调用、双参数 JS/TS 路由注册和同函数赋值/使用；存储后消费、后续请求触发、跨服务、回调、返回值传递或未解守卫保持未证实，不算目标达成。");
+    lines.push("源码核验可识别简单直接调用、双参数 JS/TS 路由注册、同函数赋值/使用，以及已精确核对产物、消费者和触发点的少数 Node 文件交接与 nextTick 回调。其他存储后消费、后续请求、跨服务、复杂回调或未解守卫保持未证实，不算目标达成。");
   } else {
     lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
     lines.push('            chainOf=["F-0001", "F-0007"] impact="rce-arbitrary" preAuth=true');
@@ -4460,7 +4488,7 @@ export function renderDeepSeedNote(f: SecFinding, parentDir: string, directive?:
     out.push("");
     f.path.forEach((step, i) => {
       out.push(`${i + 1}. ${step.file ? `${step.file}${step.line ? `:${step.line}` : ""} — ` : ""}${step.detail}`);
-      if (step.toNext) out.push(`   → ${step.toNext.kind ?? "call"}/${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]`);
+      if (step.toNext) out.push(`   ${pathTransitionText(step)}`);
     });
     out.push("");
     out.push("**每一步都要重新对一眼源码。** 一份父运行写的调用链是结论，不是证据。");
@@ -6691,7 +6719,7 @@ function renderSecFinding(
     const body = f.path
       .map((step, i) =>
         step.file
-          ? `${i + 1}. ${step.file}${step.line ? `:${step.line}` : ""}\n   ${step.detail}${step.toNext ? `\n   → ${step.toNext.kind ?? "call"}/${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]` : ""}`
+          ? `${i + 1}. ${step.file}${step.line ? `:${step.line}` : ""}\n   ${step.detail}${step.toNext ? `\n   ${pathTransitionText(step)}` : ""}`
           : `${i + 1}. ${step.detail}`,
       )
       .join("\n");

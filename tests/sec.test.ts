@@ -8447,6 +8447,52 @@ test("a public route, handler call and same-function flow can form a source-chec
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
 });
 
+test("a file handoff closes a goal only when its artifact and later trigger are independently evidenced", () => {
+  const cwd = seeded();
+  goalRun(cwd, "确认文件写入后读取执行的链路");
+  const goal = recordGoal(cwd, { text: "确认代码执行链", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  fs.writeFileSync(path.join(cwd, "routes.ts"), 'import { handler } from "./app";\nrouter.get("/run", handler);\n');
+  fs.writeFileSync(path.join(cwd, "app.ts"), ['import * as fs from "node:fs";', "export function handler(input) {",
+    ' fs.writeFileSync("/tmp/loopsec-payload", input);', " process.nextTick(consume);", "}",
+    "function consume() {", ' const code = fs.readFileSync("/tmp/loopsec-payload", "utf8");',
+    " eval(code);", "}"].join("\n"));
+  const steps = supportedGoalPath(cwd, [
+    { file: "routes.ts", line: 2, detail: "route registration" },
+    { file: "app.ts", line: 2, detail: "handler input" },
+    { file: "app.ts", line: 3, detail: "synchronous file write" },
+    { file: "app.ts", line: 7, detail: "later file read" },
+    { file: "app.ts", line: 8, detail: "evaluate read bytes" },
+  ], "input");
+  steps[1]!.toNext!.kind = "flow";
+  steps[2]!.toNext!.kind = "storage";
+  steps[2]!.toNext!.transfer = { product: "file-content", object: "/tmp/loopsec-payload",
+    consumption: "file-read", trigger: { file: "app.ts", line: 4 } };
+  steps[3]!.toNext!.kind = "flow";
+  steps[3]!.toNext!.carrier = "code";
+  const finding = recordFinding(cwd, { title: "File-backed execution", category: "rce", file: "app.ts", line: 8,
+    impact: "rce-arbitrary", path: steps });
+  assert.equal(finding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+  assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /触发点证据/);
+  const trigger = recordObservation(cwd, { text: "nextTick schedules the consumer after the synchronous write",
+    location: { file: "app.ts", line: 4 } });
+  assert.equal(trigger.ok, true);
+  if (!trigger.ok) return;
+  steps[2]!.toNext!.evidenceIds.push(trigger.value.id);
+  assert.equal(updateFinding(cwd, finding.value.id, { path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  steps[3]!.toNext!.carrier = "input";
+  assert.equal(updateFinding(cwd, finding.value.id, { path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+  assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /缺少变量变换证据/);
+  steps[3]!.toNext!.carrier = "code";
+  steps[2]!.toNext!.transfer!.object = "/tmp/unrelated";
+  assert.equal(updateFinding(cwd, finding.value.id, { path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+});
+
 test("a matched goal keeps pursuing and combining queued leads before completion", () => {
   const cwd = seeded();
   goalRun(cwd, "认证前代码执行审计");
