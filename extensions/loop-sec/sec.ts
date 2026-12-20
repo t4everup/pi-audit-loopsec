@@ -54,6 +54,7 @@ import * as path from "node:path";
 import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
+import { splitLines } from "./executor.js";
 import {
   allowDestructiveProbesOf,
   coverageEveryRoundsOf,
@@ -1325,7 +1326,7 @@ function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
   });
 }
 
-export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot): boolean {
+export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot, projectRoot?: string): boolean {
   if (f.impact !== goal.impact) return false;
   if (f.pursuitClosed) return false;
   if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
@@ -1335,6 +1336,10 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
     if (f.publicReach !== true || !locatedChain(f) || !snapshot || deployment?.status !== "assessed" ||
         checkedCoverage(snapshot, [deployment]).length > 0 || baseline?.status !== "assessed" ||
         checkedCoverage(snapshot, [baseline]).length > 0) return false;
+    if (projectRoot && (deployment.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id)) ||
+        baseline.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id)) ||
+        f.path!.some((step) => !step.file || !step.line || !sourceCoordinateExists(projectRoot, step.file, step.line)) ||
+        (f.location && !sourceCoordinateExists(projectRoot, f.location.file, f.location.line)))) return false;
   }
   if (goal.authPath === "direct" && f.preAuth !== true) return false;
   if (goal.authPath === "bypass" && !bypassChain(f, snapshot)) return false;
@@ -1486,6 +1491,21 @@ function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads:
   return errors;
 }
 
+/** Only changes to evidence-linked claims advance audit progress; prose and task wording are memory. */
+function researchEvidenceSignature(coverage: GoalCoverageItem[], threads: GoalThread[]): string {
+  const ids = (values: string[]): string[] => [...new Set(values)].sort();
+  const axes = coverage.filter((item) => item.evidenceIds.length > 0)
+    .map((item) => [item.axis, item.status, ids(item.evidenceIds)])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  const chains = threads.filter((thread) => thread.evidenceIds.length > 0 ||
+    (thread.hops ?? []).some((hop) => hop.evidenceIds.length > 0))
+    .map((thread) => [thread.id, thread.status, ids(thread.evidenceIds),
+      (thread.hops ?? []).map((hop) => [hop.from, hop.to, hop.status, ids(hop.evidenceIds)])
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1])))])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  return JSON.stringify([axes, chains]);
+}
+
 /**
  * Merge a patch into the run's research memory and write it to the log.
  *
@@ -1593,6 +1613,9 @@ export function recordResearch(
     };
   }
 
+  const evidenceMoved = researchEvidenceSignature(coverage, threads) !==
+    researchEvidenceSignature(prev.coverage ?? [], prev.threads ?? []);
+
   if (prev.direction && direction && prev.direction !== direction) {
     const closed = asText(patch.closedThread).replace(/\s+/g, " ").trim();
     // 12, not 20: a complete Chinese closure reason is often a dozen characters ("线二的最后一跳是架构边界").
@@ -1618,6 +1641,8 @@ export function recordResearch(
 
   const research: SecResearch = {
     at,
+    ...(evidenceMoved ? { evidenceRound: loop.round }
+      : prev.evidenceRound !== undefined ? { evidenceRound: prev.evidenceRound } : {}),
     round: loop.round,
     ...(direction ? { direction: clip(direction, RESEARCH_LIMITS.line) } : {}),
     ...(why ? { why: clip(why, RESEARCH_LIMITS.line) } : {}),
@@ -1846,9 +1871,9 @@ export function describeApproach(a: GoalApproach): string {
   return bits.join(" · ");
 }
 
-export function goalMatches(snapshot: TreeSnapshot, goal: SecGoal): SecFinding[] {
+export function goalMatches(snapshot: TreeSnapshot, goal: SecGoal, projectRoot?: string): SecFinding[] {
   const requireReproduced = goal.requireReproduced === true;
-  return snapshot.findings.filter((f) => goalSatisfiedBy(goal, f, requireReproduced, snapshot));
+  return snapshot.findings.filter((f) => goalSatisfiedBy(goal, f, requireReproduced, snapshot, projectRoot));
 }
 
 export interface GoalState {
@@ -1871,9 +1896,9 @@ export interface GoalState {
  * \`abandoned\` is the one state that IS read, because giving up is a decision the record cannot contradict —
  * there is no evidence that "un-abandons" a goal, and inventing one would let the loop silently resume it.
  */
-export function goalStates(snapshot: TreeSnapshot, goals: readonly SecGoal[]): GoalState[] {
+export function goalStates(snapshot: TreeSnapshot, goals: readonly SecGoal[], projectRoot?: string): GoalState[] {
   return goals.map((goal) => {
-    const matched = goalMatches(snapshot, goal).map((f) => f.id);
+    const matched = goalMatches(snapshot, goal, projectRoot).map((f) => f.id);
     const met = goal.state === "abandoned" ? false : matched.length >= Math.max(1, goal.count);
     return { goal, met, matched, shortBy: Math.max(0, Math.max(1, goal.count) - matched.length) };
   });
@@ -1892,8 +1917,40 @@ export function allGoalsSettled(states: readonly GoalState[]): boolean {
   return states.every((st) => st.met || st.goal.state === "abandoned");
 }
 
+/** A recorded coordinate must still point into the current source tree at evaluation time. */
+function sourceCoordinateExists(projectRoot: string, file: string, line?: number): boolean {
+  try {
+    const root = fs.realpathSync(projectRoot);
+    const target = fs.realpathSync(path.resolve(projectRoot, file));
+    const relative = path.relative(root, target);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+    const stat = fs.statSync(target);
+    if (!stat.isFile()) return false;
+    if (line === undefined) return true;
+    if (!Number.isInteger(line) || line < 1 || stat.size > 2_000_000) return false;
+    const content = fs.readFileSync(target, "utf8");
+    return line <= splitLines(content).length;
+  } catch {
+    return false;
+  }
+}
+
+function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: string): boolean {
+  const observation = snapshot.observations.find((item) => item.id === id);
+  if (observation) return observation.location
+    ? sourceCoordinateExists(projectRoot, observation.location.file, observation.location.line)
+    : (observation.files?.length ?? 0) > 0 && observation.files!.every((file) => sourceCoordinateExists(projectRoot, file));
+  const finding = snapshot.findings.find((item) => item.id === id);
+  if (finding) return finding.location
+    ? sourceCoordinateExists(projectRoot, finding.location.file, finding.location.line)
+    : (finding.path?.length ?? 0) > 0 && finding.path!.every((step) =>
+      step.file && step.line && sourceCoordinateExists(projectRoot, step.file, step.line));
+  const surface = snapshot.surfaces.find((item) => item.id === id);
+  return Boolean(surface?.location && sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
+}
+
 /** A reached finding is a milestone; the audit is complete only when its declared scope is accounted for. */
-export function goalAuditReadiness(snapshot: TreeSnapshot): { complete: boolean; gaps: string[] } {
+export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string): { complete: boolean; gaps: string[] } {
   const loop = snapshot.loop;
   if (!loop || !Array.isArray(loop.goals)) return { complete: true, gaps: [] };
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
@@ -1928,6 +1985,25 @@ export function goalAuditReadiness(snapshot: TreeSnapshot): { complete: boolean;
     finding.severity && severityRank(finding.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
     !finding.pursuitClosed && depthReasons(finding, false).length > 0);
   if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
+  if (projectRoot && objectiveRequirements(loop.objective).publicReach && gaps.length === 0) {
+    for (const axis of required) {
+      const item = coverage.find((entry) => entry.axis === axis);
+      if (item && item.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id))) {
+        gaps.push(`${axis} 引用的项目文件或行号未核实`);
+      }
+    }
+    for (const state of goalStates(snapshot, loop.goals)) {
+      if (!state.met || !state.goal.publicReach) continue;
+      for (const id of state.matched) {
+        const finding = snapshot.findings.find((item) => item.id === id);
+        if (finding && (!finding.path?.every((step) =>
+          step.file && step.line && sourceCoordinateExists(projectRoot, step.file, step.line)) ||
+          (finding.location && !sourceCoordinateExists(projectRoot, finding.location.file, finding.location.line)))) {
+          gaps.push(`${id} 公网调用链引用的项目文件或行号未核实`);
+        }
+      }
+    }
+  }
   return { complete: gaps.length === 0, gaps };
 }
 
@@ -1941,6 +2017,10 @@ function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
   if (threads) return `${threads[1]} candidate chains remain unresolved`;
   const leads = /^(\d+) 条高价值线索仍未结案$/.exec(gap);
   if (leads) return `${leads[1]} high-value leads remain unresolved`;
+  const sourceAxis = /^(entry|auth|flow|sink|deployment|baseline) 引用的项目文件或行号未核实$/.exec(gap);
+  if (sourceAxis) return `${sourceAxis[1]} cites an unverified project source location`;
+  const sourceFinding = /^(F-\d+) 公网调用链引用的项目文件或行号未核实$/.exec(gap);
+  if (sourceFinding) return `${sourceFinding[1]} cites an unverified project source location`;
   if (gap === "尚未列出入口攻击面") return "no entrypoint has been enumerated";
   return gap;
 }
@@ -2379,11 +2459,11 @@ export function renderSecGoalBrief(
 }
 
 /** The compact goal + constraint block carried by every later brief. */
-export function renderGoalBlock(snapshot: TreeSnapshot): string {
+export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): string {
   const goals = snapshot.loop?.goals;
   if (!Array.isArray(goals)) return "";
   const constraints = snapshot.loop?.constraints ?? [];
-  const states = goalStates(snapshot, goals);
+  const states = goalStates(snapshot, goals, projectRoot);
   const lines: string[] = [];
   lines.push(`--- 目标（${goalTally(states)}）---`);
   if (states.length === 0) {
@@ -4130,6 +4210,8 @@ export function nextPursuit(
  * already recorded unless it is told.
  */
 export interface SecBriefOptions {
+  /** Project root for validating source-backed goal evidence in research briefs. */
+  projectRoot?: string;
   /** Depth rounds one item may be given. See `SEC_DIG_BUDGET`. */
   digBudget?: number;
   /**
@@ -4216,9 +4298,10 @@ export interface SecBriefOptions {
 function renderStall(loop: AuditLoopState | null | undefined): string {
   if (!loop || loop.plateauWindow <= 0) return "";
   const left = Math.max(0, loop.plateauWindow - loop.stallRounds);
-  if (loop.stallRounds === 0) return `UNPRODUCTIVE ROUNDS: 0/${loop.plateauWindow} — the run stops if this reaches ${loop.plateauWindow}.`;
+  const outcome = Array.isArray(loop.goals) ? "PAUSES for review" : "STOPS";
+  if (loop.stallRounds === 0) return `UNPRODUCTIVE ROUNDS: 0/${loop.plateauWindow} — the run ${outcome} if this reaches ${loop.plateauWindow}.`;
   return (
-    `UNPRODUCTIVE ROUNDS: ${loop.stallRounds}/${loop.plateauWindow} — **${left} more and this run STOPS.** ` +
+    `UNPRODUCTIVE ROUNDS: ${loop.stallRounds}/${loop.plateauWindow} — **${left} more and this run ${outcome}.** ` +
     "An examined item is what resets it; if you are about to try the same angle again, try a different one."
   );
 }
@@ -4656,6 +4739,18 @@ export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "dig
   return out;
 }
 
+/** Keep an unfinished candidate line in view even when activeThread was not explicitly set. */
+export function nextGoalThread(snapshot: TreeSnapshot): GoalThread | null {
+  const research = snapshot.loop?.research;
+  const open = (research?.threads ?? []).filter((thread) => thread.status === "open");
+  if (open.length === 0) return null;
+  const active = open.find((thread) => thread.id === research?.activeThread);
+  if (active) return active;
+  const evidenceCount = (thread: GoalThread): number => thread.evidenceIds.length +
+    (thread.hops ?? []).filter((hop) => hop.status === "supported").length;
+  return [...open].sort((a, b) => evidenceCount(b) - evidenceCount(a) || a.id.localeCompare(b.id))[0]!;
+}
+
 /**
  * The evidence ledger, in the four states the report and the brief both use.
  *
@@ -4708,7 +4803,7 @@ export function renderContinueBrief(
   const r = snapshot.loop?.research;
   const lines: string[] = [];
   const spent = r?.threadRound ?? 1;
-  const active = (r?.threads ?? []).find((thread) => thread.id === r?.activeThread && thread.status === "open");
+  const active = nextGoalThread(snapshot);
   lines.push(`[SEC ROUND ${round} — RESEARCH · CONTINUE: ${clip(active?.hypothesis ?? r?.direction ?? "", 80)}]`);
   lines.push("");
   lines.push(`Objective: ${objective}`);
@@ -4719,6 +4814,7 @@ export function renderContinueBrief(
   lines.push("");
   if (active) {
     lines.push(`**正在追 ${active.id}**：${active.hypothesis}`);
+    if (r?.activeThread !== active.id) lines.push("这条开放候选链由待办状态选出；用 `activeThread` 保留当前方向，或记录证据后结案。");
     if (active.evidenceIds.length > 0) lines.push(`**已钉住**：${active.evidenceIds.join(", ")}`);
     for (const hop of active.hops ?? []) lines.push(`- ${hop.from} → ${hop.to} [${hop.status}] ${hop.note}${hop.evidenceIds.length > 0 ? `（${hop.evidenceIds.join(", ")}）` : ""}`);
     if (active.missing.length > 0) lines.push(`**还缺的跳**：${active.missing.join("；")}`);
@@ -4833,9 +4929,9 @@ export function renderResearchBrief(
   const memory = renderResearchMemory(snapshot, "full");
   lines.push(...memory);
   lines.push("");
-  const audit = goalAuditReadiness(snapshot);
+  const audit = goalAuditReadiness(snapshot, opts.projectRoot);
   if (!audit.complete) {
-    if (Array.isArray(snapshot.loop?.goals) && allGoalsSettled(goalStates(snapshot, snapshot.loop.goals))) {
+    if (Array.isArray(snapshot.loop?.goals) && allGoalsSettled(goalStates(snapshot, snapshot.loop.goals, opts.projectRoot))) {
       lines.push("**目标已有命中记录。现在优先交代审计范围与未解线索，完成后运行才会结束。**");
     }
     if (!snapshot.surfaces.some((item) => item.kind === "entrypoint")) {
@@ -5610,7 +5706,7 @@ export function renderSecReport(
   // findings are evidence toward it, not the deliverable itself. The one question the operator asked is
   // answered at the top: did it get what it went for.
   if (Array.isArray(snapshot.loop?.goals)) {
-    const states = goalStates(snapshot, snapshot.loop!.goals);
+    const states = goalStates(snapshot, snapshot.loop!.goals, projectRoot);
     lines.push(t.goalsTitle(goalTally(states, lang)));
     lines.push("");
     if (states.length > 0) {
@@ -5638,7 +5734,7 @@ export function renderSecReport(
         }
       }
       lines.push("");
-      const audit = goalAuditReadiness(snapshot);
+      const audit = goalAuditReadiness(snapshot, projectRoot);
       lines.push(lang === "zh"
         ? `**审计范围状态**：${audit.complete ? "已评估所登记的范围" : "仍有未交代项目"}`
         : `**Audit scope**: ${audit.complete ? "registered scope assessed" : "open scope gaps"}`);
@@ -6430,8 +6526,7 @@ export function secRoundBrief(
     // fresh assignment. That distinction is what makes depth possible: a fresh brief every round invites the
     // model to treat an inconclusive attempt as a finished line and pick something easier.
     const threadRound = snapshot.loop?.research?.threadRound ?? 0;
-    if (threadRound >= 2 || (snapshot.loop?.research?.threads ?? []).some((thread) =>
-      thread.id === snapshot.loop?.research?.activeThread && thread.status === "open")) {
+    if (threadRound >= 2 || nextGoalThread(snapshot)) {
       return withWrapUp(renderContinueBrief(snapshot, objective, round, opts), wrapUp);
     }
     return withWrapUp(renderResearchBrief(snapshot, objective, round, opts), wrapUp);

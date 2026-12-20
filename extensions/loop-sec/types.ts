@@ -1277,6 +1277,8 @@ export interface SecConstraint {
  */
 export interface SecResearch {
   at: string;
+  /** Last round that changed evidence-backed coverage or a candidate chain; prose edits do not advance it. */
+  evidenceRound?: number;
   /** The round this state was last updated in. */
   round: number;
   /** What I am researching now, in one sentence. */

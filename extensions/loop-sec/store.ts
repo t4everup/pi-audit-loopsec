@@ -1358,6 +1358,8 @@ function normalizeResearch(value: unknown): SecResearch | null {
   });
   return {
     at: typeof o.at === "string" ? o.at : "",
+    ...(typeof o.evidenceRound === "number" && Number.isInteger(o.evidenceRound) && o.evidenceRound >= 0
+      ? { evidenceRound: o.evidenceRound } : {}),
     round: typeof o.round === "number" && Number.isFinite(o.round) ? Math.max(0, Math.floor(o.round)) : 0,
     ...(str(o.direction) ? { direction: str(o.direction)! } : {}),
     ...(str(o.why) ? { why: str(o.why)! } : {}),

@@ -465,7 +465,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 `  ${GOAL_START_USAGE}`,
                 "                                      round 1 declares GOALS + CONSTRAINTS; the run",
                 "                                      COMPLETES after goals, scope review, and queued pursuit/combine work settle,",
-                "                                      and a plateau stop is reported as a FAILURE.",
+                "                                      a progress plateau pauses for review and can be resumed.",
                 "                                      Goals check impact, reachability, auth path,",
                 "                                      evidence, assumptions and blockers; nothing is sealed",
                 "                                      by asserting it. sec_goal / sec_constraint.",

@@ -5775,10 +5775,14 @@ function goalRun(cwd: string, objective = "认证前漏洞审计"): void {
 }
 
 function assessGoalAxes(cwd: string): void {
+  const axisFiles = {
+    entry: "src/http/router.c", auth: "src/auth/session.c",
+    flow: "src/http/server.c", sink: "src/util/shell.c",
+  } as const;
   const coverage = (["entry", "auth", "flow", "sink"] as const).map((axis) => {
     const observed = recordObservation(cwd, {
       text: `Evidence for ${axis} was reviewed against the route-to-sink path in this fixture.`,
-      location: { file: `${axis}.py`, line: 1 },
+      location: { file: axisFiles[axis], line: 1 },
     });
     if (!observed.ok) return assert.fail(observed.errors.join("; "));
     return { axis, status: "assessed" as const, evidenceIds: [observed.value.id], note: `${axis} reviewed` };
@@ -5832,9 +5836,7 @@ test("the run is NOT complete while a goal is still open, and IS complete when e
   assert.equal(loadSec(cwd).snapshot.loop?.status, "complete");
 });
 
-test("a goal run stopped by the PLATEAU reports what it did not reach", () => {
-  // A plateau stop is a FAILURE to reach the goals, not an ending — the difference between "an audit that
-  // finished" and "an audit that ran out of road".
+test("a goal run paused by the plateau reports what it did not reach", () => {
   const cwd = seeded();
   saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 2, goals: [] });
@@ -5851,8 +5853,8 @@ test("a goal run stopped by the PLATEAU reports what it did not reach", () => {
       break;
     }
   }
-  assert.ok(last, "it stopped");
-  assert.equal(last!.action, "stopped", "STOPPED, not complete");
+  assert.ok(last, "it paused");
+  assert.equal(last!.action, "paused", "PAUSED for review, not complete");
   assert.match(last!.reason, /plateau/);
   assert.match(last!.reason, /0\/1 目标达成/, "and it says nothing was reached");
   assert.match(last!.reason, /未达成/);
@@ -6002,7 +6004,7 @@ test("a goal run that keeps NOT declaring is told, instead of burning rounds sil
   assert.match(again, /sec_goal/);
 });
 
-test("a goal run that NEVER declares stops on the plateau with a reason that does not pretend", () => {
+test("a goal run that NEVER declares pauses on the plateau with a reason that does not pretend", () => {
   const cwd = seeded();
   saveSettings(cwd, { reconRounds: 1, allowCommandProbes: false, coverageEveryRounds: 100, surfaceRounds: 0 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 2, goals: [] });
@@ -6016,7 +6018,7 @@ test("a goal run that NEVER declares stops on the plateau with a reason that doe
     }
   }
   assert.ok(last);
-  assert.equal(last!.action, "stopped");
+  assert.equal(last!.action, "paused");
   assert.match(last!.reason, /从未声明任何目标/, "not '0/0 goals reached'");
 });
 
@@ -6202,7 +6204,7 @@ test("the GOAL-DISTANCE plateau needs IDLENESS too: producing every round never 
   assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
 });
 
-test("the PLATEAU stop names what the run actually reached — the job the removed guard was doing", () => {
+test("the PLATEAU pause names what the run actually reached — the job the removed guard was doing", () => {
   // The other half: producing nothing AND getting no closer. That is a dry well, and the reason has to say
   // what the run actually reached rather than only "0/1 目标达成".
   const cwd = seeded();
@@ -6224,8 +6226,8 @@ test("the PLATEAU stop names what the run actually reached — the job the remov
     const t = tickLoop(cwd, loadSec(cwd).snapshot);
     if (t.action !== "sent") { stopped = { action: t.action, reason: String(t.reason) }; break; }
   }
-  assert.notEqual(stopped, null, "a dry run must stop");
-  assert.equal(stopped!.action, "stopped");
+  assert.notEqual(stopped, null, "a dry run must pause");
+  assert.equal(stopped!.action, "paused");
   assert.match(stopped!.reason, /plateau/, "the progress plateau, which is the only automatic stopper");
   assert.match(stopped!.reason, /最接近的一次/, "and it says how close the run got");
   assert.match(stopped!.reason, /还差|个门未开/);
@@ -7410,10 +7412,7 @@ test("REGRESSION: assumptions / impact / surfaceId can be UPDATED — the ninth 
   assert.equal(loadSec(cwd).snapshot.findings[0]!.surfaceId, loadSec(cwd).snapshot.surfaces[0]!.id);
 });
 
-test("a research round that only THINKS FURTHER is still progress — the plateau must not punish it", () => {
-  // `produced` looked at findings, statuses and observations. A round that read four files, changed its mind
-  // about the direction and wrote that down scored as NOTHING — punishing exactly what the autonomous round
-  // exists to do.
+test("prose-only research stays in the diary but does not reset the progress plateau", () => {
   const cwd = seeded();
   saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3, goals: [] });
@@ -7422,29 +7421,45 @@ test("a research round that only THINKS FURTHER is still progress — the platea
   recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
   for (let i = 0; i < 4; i += 1) {
     modelActed();
-    // Nothing but memory: no finding, no observation, no surface item.
     recordResearch(cwd, { direction: `方向 ${i}`, why: `因为第 ${i} 轮的证据`, next: `下一步 ${i}` });
     const t = tickLoop(cwd, loadSec(cwd).snapshot);
-    assert.equal(t.action, "sent", `round ${i + 1} must not be counted against the plateau`);
-    assert.equal(loadSec(cwd).snapshot.loop!.stallRounds, 0);
+    assert.equal(t.action, i < 3 ? "sent" : "paused");
+    assert.equal(loadSec(cwd).snapshot.loop!.stallRounds, i);
   }
-  // And it IS visible in the round record, so the report can say the run was thinking. The record of the
-  // last research round is only FILLED when that round is evaluated — which is one tick later, because the
-  // record is created on prepare. So the diary is read one round behind, which is the honest view.
+  const evaluated = loadSec(cwd).snapshot.roundRecords.filter((r) => r.kind === "research" && (r.detail ?? "") !== "");
+  const withMemory = evaluated.filter((r) => /research memory updated/.test(r.detail ?? ""));
+  assert.ok(withMemory.length > 0);
+  assert.match(withMemory.at(-1)!.detail ?? "", /方向/);
+  assert.match(loadSec(cwd).snapshot.loop?.pausedReason ?? "", /resume/);
+  assert.equal(resumeLoop(cwd, loadSec(cwd).snapshot, {}).ok, true);
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0);
+});
+
+test("evidence-linked coverage advances research once; editing its note does not", () => {
+  const cwd = seeded();
+  goalRun(cwd);
   modelActed();
   tickLoop(cwd, loadSec(cwd).snapshot);
-  const evaluated = loadSec(cwd).snapshot.roundRecords.filter((r) => r.kind === "research" && (r.detail ?? "") !== "");
-  assert.ok(evaluated.length > 0, "at least one research round was judged");
-  // The LAST evaluated research round is the one prepared a moment ago, before its own memory was written —
-  // so it correctly reads "nothing recorded yet". The diary has to be read one round behind, which is the
-  // honest view: a round is judged by what FOLLOWED its brief.
-  const withMemory = evaluated.filter((r) => /research memory updated/.test(r.detail ?? ""));
-  assert.ok(withMemory.length > 0, );
-  assert.match(withMemory.at(-1)!.detail ?? "", /方向/);
+  recordGoal(cwd, { text: "找到认证前绕过链", impact: "auth-bypass", preAuth: true });
+  const observation = recordObservation(cwd, {
+    text: "The public route is registered in the router", location: { file: "src/http/router.c", line: 1 },
+  });
+  if (!observation.ok) return assert.fail(observation.errors.join("; "));
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const coverage = { axis: "entry" as const, status: "assessed" as const,
+    evidenceIds: [observation.value.id], note: "route registered" };
+  assert.equal(recordResearch(cwd, { coverage: [coverage] }).ok, true);
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 0);
+  assert.equal(recordResearch(cwd, { coverage: [{ ...coverage, note: "route registration reviewed again" }] }).ok, true);
+  modelActed();
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(loadSec(cwd).snapshot.loop?.stallRounds, 1);
 });
 
 test("a research round that records NOTHING still counts against the plateau", () => {
-  // The other side of the same rule: the memory is a fair signal only because writing it is real work.
   const cwd = seeded();
   saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 3, goals: [] });
@@ -7474,6 +7489,8 @@ test("a research round that records NOTHING still counts against the plateau", (
 
 test("an uncapped goal run keeps going — 30 productive research rounds do not stop it", () => {
   const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "src/http/router.c"),
+    Array.from({ length: 30 }, (_, i) => `route_branch_${i + 1}();`).join("\n"));
   saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 12, goals: [] });
   assert.equal(loadSec(cwd).snapshot.loop?.maxRounds, 0, "no round cap by default");
@@ -7482,6 +7499,7 @@ test("an uncapped goal run keeps going — 30 productive research rounds do not 
   recordGoal(cwd, { text: "找到一条认证前绕过链", impact: "auth-bypass", preAuth: true });
   for (let i = 1; i <= 30; i += 1) {
     modelActed();
+    recordObservation(cwd, { text: `Reviewed route branch ${i} and its guard`, location: { file: "src/http/router.c", line: i } });
     recordResearch(cwd, { direction: `方向 ${i}`, why: `第 ${i} 轮的证据`, next: `下一步 ${i}` });
     const t = tickLoop(cwd, loadSec(cwd).snapshot);
     assert.equal(t.action, "sent", `round ${i} was stopped: ${t.reason}`);
@@ -7515,10 +7533,12 @@ test("an operator-imposed budget PAUSES and says it is a budget, not a conclusio
 });
 
 test("the GOAL-DISTANCE guard also requires the run to be IDLE — otherwise it is a round cap in disguise", () => {
-  // Measured on an uncapped autonomous run: 26 rounds of real research, memory written every round, and this
+  // Measured on an uncapped autonomous run: 26 rounds of real research, evidence written every round, and this
   // guard killed it at 25 because `closest` had not improved yet. `met`/`closest` are about the FINISH LINE; a
   // run can spend twenty productive rounds building the understanding needed to reach it.
   const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "src/auth/session.c"),
+    Array.from({ length: 14 }, (_, i) => `auth_branch_${i + 1}();`).join("\n"));
   saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "x", plateauWindow: 4, goals: [] });
   modelActed();
@@ -7527,6 +7547,7 @@ test("the GOAL-DISTANCE guard also requires the run to be IDLE — otherwise it 
   // flatLimit is max(12, 4*2) = 12 rounds; every one of them is productive, so stallRounds stays 0.
   for (let i = 1; i <= 14; i += 1) {
     modelActed();
+    recordObservation(cwd, { text: `Reviewed auth branch ${i} and its guard`, location: { file: "src/auth/session.c", line: i } });
     recordResearch(cwd, { direction: `方向 ${i}`, why: `证据 ${i}`, next: `下一步 ${i}` });
     const t = tickLoop(cwd, loadSec(cwd).snapshot);
     assert.equal(t.action, "sent", `the distance guard fired on a productive run at round ${i}: ${t.reason}`);
@@ -7896,6 +7917,21 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /缺少独立证据/);
   assessGoalAxes(cwd);
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "a recorded path is not yet source-backed");
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /项目文件或行号未核实/);
+  fs.writeFileSync(path.join(cwd, "routes.py"), "# listener\nroute('/public')\n");
+  fs.writeFileSync(path.join(cwd, "sink.py"), Array.from({ length: 10 }, (_, i) =>
+    i === 9 ? "exec(value)" : `# line ${i + 1}`).join("\n"));
+  fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
+  fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true);
+  const validPath = loadSec(cwd).snapshot.findings.find((finding) => finding.id === direct.value.id)!.path!;
+  updateFinding(cwd, direct.value.id, { path: [{ ...validPath[0]!, file: "../outside.py" }, validPath[1]!] });
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /公网调用链引用的项目文件或行号未核实/);
+  updateFinding(cwd, direct.value.id, { path: [validPath[0]!, { ...validPath[1]!, line: 99 }] });
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /公网调用链引用的项目文件或行号未核实/);
+  updateFinding(cwd, direct.value.id, { path: validPath });
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
 });
 
@@ -7973,6 +8009,27 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a blocked dependency invalidates the chain");
   updateFinding(cwd, bypass.value.id, { blockers: [], pursuitClosed: "the bypass is refuted in this deployment" });
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a refuted dependency cannot satisfy the goal");
+});
+
+test("an open candidate chain is continued even when activeThread was omitted", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  recordGoal(cwd, { text: "找到认证前绕过链", impact: "auth-bypass", preAuth: true });
+  const one = recordObservation(cwd, { text: "The public route is registered", location: { file: "src/http/router.c", line: 1 } });
+  const two = recordObservation(cwd, { text: "The authentication guard checks the session", location: { file: "src/auth/session.c", line: 1 } });
+  if (!one.ok || !two.ok) return assert.fail("observations must record");
+  const result = recordResearch(cwd, { threads: [
+    { id: "T-0001", hypothesis: "weaker line", status: "open", evidenceIds: [one.value.id],
+      missing: ["sink"], next: "read sink" },
+    { id: "T-0002", hypothesis: "route to guard", status: "open", evidenceIds: [one.value.id, two.value.id],
+      missing: ["bypass edge"], next: "trace guard branch" },
+  ] });
+  assert.equal(result.ok, true, result.ok ? "" : result.errors.join("; "));
+  const round = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(round.action, "sent");
+  assert.match(round.brief ?? "", /CONTINUE: route to guard/);
+  assert.match(round.brief ?? "", /T-0002/);
+  assert.match(round.summary?.join(" ") ?? "", /CONTINUE T-0002/);
 });
 
 test("coverage and candidate chains persist, and an active line cannot disappear silently", () => {

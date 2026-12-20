@@ -165,8 +165,9 @@ A goal run has **no fixed pipeline**. `/loopsec` works recon → surface → ana
 better way to start; a researcher does, so a goal run's rounds are `research`: the model reads its own memory
 (recon, the surface, the findings, the exclusions — whatever it recorded), decides what is worth knowing next,
 and uses `sec_surface` / `sec_clear` / `sec_observe` as the question requires. Goal runs use static verification by default; `goalVerificationMode=local` allows recorded command verification when `allowCommandProbes=true`. Local mode executes the model's command in the audited project under the current user, subject to the existing probe bounds. Two bounded
-things still outrank it: a **breakthrough** (`pursue` — one step from the finish line), and a periodic
-**combine** (look for links between findings and recorded code facts). Neither decides *what* to research.
+things still outrank it: a **breakthrough** (`pursue` — one step from the finish line), and a
+**combine** triggered by new findings or linked code facts. Open candidate chains are continued even when
+`activeThread` was omitted; the most evidence-backed open line is selected first.
 
 ```text
 sec_research                                   READ the memory
@@ -192,6 +193,10 @@ Candidate threads can record directed `hops` as supported, missing or refuted. S
 The memory reaches the next round's brief, so a round can *disagree with an earlier judgement* instead of
 repeating it. Round 1 of a goal run still **declares** its goals, and the rules are ARTEX's (`agent/goals.go`),
 kept close because they took a rewrite to get right:
+
+Editing `direction`, `why`, or `next` preserves continuity but does not reset the progress plateau. A new
+finding, observation, surface, or change to evidence-linked coverage/chain state does. If a goal run reaches
+its plateau, it pauses for review and can be resumed; the pause is not a verdict about the codebase.
 
 > **A goal is a final verifiable result.** NOT goals: information gathering, reconnaissance,
 > endpoint scanning; vulnerability analysis and verification processes; attack steps and
@@ -223,9 +228,11 @@ fields on every tick:
 | `requireReproduced` | only when the goal itself asked for proof (its text says 复现 / PoC) |
 
 It is **recomputed**, so withdrawing a finding un-settles its goal; only `abandoned` is read,
-because giving up is a decision the record cannot contradict.
+because giving up is a decision the record cannot contradict. For public objectives, completion also
+reopens cited project files and checks that source and deployment references stay inside the project and
+their line numbers exist. This checks the coordinates, not the semantic validity of each call-flow hop.
 
-A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. The report distinguishes a reached goal from the scope assessed, and lists unknown or blocked work when the run stops early.
+A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. The report distinguishes a reached goal from the scope assessed, and lists unknown or blocked work when the run pauses or stops early.
 
 ### Constraints — extracted first, injected above everything
 
