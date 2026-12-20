@@ -96,6 +96,7 @@ import {
   goalAuditReadiness,
   goalSourceInventory,
   goalDeclarationNeeded,
+  objectiveRequirements,
   goalTally,
   abandonGoal,
   allGoalsBlockedOrSettled,
@@ -5910,7 +5911,8 @@ test("a goal stays open when two real evidenced locations have no call or data h
 
 test("goal scope uses source-derived entry and sink candidates beyond registered surfaces", () => {
   const cwd = seeded();
-  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(config.fixedUrl);\n');
+  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(config.fixedUrl);\nfunction helper() { return true; }\n');
+  fs.writeFileSync(path.join(cwd, "src/config.ts"), 'export const fixedUrl = "https://example.invalid";\n');
   fs.mkdirSync(path.join(cwd, "tests"), { recursive: true });
   fs.writeFileSync(path.join(cwd, "tests", "fixture.ts"), 'app.get("/decoy", handler);\nfetch(url);\n');
   goalRun(cwd, "确认可控请求触达内部服务");
@@ -5932,20 +5934,38 @@ test("goal scope uses source-derived entry and sink candidates beyond registered
     "unknown remains open");
   assert.equal(recordObservation(cwd, { text: "Route registration is reachable in this local configuration",
     location: { file: "src/api.ts", line: 1 }, candidateKind: "entry", candidateDisposition: "reachable" }).ok, true);
+  assert.equal(recordObservation(cwd, { text: "Outbound fetch is guarded by a configured fixed URL",
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded" }).ok, false,
+  "a guarded conclusion without located guard or configuration evidence must be rejected");
+  assert.equal(recordObservation(cwd, { text: "Outbound fetch is unrelated to the requested impact",
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "irrelevant" }).ok, false,
+  "an irrelevant conclusion also needs a located scope or configuration fact");
+  assert.equal(recordObservation(cwd, { text: "Outbound fetch is guarded by an unlocated configuration",
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded",
+    candidateBasis: [{ file: "missing.conf", line: 1, role: "configuration" }] }).ok, false);
   const originalDecision = recordObservation(cwd, { text: "Outbound fetch uses a configured URL and cannot take the route argument",
-    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded" });
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded",
+    candidateBasis: [{ file: "src/config.ts", line: 1, role: "configuration" }] });
   assert.equal(originalDecision.ok, true);
+  if (originalDecision.ok) assert.match(showRecord(loadSec(cwd).snapshot, originalDecision.value.id)!.text,
+    /结论依据：configuration src\/config\.ts:1/);
   assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 0);
   assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点未交代/);
-  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(config.newFixedUrl);\n');
+  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(config.fixedUrl);\nfunction helper() { return false; }\n');
   assert.deepEqual(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.map((item) => `${item.kind} ${item.file}:${item.line}`),
-    ["sink src/api.ts:2"], "a changed source line invalidates the old disposition");
+    ["entry src/api.ts:1", "sink src/api.ts:2"], "a nearby source change reopens decisions even when candidate lines stay the same");
+  assert.equal(recordObservation(cwd, { text: "Route registration is reachable in this local configuration",
+    location: { file: "src/api.ts", line: 1 }, candidateKind: "entry", candidateDisposition: "reachable" }).ok, true);
   const repeatedDecision = recordObservation(cwd, { text: "Outbound fetch uses a configured URL and cannot take the route argument",
-    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded" });
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded",
+    candidateBasis: [{ file: "src/config.ts", line: 1, role: "configuration" }] });
   assert.equal(repeatedDecision.ok, true);
   assert.notEqual(repeatedDecision.value.id, originalDecision.value.id,
-    "a changed source line creates a fresh disposition even with the same wording");
+    "a changed nearby source line creates a fresh disposition even with the same wording");
   assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 0);
+  fs.writeFileSync(path.join(cwd, "src/config.ts"), 'export const fixedUrl = process.env.TARGET_URL;\n');
+  assert.deepEqual(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.map((item) => `${item.kind} ${item.file}:${item.line}`),
+    ["sink src/api.ts:2"], "a configuration change reopens the decision it supported");
   saveSettings(cwd, { maxFilesScanned: 1 });
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点扫描未完成/,
     "a scan stopped by its budget must not certify scope completion");
@@ -7826,6 +7846,21 @@ test("an operator-imposed budget PAUSES and says it is a budget, not a conclusio
   assert.match(loop.pausedReason ?? "", /resume/, "with the way to continue");
 });
 
+test("settling the final goal round pauses at the cap without needing another dispatch", () => {
+  const cwd = seeded();
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
+    kind: "sec", objective: "Review the authentication boundary", maxRounds: 1, goals: [],
+  }).ok, true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+  assert.equal(recordGoal(cwd, { text: "Find a verifiable authentication bypass", impact: "auth-bypass" }).ok, true);
+  const settled = tickLoop(cwd, loadSec(cwd).snapshot, { evaluateOnly: true });
+  assert.equal(settled.action, "paused");
+  const loop = loadSec(cwd).snapshot.loop!;
+  assert.equal(loop.status, "paused");
+  assert.equal(loop.awaitingRound, null);
+  assert.match(loop.pausedReason ?? "", /轮次预算用尽/);
+});
+
 test("the GOAL-DISTANCE guard also requires the run to be IDLE — otherwise it is a round cap in disguise", () => {
   // Measured on an uncapped autonomous run: 26 rounds of real research, evidence written every round, and this
   // guard killed it at 25 because `closest` had not improved yet. `met`/`closest` are about the FINISH LINE; a
@@ -8252,6 +8287,9 @@ test("a matched goal keeps pursuing and combining queued leads before completion
   if (!entry.ok) return assert.fail(entry.errors.join("; "));
   updateSurface(cwd, entry.value.id, { status: "examined" });
   assessGoalAxes(cwd);
+  assert.equal(recordObservation(cwd, { text: "The authentication helper always returns true and is relevant to the execution path review",
+    location: { file: "src/auth/session.c", line: 1 }, candidateKind: "bridge",
+    candidateCapability: "auth-bypass", candidateDisposition: "reachable" }).ok, true);
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /高价值线索仍未结案/);
   const first = tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(first.action, "sent");
@@ -8265,6 +8303,13 @@ test("a matched goal keeps pursuing and combining queued leads before completion
   assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)?.kind, "combine");
   assert.match(second.brief ?? "", /COMBINE/, "the sent brief must match the combine label");
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
+});
+
+test("an SSRF-to-write-to-RCE objective retains both named intermediate capabilities", () => {
+  assert.deepEqual(objectiveRequirements("沿已知 SSRF 路径经文件写入达到 RCE").via,
+    ["ssrf", "file-write"]);
+  assert.deepEqual(objectiveRequirements("SSRF → 文件写入 → RCE").via,
+    ["ssrf", "file-write"]);
 });
 
 test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-sink path", () => {

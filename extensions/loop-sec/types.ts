@@ -2459,8 +2459,14 @@ export interface SecObservation {
   findingId?: string;
   /** Explicit disposition of a source-scan candidate at this exact location. */
   candidateDisposition?: "reachable" | "guarded" | "irrelevant" | "unknown";
-  candidateKind?: "entry" | "sink";
+  candidateKind?: "entry" | "sink" | "bridge";
+  /** The intermediate capability for a bridge candidate. */
+  candidateCapability?: string;
   candidateFingerprint?: string;
+  /** Source locations that justify closing a candidate as guarded or irrelevant. */
+  candidateBasis?: Array<{ file: string; line: number; role: "guard" | "configuration" | "scope" }>;
+  /** Whole-file stamps for the candidate and its basis, so surrounding changes reopen review. */
+  candidateContextFingerprints?: Array<{ file: string; fingerprint: string }>;
 }
 
 /**

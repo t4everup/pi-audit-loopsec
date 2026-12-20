@@ -749,7 +749,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
           "It must be locatable: file+line, or files when the fact is about a module/build/config rather than one line.",
           "Before ending a round, land what you learned. A round cut short by context limits loses anything not written down.",
           "Do NOT restate a finding here — findings have their own record and their own bar.",
-          "For a source-scan candidate, inspect its context and set candidateKind plus candidateDisposition at the exact file:line. Explain why it is reachable, guarded, irrelevant, or still unknown. A plain observation does not close the candidate.",
+          "For a source-scan candidate, inspect its context and set candidateKind plus candidateDisposition at the exact file:line. A bridge candidate also needs its candidateCapability. Guarded and irrelevant decisions require candidateBasis with the exact guard, configuration or scope line; explain the reasoning in text. The decision expires when either source file changes.",
         ],
         parameters: Type.Object({
           text: Type.String({
@@ -766,7 +766,13 @@ export function registerSecTools(pi: ExtensionAPI): void {
           candidateDisposition: Type.Optional(Type.Union([
             Type.Literal("reachable"), Type.Literal("guarded"), Type.Literal("irrelevant"), Type.Literal("unknown"),
           ], { description: "For a source-scan candidate at this exact file:line: reachable, guarded, irrelevant, or unknown. Explain the decision in text; unknown remains open." })),
-          candidateKind: Type.Optional(Type.Union([Type.Literal("entry"), Type.Literal("sink")], { description: "The candidate kind shown in the brief; required with candidateDisposition." })),
+          candidateKind: Type.Optional(Type.Union([Type.Literal("entry"), Type.Literal("sink"), Type.Literal("bridge")], { description: "The candidate kind shown in the brief; required with candidateDisposition." })),
+          candidateCapability: Type.Optional(Type.String({ description: "Exact capability slug shown for a bridge candidate, e.g. file-write." })),
+          candidateBasis: Type.Optional(Type.Array(Type.Object({
+            file: Type.String({ description: "Project-relative file containing the deciding guard, configuration, or scope fact." }),
+            line: Type.Number({ description: "Exact 1-based line of that fact." }),
+            role: Type.Union([Type.Literal("guard"), Type.Literal("configuration"), Type.Literal("scope")]),
+          }), { description: "Required for guarded and irrelevant candidates. Cite the source fact that supports the decision." })),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
@@ -780,6 +786,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
             ...(params.findingId ? { findingId: params.findingId } : {}),
             ...(params.candidateDisposition ? { candidateDisposition: params.candidateDisposition } : {}),
             ...(params.candidateKind ? { candidateKind: params.candidateKind } : {}),
+            ...(params.candidateCapability ? { candidateCapability: params.candidateCapability } : {}),
+            ...(params.candidateBasis ? { candidateBasis: params.candidateBasis } : {}),
           });
           if (!result.ok) {
             return text(`Observation REJECTED — nothing was recorded:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);

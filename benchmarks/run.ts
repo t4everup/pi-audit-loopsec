@@ -1,0 +1,82 @@
+/** Reproducible source-check benchmark. It measures plugin mechanics, not a model's full audit. */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
+
+import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.js";
+import { verifyDirectCallHop, type PathPoint } from "../extensions/loop-sec/pathVerifier.js";
+
+interface Site { capability: string; file: string; line: number; expected: "relevant" | "irrelevant"; why: string }
+interface Chain { from: PathPoint; to: PathPoint; carrier: string; connected: boolean; why: string }
+interface Project { id: string; repository: string; revision: string; defaultRoot: string; impacts: string[];
+  sites: Site[]; chains: Chain[]; negativeScope?: string }
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const manifest = JSON.parse(fs.readFileSync(path.join(here, "real-projects.json"), "utf8")) as { projects: Project[] };
+const repeats = Number(process.env.LOOPSEC_BENCH_REPEATS ?? "5");
+if (!Number.isInteger(repeats) || repeats < 1 || repeats > 20) {
+  throw new Error("LOOPSEC_BENCH_REPEATS must be an integer from 1 to 20");
+}
+const overrides = new Map<string, string>();
+for (const argument of process.argv.slice(2)) {
+  const [id, root] = argument.split("=", 2);
+  if (!id || !root) throw new Error(`Expected project-id=/absolute/project/path, got ${argument}`);
+  overrides.set(id, root);
+}
+
+const results = manifest.projects.map((project) => {
+  const root = overrides.get(project.id) ?? project.defaultRoot;
+  const revision = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (revision.status !== 0 || revision.stdout.trim() !== project.revision) {
+    throw new Error(`${project.id}: expected revision ${project.revision} at ${root}; got ${revision.stdout.trim() || revision.stderr.trim()}`);
+  }
+  const scanTimes: number[] = [];
+  let inventory = sourceCandidateInventory(root, project.impacts);
+  for (let index = 0; index < repeats; index++) {
+    const began = performance.now();
+    inventory = sourceCandidateInventory(root, project.impacts);
+    scanTimes.push(performance.now() - began);
+  }
+  const sortedTimes = [...scanTimes].sort((a, b) => a - b);
+  const scanMs = sortedTimes[Math.floor(sortedTimes.length / 2)]!;
+  const targetScans = new Map<string, ReturnType<typeof sourceCandidateInventory>>();
+  const siteResults = project.sites.map((site) => {
+    const isTargetSink = site.capability === "rce" || site.capability === "ssrf";
+    if (isTargetSink && !targetScans.has(site.capability)) {
+      targetScans.set(site.capability, sourceCandidateInventory(root, [site.capability]));
+    }
+    const candidates = isTargetSink ? targetScans.get(site.capability)!.candidates : inventory.candidates;
+    const hit = candidates.some((item) => item.file === site.file && item.line === site.line &&
+      (site.capability === "entry" ? item.kind === "entry" :
+        isTargetSink ? item.kind === "sink" : item.kind === "bridge" && item.capability === site.capability));
+    return { ...site, detected: hit };
+  });
+  const chainResults = project.chains.map((chain) => {
+    const result = verifyDirectCallHop(root, chain.from, chain.to, chain.carrier);
+    return { ...chain, verdict: result.status, reason: result.reason };
+  });
+  const relevant = siteResults.filter((site) => site.expected === "relevant");
+  const irrelevant = siteResults.filter((site) => site.expected === "irrelevant");
+  return {
+    project: project.id, repository: project.repository, revision: project.revision,
+    scannedFiles: inventory.scannedFiles, scannedLines: inventory.scannedLines,
+    candidateCount: inventory.candidates.length, excludedFiles: inventory.excludedFiles,
+    scanMs: Math.round(scanMs * 100) / 100, scanRepeats: repeats, truncated: inventory.truncated,
+    modelAuditMs: null,
+    candidateRecall: { found: relevant.filter((site) => site.detected).length, total: relevant.length },
+    candidateReviewNoise: { found: irrelevant.filter((site) => site.detected).length, total: irrelevant.length },
+    chainMisses: { missed: chainResults.filter((chain) => chain.connected && chain.verdict !== "supported").length,
+      total: chainResults.filter((chain) => chain.connected).length },
+    chainMisconnections: { wrong: chainResults.filter((chain) => !chain.connected && chain.verdict === "supported").length,
+      total: chainResults.filter((chain) => !chain.connected).length },
+    siteResults, chainResults, ...(project.negativeScope ? { negativeScope: project.negativeScope } : {}),
+  };
+});
+
+process.stdout.write(JSON.stringify({
+  kind: "source-check-benchmark", benchmarkRevision: 1,
+  note: "Candidate review noise is not a reported vulnerability false-positive rate. scanMs excludes model reasoning and full audit time.",
+  results,
+}, null, 2) + "\n");

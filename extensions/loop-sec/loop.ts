@@ -2193,6 +2193,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   // run stays fenced forever and no later tick can ever settle it again.
   if (opts.evaluateOnly) {
     if (current !== loop) writeLoop(projectRoot, current, at);
+    // The scheduler will not pick a run already at its cap, so no later dispatch tick can
+    // reach the completion or budget checks below. Finalize this goal run now.
+    if (!opts.dryRun && Array.isArray(current.goals) && current.maxRounds > 0 &&
+        current.round >= current.maxRounds) {
+      return tickLoop(projectRoot, { ...snapshot, loop: current }, { at });
+    }
     return { action: "idle", reason: "settled", round: current.round, previous };
   }
 

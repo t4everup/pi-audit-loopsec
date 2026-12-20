@@ -1287,6 +1287,19 @@ function normalizeObservation(value: unknown): SecObservation | null {
       : null;
   const files = Array.isArray(o.files) ? (o.files as unknown[]).filter((f): f is string => typeof f === "string" && f !== "") : [];
   const round = typeof o.round === "number" && Number.isFinite(o.round) ? Math.max(0, Math.floor(o.round)) : 0;
+  const candidateBasis = Array.isArray(o.candidateBasis) ? o.candidateBasis.flatMap((item: unknown) => {
+    const value = item as Record<string, unknown> | null;
+    return value && typeof value.file === "string" && Number.isInteger(value.line) &&
+      (value.line as number) > 0 && (value.role === "guard" || value.role === "configuration" || value.role === "scope")
+      ? [{ file: value.file, line: value.line as number, role: value.role as "guard" | "configuration" | "scope" }] : [];
+  }) : [];
+  const candidateContextFingerprints = Array.isArray(o.candidateContextFingerprints)
+    ? o.candidateContextFingerprints.flatMap((item: unknown) => {
+      const value = item as Record<string, unknown> | null;
+      return value && typeof value.file === "string" && typeof value.fingerprint === "string" &&
+        /^[a-f0-9]{64}$/.test(value.fingerprint)
+        ? [{ file: value.file, fingerprint: value.fingerprint }] : [];
+    }) : [];
   return {
     id,
     at: typeof o.at === "string" ? o.at : "",
@@ -1297,12 +1310,16 @@ function normalizeObservation(value: unknown): SecObservation | null {
     ...(typeof o.how === "string" && o.how ? { how: o.how } : {}),
     ...(typeof o.surfaceId === "string" && o.surfaceId ? { surfaceId: o.surfaceId } : {}),
     ...(typeof o.findingId === "string" && o.findingId ? { findingId: o.findingId } : {}),
-    ...(location && (o.candidateKind === "entry" || o.candidateKind === "sink") &&
+    ...(location && (o.candidateKind === "entry" || o.candidateKind === "sink" || o.candidateKind === "bridge") &&
       (o.candidateDisposition === "reachable" || o.candidateDisposition === "guarded" ||
         o.candidateDisposition === "irrelevant" || o.candidateDisposition === "unknown")
       ? { candidateKind: o.candidateKind, candidateDisposition: o.candidateDisposition,
+          ...(o.candidateKind === "bridge" && typeof o.candidateCapability === "string" &&
+            /^[a-z][a-z0-9-]*$/.test(o.candidateCapability) ? { candidateCapability: o.candidateCapability } : {}),
           ...(typeof o.candidateFingerprint === "string" && /^[a-f0-9]{64}$/.test(o.candidateFingerprint)
-            ? { candidateFingerprint: o.candidateFingerprint } : {}) } : {}),
+            ? { candidateFingerprint: o.candidateFingerprint } : {}),
+          ...(candidateBasis.length > 0 ? { candidateBasis } : {}),
+          ...(candidateContextFingerprints.length > 0 ? { candidateContextFingerprints } : {}) } : {}),
   };
 }
 

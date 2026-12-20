@@ -54,8 +54,9 @@ import * as path from "node:path";
 import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
-import { sourceCandidateInventory, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
+import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyDirectCallHop, verifyTerminalImpact } from "./pathVerifier.js";
+import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import {
   allowDestructiveProbesOf,
@@ -859,7 +860,9 @@ export interface ObservationInput {
   surfaceId?: string;
   findingId?: string;
   candidateDisposition?: "reachable" | "guarded" | "irrelevant" | "unknown";
-  candidateKind?: "entry" | "sink";
+  candidateKind?: "entry" | "sink" | "bridge";
+  candidateCapability?: string;
+  candidateBasis?: SecObservation["candidateBasis"];
 }
 
 /**
@@ -905,11 +908,37 @@ export function validateObservation(input: ObservationInput): Result<Observation
       errors.push("candidateDisposition must be reachable, guarded, irrelevant, or unknown");
     }
     if (!hasLocation) errors.push("candidateDisposition requires an exact file and line");
-    if (input.candidateKind !== "entry" && input.candidateKind !== "sink") {
-      errors.push("candidateDisposition requires candidateKind=entry or sink");
+    if (input.candidateKind !== "entry" && input.candidateKind !== "sink" && input.candidateKind !== "bridge") {
+      errors.push("candidateDisposition requires candidateKind=entry, sink, or bridge");
     }
   }
   if (input?.candidateKind && !input.candidateDisposition) errors.push("candidateKind requires candidateDisposition");
+  if (input?.candidateBasis !== undefined && (!Array.isArray(input.candidateBasis) || input.candidateBasis.length > 8)) {
+    errors.push("candidateBasis must be an array with at most 8 source locations");
+  }
+  if (input?.candidateKind === "bridge" && !/^[a-z][a-z0-9-]*$/.test(input.candidateCapability ?? "")) {
+    errors.push("bridge candidate requires its exact candidateCapability slug");
+  }
+  if (input?.candidateCapability && input.candidateKind !== "bridge") errors.push("candidateCapability requires candidateKind=bridge");
+  const basis = asList<unknown>(input?.candidateBasis).flatMap((item) => {
+    const value = item as Partial<{ file: string; line: number; role: "guard" | "configuration" | "scope" }> | null;
+    if (value && typeof value.file === "string" && value.file.trim() &&
+        Number.isInteger(value.line) && value.line! > 0 &&
+        ["guard", "configuration", "scope"].includes(value.role ?? "")) {
+      return [{ file: value.file, line: value.line!, role: value.role! }];
+    }
+    errors.push("candidateBasis entries require file, positive line, and role=guard|configuration|scope");
+    return [];
+  });
+  if (input?.candidateBasis && !input.candidateDisposition) errors.push("candidateBasis requires candidateDisposition");
+  if (input?.candidateDisposition === "guarded" && !basis.some((item) =>
+      item.role === "guard" || item.role === "configuration")) {
+    errors.push("guarded candidate requires a located guard or configuration in candidateBasis");
+  }
+  if (input?.candidateDisposition === "irrelevant" && !basis.some((item) =>
+      item.role === "scope" || item.role === "configuration")) {
+    errors.push("irrelevant candidate requires a located scope or configuration in candidateBasis");
+  }
   // The value handed on is COERCED, so `recordObservation` never has to defend itself again.
   const cleaned: ObservationInput = {
     text,
@@ -920,6 +949,8 @@ export function validateObservation(input: ObservationInput): Result<Observation
     ...(input?.findingId ? { findingId: asText(input.findingId) } : {}),
     ...(input?.candidateDisposition ? { candidateDisposition: input.candidateDisposition } : {}),
     ...(input?.candidateKind ? { candidateKind: input.candidateKind } : {}),
+    ...(input?.candidateCapability ? { candidateCapability: input.candidateCapability } : {}),
+    ...(basis.length > 0 ? { candidateBasis: basis } : {}),
   };
   return errors.length === 0 ? { ok: true, value: cleaned, warnings: [] } : { ok: false, errors };
 }
@@ -957,6 +988,14 @@ export function recordObservation(
   if (validated.value.candidateDisposition && !candidateFingerprint) {
     return { ok: false, errors: ["candidateDisposition could not fingerprint the cited source line"] };
   }
+  const candidateContextFingerprints = validated.value.candidateDisposition && validated.value.location
+    ? [...new Set([validated.value.location.file, ...(validated.value.candidateBasis ?? []).map((item) => item.file)])]
+      .map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) })) : [];
+  if (validated.value.candidateDisposition && ((validated.value.candidateBasis ?? []).some((item) =>
+      !sourceCoordinateExists(projectRoot, item.file, item.line)) ||
+      candidateContextFingerprints.some((item) => !item.fingerprint))) {
+    return { ok: false, errors: ["candidateBasis must cite existing project lines and all candidate context files must be readable"] };
+  }
   const snapshot = loadSec(projectRoot).snapshot;
 
   // A DUPLICATE OBSERVATION IS NOT PROGRESS.
@@ -975,7 +1014,10 @@ export function recordObservation(
       (o.location?.line ?? 0) === (validated.value.location?.line ?? 0) &&
       o.candidateDisposition === validated.value.candidateDisposition &&
       o.candidateKind === validated.value.candidateKind &&
-      o.candidateFingerprint === candidateFingerprint,
+      o.candidateCapability === validated.value.candidateCapability &&
+      o.candidateFingerprint === candidateFingerprint &&
+      JSON.stringify(o.candidateBasis ?? []) === JSON.stringify(validated.value.candidateBasis ?? []) &&
+      JSON.stringify(o.candidateContextFingerprints ?? []) === JSON.stringify(candidateContextFingerprints),
   );
   if (existing) {
     return {
@@ -1000,7 +1042,10 @@ export function recordObservation(
     ...(validated.value.findingId ? { findingId: validated.value.findingId } : {}),
     ...(validated.value.candidateDisposition ? { candidateDisposition: validated.value.candidateDisposition } : {}),
     ...(validated.value.candidateKind ? { candidateKind: validated.value.candidateKind } : {}),
+    ...(validated.value.candidateCapability ? { candidateCapability: validated.value.candidateCapability } : {}),
     ...(candidateFingerprint ? { candidateFingerprint } : {}),
+    ...(validated.value.candidateBasis ? { candidateBasis: validated.value.candidateBasis } : {}),
+    ...(candidateContextFingerprints.length > 0 ? { candidateContextFingerprints: candidateContextFingerprints as Array<{ file: string; fingerprint: string }> } : {}),
   };
   if (!appendSecEvent(projectRoot, { type: "observation_recorded", at, observation })) {
     return { ok: false, errors: ["the observation could not be written to the log"] };
@@ -1100,6 +1145,8 @@ export function showRecord(
         o.surfaceId ? `来自攻击面：${o.surfaceId}` : "",
         o.findingId ? `来自发现：${o.findingId}` : "",
         o.how ? `怎么得到的：${o.how}` : "",
+        o.candidateDisposition ? `候选结论：${o.candidateKind}${o.candidateCapability ? `(${o.candidateCapability})` : ""} · ${o.candidateDisposition}` : "",
+        ...(o.candidateBasis ?? []).map((item) => `结论依据：${item.role} ${item.file}:${item.line}`),
         "",
         o.text,
       ]
@@ -2079,11 +2126,13 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string)
   const goals = snapshot.loop?.goals ?? [];
   const impacts = [...new Set(goals.flatMap((goal) => [goal.impact, ...goalRequiredVia(goal, snapshot),
     ...(goal.authPath === "bypass" || goal.authPath === "either" ? ["auth-bypass"] : [])]))];
-  const key = `${projectRoot}\n${impacts.join(",")}`;
+  const observed = snapshot.findings.filter((finding) => !finding.pursuitClosed)
+    .flatMap((finding) => [finding.impact, finding.category].filter((value): value is string => Boolean(value)));
+  const key = `${projectRoot}\n${impacts.join(",")}\n${observed.join(",")}`;
   const cached = goalInventoryMemo.get(snapshot);
-  const inventory = cached?.key === key ? cached.inventory : sourceCandidateInventory(projectRoot, impacts);
+  const inventory = cached?.key === key ? cached.inventory : sourceCandidateInventory(projectRoot, impacts, observed);
   if (cached?.key !== key) goalInventoryMemo.set(snapshot, { key, inventory });
-  const dispositions = new Map<string, { status: SecObservation["candidateDisposition"]; fingerprint?: string }>();
+  const dispositions = new Map<string, SecObservation>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {
     const relative = path.relative(root, path.resolve(root, file));
@@ -2093,12 +2142,21 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string)
   for (const item of snapshot.observations) {
     if (!item.candidateDisposition || !item.candidateKind || !item.location) continue;
     const key = coordinateKey(item.location.file, item.location.line);
-    if (key) dispositions.set(`${item.candidateKind}\0${key}`,
-      { status: item.candidateDisposition, fingerprint: item.candidateFingerprint });
+    if (key) dispositions.set(`${item.candidateKind}\0${item.candidateCapability ?? ""}\0${key}`, item);
   }
   return { ...inventory, pending: inventory.candidates.filter((candidate) => {
-    const disposition = dispositions.get(`${candidate.kind}\0${candidate.file}\0${candidate.line}`);
-    return !disposition || disposition.status === "unknown" || disposition.fingerprint !== candidate.fingerprint;
+    const disposition = dispositions.get(`${candidate.kind}\0${candidate.capability ?? ""}\0${candidate.file}\0${candidate.line}`);
+    if (!disposition || disposition.candidateDisposition === "unknown" ||
+        disposition.candidateFingerprint !== candidate.fingerprint) return true;
+    const basis = disposition.candidateBasis ?? [];
+    if (disposition.candidateDisposition === "guarded" &&
+        !basis.some((item) => item.role === "guard" || item.role === "configuration")) return true;
+    if (disposition.candidateDisposition === "irrelevant" &&
+        !basis.some((item) => item.role === "scope" || item.role === "configuration")) return true;
+    const contexts = disposition.candidateContextFingerprints ?? [];
+    if (!contexts.some((item) => path.resolve(root, item.file) === path.resolve(root, candidate.file))) return true;
+    if (basis.some((item) => !contexts.some((context) => path.resolve(root, context.file) === path.resolve(root, item.file)))) return true;
+    return contexts.some((item) => sourceFileFingerprint(projectRoot, item.file) !== item.fingerprint);
   }) };
 }
 
@@ -2144,7 +2202,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
     if (inventory.truncated) gaps.push(`源码候选点扫描未完成：${inventory.reason || "达到扫描预算"}`);
     if (inventory.pending.length > 0) {
       const examples = inventory.pending.slice(0, 4).map((item) =>
-        `${item.kind} ${item.file}:${item.line}`).join("、");
+        `${item.kind}${item.capability ? `(${item.capability})` : ""} ${item.file}:${item.line}`).join("、");
       gaps.push(`${inventory.pending.length} 个源码候选点未交代：${examples}${inventory.pending.length > 4 ? " 等" : ""}`);
     }
   }
@@ -2262,14 +2320,14 @@ export function objectiveRequirements(objective: string): { publicReach: boolean
   const direct = /认证前|无认证|未认证|无需认证|pre.auth|unauthenticated|unauth/i.test(objective);
   const bypass = /认证绕过|绕过认证|auth(?:entication)?[ -]?bypass/i.test(objective);
   const rceMentioned = /\bRCE\b|代码执行|命令执行|code execution|remote command execution/i.test(objective);
-  const rceAsSource = /(?:利用|通过|基于|借助|经由|via|through|using)\s*(?:已发现的?|已有的?|现有的?|existing|the)?\s*(?:rce|代码执行|命令执行)|(?:rce|代码执行|命令执行)\s*(?:到|至|->|→|to|into)/i.test(objective);
+  const rceAsSource = /(?:利用|通过|基于|借助|经由|经|沿|via|through|using)\s*(?:已发现的?|已有的?|现有的?|已知的?|existing|the)?\s*(?:rce|代码执行|命令执行)|(?:rce|代码执行|命令执行)\s*(?:达到|到|至|->|→|to|into)/i.test(objective);
   const needsRce = rceMentioned && !rceAsSource;
-  const primitive = "ssrf|sqli|xss|xxe|file-read|file-write|auth-bypass|rce|文件读|文件写|认证绕过|代码执行|命令执行";
+  const primitive = "ssrf|sqli|xss|xxe|file-read|file-write|auth-bypass|rce|文件读取|文件写入|文件读|文件写|认证绕过|代码执行|命令执行";
   const viaTerms = [
-    ...objective.matchAll(new RegExp(`(?:利用|通过|基于|借助|经由|via|through|using)\\s*(?:已发现的?|已有的?|现有的?|existing|the)?\\s*(${primitive})`, "gi")),
-    ...objective.matchAll(new RegExp(`(${primitive})\\s*(?:到|至|->|→|to|into)`, "gi")),
+    ...objective.matchAll(new RegExp(`(?:利用|通过|基于|借助|经由|经|沿|via|through|using)\\s*(?:已发现的?|已有的?|现有的?|已知的?|existing|the)?\\s*(${primitive})`, "gi")),
+    ...objective.matchAll(new RegExp(`(${primitive})\\s*(?:达到|到|至|->|→|to|into)`, "gi")),
   ];
-  const translated: Record<string, string> = { "文件读": "file-read", "文件写": "file-write", "认证绕过": "auth-bypass", "代码执行": "rce", "命令执行": "rce" };
+  const translated: Record<string, string> = { "文件读取": "file-read", "文件写入": "file-write", "文件读": "file-read", "文件写": "file-write", "认证绕过": "auth-bypass", "代码执行": "rce", "命令执行": "rce" };
   const via = [...new Set(viaTerms.map((match) => translated[match[1]!] ?? match[1]!.toLowerCase()))];
   return { publicReach, ...(direct || bypass ? { authPath: direct && bypass ? "either" : bypass ? "bypass" : "direct" } : {}), needsRce, via };
 }
@@ -2736,6 +2794,16 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
     lines.push(`  审计范围：${audit.complete ? "已交代" : `待补 ${audit.gaps.join("；")}`}`);
     if (projectRoot) {
       const source = goalSourceInventory(snapshot, projectRoot);
+      const observed = snapshot.findings.filter((finding) => !finding.pursuitClosed)
+        .flatMap((finding) => [finding.impact, finding.category].filter((value): value is string => Boolean(value)));
+      const capabilities = capabilityLeads(snapshot.loop?.goals?.flatMap((goal) =>
+        [goal.impact, ...goalRequiredVia(goal, snapshot)]) ?? [], observed);
+      if (capabilities.length > 0) {
+        lines.push("  跨类别追查方向（只是可能的转换，不能据此宣称链条成立）：");
+        for (const lead of capabilities.slice(0, 5)) {
+          lines.push(`    ${lead.capability} → ${lead.next}：须核实 ${lead.requires}`);
+        }
+      }
       lines.push(`  扫描范围：源码文件 ${source.scannedFiles}、代码行 ${source.scannedLines}；非支持格式 ${source.unsupportedFiles}、排除的文件 ${source.excludedFiles}、排除的目录 ${source.excludedDirectories}、过大源码文件 ${source.skippedOversized.length}、不可读目录 ${source.unreadableDirectories.length}。`);
       if (source.unsupportedSamples.length > 0) lines.push(`  非支持格式样例：${source.unsupportedSamples.slice(0, 4).join("、")}。`);
       if (source.excludedSamples.length > 0 || source.excludedDirectorySamples.length > 0) {
@@ -2744,10 +2812,21 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
       if (source.truncated) lines.push(`  扫描未完成：${source.reason}；过大文件：${source.skippedOversized.slice(0, 4).join("、") || "无"}。`);
       if (source.pending.length > 0) {
         lines.push("  源码扫描提示的待核查候选点（规则匹配不是漏洞结论）：");
-        for (const item of source.pending.slice(0, 8)) {
-          lines.push(`    ${item.kind} ${item.file}:${item.line} — source=${JSON.stringify(clip(item.signal, 100))}`);
+        const review = [
+          ...source.pending.filter((item) => item.kind === "sink").slice(0, 3),
+          ...source.pending.filter((item) => item.kind === "bridge").slice(0, 3),
+          ...source.pending.filter((item) => item.kind === "entry").slice(0, 2),
+        ];
+        for (const item of review) {
+          lines.push(`    ${item.kind}${item.capability ? `(${item.capability})` : ""} ${item.file}:${item.line} — source=${JSON.stringify(clip(item.signal, 100))}`);
         }
-        lines.push("  逐点读取上下文后，用 `sec_observe file=… line=… candidateKind=entry|sink candidateDisposition=reachable|guarded|irrelevant|unknown text=\"结论和理由\"` 结案；unknown 仍待核查。普通观察或仅同位置的 finding 不会自动结案。");
+        lines.push("  优先从目标终点、最短能力转换及入口各取若干点追查，再处理剩余候选。");
+        const bridge = source.pending.filter((item) => item.kind === "bridge").slice(0, 4);
+        if (bridge.length > 0) {
+          lines.push("  优先核对的跨类别候选点：");
+          for (const item of bridge) lines.push(`    ${item.capability} ${item.file}:${item.line} — ${item.relation}`);
+        }
+        lines.push("  逐点读取上下文后，用 `sec_observe file=… line=… candidateKind=entry|sink|bridge candidateDisposition=reachable|guarded|irrelevant|unknown text=\"结论和理由\"` 结案。bridge 还需 candidateCapability。guarded/irrelevant 还需 candidateBasis=[{file,line,role:guard|configuration|scope}]；候选或依据文件变化会重新待核查。unknown 仍待核查。");
       }
     }
     lines.push("  目标命中是里程碑；已评估范围、未解线索和部署未知项仍须在报告中交代。");

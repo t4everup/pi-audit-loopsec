@@ -1,0 +1,36 @@
+{
+  "projects": [
+    {
+      "id": "juice-shop",
+      "repository": "https://github.com/juice-shop/juice-shop.git",
+      "revision": "2ce4a9b3f6eabb27affe2cdb80cee71958142ac2",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-juice-shop",
+      "impacts": ["rce-arbitrary", "ssrf"],
+      "sites": [
+        { "capability": "ssrf", "file": "routes/profileImageUrlUpload.ts", "line": 24, "expected": "relevant", "why": "Request imageUrl is fetched server-side after authentication" },
+        { "capability": "file-write", "file": "routes/profileImageUrlUpload.ts", "line": 29, "expected": "relevant", "why": "Fetched response body is written to the upload path; this is an intermediate capability, not RCE" },
+        { "capability": "rce", "file": "routes/userProfile.ts", "line": 65, "expected": "relevant", "why": "Username-derived code reaches eval when the challenge is enabled" },
+        { "capability": "rce", "file": "routes/captcha.ts", "line": 22, "expected": "irrelevant", "why": "The eval expression is generated from internal bounded numbers and operators" },
+        { "capability": "ssrf", "file": "lib/startup/validatePreconditions.ts", "line": 165, "expected": "irrelevant", "why": "Startup precondition check, not a public request path" },
+        { "capability": "ssrf", "file": "lib/startup/validatePreconditions.ts", "line": 243, "expected": "irrelevant", "why": "Startup LLM API check, not a public request path" }
+      ],
+      "chains": [
+        { "from": { "file": "server.ts", "line": 341 }, "to": { "file": "routes/profileImageUrlUpload.ts", "line": 16 }, "carrier": "req", "connected": true, "why": "Express registers the handler through upload middleware and asyncHandler" },
+        { "from": { "file": "server.ts", "line": 341 }, "to": { "file": "lib/startup/validatePreconditions.ts", "line": 163 }, "carrier": "req", "connected": false, "why": "The unrelated startup check is not this route's handler" }
+      ]
+    },
+    {
+      "id": "express",
+      "repository": "https://github.com/expressjs/express.git",
+      "revision": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "defaultRoot": "/private/tmp/loopsec-benchmark-express",
+      "impacts": ["rce-arbitrary", "ssrf"],
+      "sites": [
+        { "capability": "entry", "file": "lib/application.js", "line": 195, "expected": "irrelevant", "why": "The route-looking expression occurs in a comment documenting Express internals" },
+        { "capability": "entry", "file": "lib/application.js", "line": 213, "expected": "irrelevant", "why": "The route-looking expression occurs in an error string, not a route registration" }
+      ],
+      "chains": [],
+      "negativeScope": "Express lib/ has no known direct SSRF or RCE sink in this pinned snapshot; this does not claim the entire project is vulnerability-free"
+    }
+  ]
+}

@@ -5,13 +5,18 @@ import { createHash } from "node:crypto";
 
 import { walkProject, splitLines } from "./executor.js";
 import { loadSettings } from "./settings.js";
+import { capabilityLeads } from "./capabilityGraph.js";
+import { codeOnly } from "./pathVerifier.js";
 
 export interface SourceCandidate {
-  kind: "entry" | "sink";
+  kind: "entry" | "sink" | "bridge";
   file: string;
   line: number;
   signal: string;
   fingerprint: string;
+  capability?: string;
+  priority?: number;
+  relation?: string;
 }
 
 export interface SourceInventory {
@@ -34,15 +39,28 @@ const SOURCE_EXTENSIONS = new Set([
   ".c", ".cc", ".cpp", ".cs", ".go", ".h", ".java", ".js", ".jsx", ".kt", ".php",
   ".py", ".rb", ".rs", ".scala", ".ts", ".tsx", ".vue", ".mjs", ".cjs", ".mts", ".cts",
 ]);
+const MASK_EXTENSIONS = new Set([".c", ".cc", ".cpp", ".h", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
 const ENTRY = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route|resource)\s*\(|@\s*(?:GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping|app\.(?:get|post|put|patch|delete|route)|router\.(?:get|post|put|patch|delete))\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(|#\[Route\s*\(/i;
-const RCE = /\b(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|vm\.runInNewContext)\s*\(/i;
+const RCE = /(?<![\w.])(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|os\.system|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|vm\.runInNewContext)\s*\(/i;
 const SSRF = /\b(?:fetch|urlopen|requests\.(?:get|post|request)|axios\.(?:get|post|request)|http\.(?:Get|Post|NewRequest)|client\.Do|curl_exec|openConnection)\s*\(/i;
 const FILE_READ = /\b(?:readFileSync|readFile|FileInputStream|fopen|open|Files\.read\w*)\s*\(/i;
-const FILE_WRITE = /\b(?:writeFileSync|writeFile|FileOutputStream|fopen|open|Files\.write\w*|os\.WriteFile)\s*\(/i;
+const FILE_WRITE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|fopen|open|Files\.write\w*|os\.WriteFile)\s*\(/i;
+const FILE_WRITE_BRIDGE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|Files\.write\w*|os\.WriteFile)\s*\(/i;
+const FILE_READ_BRIDGE = /\b(?:readFileSync|readFile|createReadStream|FileInputStream|Files\.read\w*)\s*\(/i;
 const SQL = /\b(?:query|execute|raw|QueryContext|ExecContext)\s*\(/i;
 const AUTH = /\b(?:authorize|authenticate|check_auth|isAuthenticated|hasRole)\s*\(/i;
 const XSS = /\b(?:innerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\()/i;
 const XXE = /\b(?:DocumentBuilderFactory|SAXParserFactory|XMLReaderFactory|etree\.parse|lxml\.etree\.parse)\b/i;
+const BRIDGE_PATTERNS: Readonly<Record<string, RegExp>> = {
+  ssrf: SSRF,
+  "file-read": FILE_READ_BRIDGE,
+  "file-write": FILE_WRITE_BRIDGE,
+  "auth-bypass": AUTH,
+  sqli: SQL,
+  "file-upload": /\b(?:multer|upload\.single|upload\.array|FileUpload|formidable)\s*\(/i,
+  deserialization: /\b(?:deserialize|unserialize|pickle\.loads|yaml\.load|ObjectInputStream)\s*\(/i,
+  ssti: /\b(?:renderString|renderTemplate|render_template_string|compileTemplate)\s*\(/i,
+};
 
 function fingerprint(line: string): string {
   return createHash("sha256").update(line).digest("hex");
@@ -60,8 +78,21 @@ export function sourceLineFingerprint(projectRoot: string, file: string, line: n
   } catch { return undefined; }
 }
 
+/** A bounded whole-file stamp; conservative invalidation also catches changes around the cited line. */
+export function sourceFileFingerprint(projectRoot: string, file: string): string | undefined {
+  try {
+    const root = fs.realpathSync(projectRoot);
+    const absolute = fs.realpathSync(path.resolve(projectRoot, file));
+    const relative = path.relative(root, absolute);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+    const stat = fs.statSync(absolute);
+    if (!stat.isFile() || stat.size > 2_000_000) return undefined;
+    return createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
+  } catch { return undefined; }
+}
+
 /** Heuristics find review candidates; they do not establish reachability or a vulnerability. */
-export function sourceCandidateInventory(projectRoot: string, impacts: readonly string[]): SourceInventory {
+export function sourceCandidateInventory(projectRoot: string, impacts: readonly string[], observed: readonly string[] = []): SourceInventory {
   const settings = loadSettings(projectRoot).settings;
   const walked = walkProject(projectRoot, undefined, settings);
   const targets = new Set(impacts.map((impact) => impact.toLowerCase()));
@@ -74,6 +105,10 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   if (targets.has("auth-bypass")) sinks.push(AUTH);
   if (targets.has("xss")) sinks.push(XSS);
   if (targets.has("xxe")) sinks.push(XXE);
+  const bridges = capabilityLeads(impacts, observed).flatMap((lead) => {
+    const pattern = BRIDGE_PATTERNS[lead.capability];
+    return pattern ? [{ ...lead, pattern }] : [];
+  });
   const candidates: SourceCandidate[] = [];
   let scannedFiles = 0;
   let scannedLines = 0;
@@ -95,7 +130,7 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       if (unsupportedSamples.length < 12) unsupportedSamples.push(relative);
       continue;
     }
-    if (/(?:^|\/)(?:test|tests|__tests__|fixtures|examples)\//i.test(relative) ||
+    if (/(?:^|\/)(?:test|tests|__tests__|fixtures|examples|codefixes)\//i.test(relative) ||
         /(?:\.min\.js|\.test\.[jt]sx?|\.spec\.[jt]sx?)$/i.test(relative)) {
       excludedFiles++;
       if (excludedSamples.length < 12) excludedSamples.push(relative);
@@ -105,7 +140,11 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
     try { content = fs.readFileSync(absolute, "utf8"); } catch { truncated = true; reason = `could not read ${relative}`; continue; }
     if (content.includes("\0")) continue;
     scannedFiles++;
-    for (const [index, line] of splitLines(content).entries()) {
+    const rawLines = splitLines(content);
+    const extension = path.extname(relative).toLowerCase();
+    const codeLines = extension === ".py" ? codeOnly(rawLines, "python") :
+      MASK_EXTENSIONS.has(extension) ? codeOnly(rawLines, "brace") : rawLines;
+    for (const [index, line] of rawLines.entries()) {
       if (scannedLines >= settings.maxLinesScanned) {
         truncated = true;
         reason = `stopped at the ${settings.maxLinesScanned}-line budget`;
@@ -114,14 +153,26 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       scannedLines++;
       const signal = line.trim().slice(0, 120);
       const stamp = fingerprint(line);
-      if (ENTRY.test(line) || (relative.endsWith(".py") && /\b(?:path|re_path|url)\s*\(\s*["']\//.test(line)) ||
-          (relative.endsWith(".rb") && /\b(?:get|post|put|delete)\s+["']\//.test(line))) {
-        candidates.push({ kind: "entry", file: relative, line: index + 1, signal, fingerprint: stamp });
+      const code = codeLines[index]!;
+      if (ENTRY.test(code) || (relative.endsWith(".py") && /\b(?:path|re_path|url)\s*\(/.test(code) &&
+          /\b(?:path|re_path|url)\s*\(\s*["']\//.test(line)) ||
+          (relative.endsWith(".rb") && /\b(?:get|post|put|delete)\s+["']\//.test(line) && code.trim() !== "")) {
+        candidates.push({ kind: "entry", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 0 });
       }
-      if (sinks.some((pattern) => pattern.test(line))) candidates.push({ kind: "sink", file: relative, line: index + 1, signal, fingerprint: stamp });
+      if (sinks.some((pattern) => pattern.test(code))) {
+        candidates.push({ kind: "sink", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 1 });
+      }
+      for (const bridge of bridges) {
+        if (!bridge.pattern.test(code)) continue;
+        candidates.push({ kind: "bridge", file: relative, line: index + 1, signal, fingerprint: stamp,
+          capability: bridge.capability, priority: 2 + bridge.priority,
+          relation: `${bridge.capability} → ${bridge.next}: ${bridge.requires}` });
+      }
     }
     if (truncated && reason.includes("line budget")) break;
   }
+  candidates.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) ||
+    a.file.localeCompare(b.file) || a.line - b.line || (a.capability ?? "").localeCompare(b.capability ?? ""));
   return { candidates, scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
     excludedFiles, excludedSamples,
     excludedDirectories: walked.excludedDirectories.length,

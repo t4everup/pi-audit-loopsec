@@ -28,7 +28,7 @@ function hasConditionalSuffix(callSite: string, callAt: number): boolean {
 }
 
 /** Preserve positions and indentation while hiding comments and quoted text from syntax checks. */
-function codeOnly(lines: string[], language: Language): string[] {
+export function codeOnly(lines: string[], language: Language): string[] {
   let blockComment = false;
   let quote = "";
   let triple = false;
