@@ -1,0 +1,313 @@
+/** Conservative source check for one direct call in a goal path. Unknown never means safe or refuted. */
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+import { splitLines } from "./executor.js";
+
+export interface PathPoint { file: string; line: number }
+export interface HopVerification { status: "supported" | "unknown"; reason: string; received?: string }
+
+type Language = "python" | "brace";
+interface SourceFile { lines: string[]; codeLines: string[]; language: Language }
+interface Definition { name: string; params: string[]; headerEnd: number; body: string; startLine: number; endLine: number }
+
+const BRACE_EXT = new Set([".c", ".h", ".cc", ".cpp", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
+const IDENTIFIER = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+const GUARD = /\b(?:if|switch|case|while|for|catch|try|authorize|authenticate|check_auth|requireAuth|verifyToken|hasRole|isAuthenticated)\b\s*(?:\(|:|\b)/i;
+
+function escapedName(value: string): string { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+function exactName(value: string): string { return `(?<![\\w$])${escapedName(value)}(?![\\w$])`; }
+
+function hasGuardBefore(body: string, callAt: number): boolean {
+  const prefix = body.slice(0, callAt);
+  return GUARD.test(prefix) || /&&|\|\||\?|\b(?:and|or)\b/.test(prefix);
+}
+
+function hasConditionalSuffix(callSite: string, callAt: number): boolean {
+  return /\)[ \t]+if\b/.test(callSite.slice(callAt));
+}
+
+/** Preserve positions and indentation while hiding comments and quoted text from syntax checks. */
+function codeOnly(lines: string[], language: Language): string[] {
+  let blockComment = false;
+  let quote = "";
+  let triple = false;
+  return lines.map((line) => {
+    let result = "";
+    for (let index = 0; index < line.length;) {
+      const char = line[index]!;
+      const pair = line.slice(index, index + 2);
+      if (blockComment) {
+        if (pair === "*/") { blockComment = false; result += "  "; index += 2; }
+        else { result += " "; index++; }
+        continue;
+      }
+      if (quote) {
+        if (triple && line.slice(index, index + 3) === quote.repeat(3)) {
+          quote = ""; triple = false; result += "   "; index += 3;
+        } else if (!triple && char === quote && line[index - 1] !== "\\") {
+          quote = ""; result += " "; index++;
+        } else { result += " "; index++; }
+        continue;
+      }
+      if (language === "brace" && pair === "/*") { blockComment = true; result += "  "; index += 2; continue; }
+      if ((language === "brace" && pair === "//") || (language === "python" && char === "#")) {
+        result += " ".repeat(line.length - index); break;
+      }
+      if (char === "'" || char === '"' || (language === "brace" && char === "`")) {
+        quote = char;
+        triple = language === "python" && line.slice(index, index + 3) === char.repeat(3);
+        const width = triple ? 3 : 1;
+        result += " ".repeat(width); index += width; continue;
+      }
+      result += char; index++;
+    }
+    return result;
+  });
+}
+
+function readSource(projectRoot: string, point: PathPoint): SourceFile | undefined {
+  try {
+    const root = fs.realpathSync(projectRoot);
+    const absolute = fs.realpathSync(path.resolve(projectRoot, point.file));
+    const relative = path.relative(root, absolute);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+    const extension = path.extname(absolute).toLowerCase();
+    const language: Language | undefined = extension === ".py" ? "python" : BRACE_EXT.has(extension) ? "brace" : undefined;
+    if (!language || fs.statSync(absolute).size > 2_000_000) return undefined;
+    const lines = splitLines(fs.readFileSync(absolute, "utf8"));
+    if (!Number.isInteger(point.line) || point.line < 1 || point.line > lines.length) return undefined;
+    return { lines, codeLines: codeOnly(lines, language), language };
+  } catch { return undefined; }
+}
+
+function splitArguments(value: string): string[] {
+  const result: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index]!;
+    if (quote) {
+      if (char === quote && value[index - 1] !== "\\") quote = "";
+    } else if (char === "'" || char === '"' || char === "`") quote = char;
+    else if (char === "(" || char === "[" || char === "{") depth++;
+    else if (char === ")" || char === "]" || char === "}") depth--;
+    else if (char === "," && depth === 0) {
+      result.push(value.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  if (value.slice(start).trim()) result.push(value.slice(start).trim());
+  return result;
+}
+
+function parameterName(raw: string, language: Language): string | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  if (language === "python") return /^([A-Za-z_]\w*)/.exec(value.replace(/^\*+/, ""))?.[1];
+  const withoutDefault = value.split("=")[0]!.trim();
+  if (withoutDefault.includes(":")) return /^([A-Za-z_$][\w$]*)\s*:/.exec(withoutDefault)?.[1];
+  return /([A-Za-z_$][\w$]*)\s*$/.exec(withoutDefault)?.[1];
+}
+
+function definitionAt(source: SourceFile, lineIndex: number): Definition | undefined {
+  const line = source.codeLines[lineIndex];
+  if (line === undefined) return undefined;
+  const header = source.language === "python"
+    ? /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^()]*)\)\s*:/.exec(line)
+    : /(?:^|[;{}]\s*)(?:(?:export|async|static|public|private|protected)\s+)*(?:(?:function|[A-Za-z_$][\w$*<>]*)\s+)+([A-Za-z_$][\w$]*)\s*\(([^()]*)\)\s*\{/.exec(line);
+  if (!header || header.index === undefined) return undefined;
+  const params = splitArguments(header[2]!).map((item) => parameterName(item, source.language) ?? "");
+  const headerEnd = header.index + header[0].length;
+  if (source.language === "python") {
+    const indent = line.match(/^\s*/)?.[0].length ?? 0;
+    let endLine = lineIndex;
+    for (let index = lineIndex + 1; index < Math.min(source.codeLines.length, lineIndex + 80); index++) {
+      const next = source.codeLines[index]!;
+      if (next.trim() && (next.match(/^\s*/)?.[0].length ?? 0) <= indent) break;
+      endLine = index;
+    }
+    return { name: header[1]!, params, headerEnd, startLine: lineIndex, endLine,
+      body: [line.slice(headerEnd), ...source.codeLines.slice(lineIndex + 1, endLine + 1)].join("\n") };
+  }
+  let depth = 1;
+  const body: string[] = [];
+  let endLine = lineIndex;
+  for (let index = lineIndex; index < Math.min(source.codeLines.length, lineIndex + 80); index++) {
+    const fragment = index === lineIndex ? source.codeLines[index]!.slice(headerEnd) : source.codeLines[index]!;
+    let end = fragment.length;
+    for (let position = 0; position < fragment.length; position++) {
+      if (fragment[position] === "{") depth++;
+      if (fragment[position] === "}") depth--;
+      if (depth === 0) { end = position; break; }
+    }
+    body.push(fragment.slice(0, end));
+    endLine = index;
+    if (depth === 0) break;
+  }
+  if (depth !== 0) return undefined;
+  return { name: header[1]!, params, headerEnd, body: body.join("\n"), startLine: lineIndex, endLine };
+}
+
+function enclosingDefinition(source: SourceFile, lineIndex: number): Definition | undefined {
+  for (let index = lineIndex; index >= Math.max(0, lineIndex - 80); index--) {
+    const definition = definitionAt(source, index);
+    if (definition && definition.endLine >= lineIndex) return definition;
+  }
+  return undefined;
+}
+
+function callArguments(line: string, name: string): string[] | undefined {
+  const match = new RegExp(`${exactName(name)}\\s*\\(`).exec(line);
+  if (!match) return undefined;
+  const start = match.index + match[0].length;
+  let depth = 1;
+  for (let index = start; index < line.length; index++) {
+    if (line[index] === "(") depth++;
+    if (line[index] === ")") depth--;
+    if (depth === 0) return splitArguments(line.slice(start, index));
+  }
+  return undefined;
+}
+
+function pythonModulePath(projectRoot: string, fromFile: string, module: string): string | undefined {
+  const leadingDots = /^\.+/.exec(module)?.[0].length ?? 0;
+  const parts = module.slice(leadingDots).split(".").filter(Boolean);
+  if (!parts.length) return undefined;
+  const base = leadingDots > 0
+    ? path.resolve(projectRoot, path.dirname(fromFile), ...Array.from({ length: leadingDots - 1 }, () => ".."))
+    : projectRoot;
+  return path.resolve(base, ...parts) + ".py";
+}
+
+function crossFileResolved(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, target: SourceFile, name: string, callSite: string): boolean {
+  if (path.resolve(projectRoot, from.file) === path.resolve(projectRoot, to.file)) return true;
+  if (source.language === "python") {
+    const targetPath = path.resolve(projectRoot, to.file);
+    return source.codeLines.some((line) => {
+      const imported = /^\s*from\s+([\w.]+)\s+import\s+(.+)$/.exec(line);
+      if (imported && pythonModulePath(projectRoot, from.file, imported[1]!) === targetPath &&
+          imported[2]!.split(/[;,]/).some((part) => part.trim() === name)) return true;
+      const importedModule = /^\s*import\s+([\w.]+)\s*$/.exec(line)?.[1];
+      return Boolean(importedModule && pythonModulePath(projectRoot, from.file, importedModule) === targetPath &&
+        new RegExp(`${exactName(importedModule!)}\\.${escapedName(name)}\\s*\\(`).test(callSite));
+    });
+  }
+  const fromExt = path.extname(from.file).toLowerCase();
+  if ([".c", ".h", ".cc", ".cpp"].includes(fromExt)) {
+    const prototype = new RegExp(`(?:^|;)\\s*(?:extern\\s+)?(?:void|char|int|long|short|float|double|bool|size_t|struct\\s+[A-Za-z_]\\w*)\\s*\\**\\s*${exactName(name)}\\s*\\([^()]*\\)\\s*;`);
+    const declared = source.codeLines.some((line) => prototype.test(line));
+    const privateTarget = /^\s*static\b/.test(target.codeLines[to.line - 1] ?? "");
+    return declared && !privateTarget;
+  }
+  const targetPath = path.resolve(projectRoot, to.file);
+  const targetWithoutExt = targetPath.slice(0, -path.extname(targetPath).length);
+  return source.codeLines.some((line, index) => {
+    if (!/^\s*import\b/.test(line) || !new RegExp(exactName(name)).test(line)) return false;
+    const literal = /\bfrom\s*["']([^"']+)["']/.exec(source.lines[index] ?? "");
+    if (!literal || !literal[1]!.startsWith(".")) return false;
+    const resolved = path.resolve(projectRoot, path.dirname(from.file), literal[1]!);
+    return resolved === targetPath || resolved === targetWithoutExt;
+  }) && /\bexport\b/.test(target.codeLines[to.line - 1] ?? "");
+}
+
+function verifyRouteRegistration(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, target: SourceFile, destination: Definition, carrier: string): HopVerification | undefined {
+  const extension = path.extname(from.file).toLowerCase();
+  if (![".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"].includes(extension)) return undefined;
+  const code = source.codeLines[from.line - 1]!;
+  const raw = source.lines[from.line - 1]!;
+  const route = /^\s*(?:app|router|server|fastify)\s*\.\s*(get|post|put|patch|delete|all)\s*\(/.exec(code);
+  if (!route) return undefined;
+  const codedArgs = callArguments(code, route[1]!);
+  const rawArgs = callArguments(raw, route[1]!);
+  if (!codedArgs || !rawArgs || codedArgs.length !== 2 || rawArgs.length !== 2 ||
+      !/^["']\//.test(rawArgs[0] ?? "") || codedArgs[1] !== destination.name) {
+    return { status: "unknown", reason: "路由注册的处理函数或中间件顺序无法确认" };
+  }
+  if (!crossFileResolved(projectRoot, from, to, source, target, destination.name, code)) {
+    return { status: "unknown", reason: "路由处理函数缺少可核对的导入关系" };
+  }
+  const received = destination.params[0];
+  if (!received || carrier.trim() !== received) {
+    return { status: "unknown", reason: "传递值未对应处理函数接收的请求参数" };
+  }
+  const use = new RegExp(`\\b[A-Za-z_$][\\w$.]*\\s*\\([^)]*${exactName(received)}[^)]*\\)`);
+  const match = use.exec(destination.body);
+  if (!match || hasGuardBefore(destination.body, match.index) || hasConditionalSuffix(destination.body, match.index)) {
+    return { status: "unknown", reason: "处理函数未直接使用请求参数，或使用前有未核实的守卫" };
+  }
+  return { status: "supported", reason: `路由直接注册 ${destination.name}，请求参数 ${received} 在处理函数中使用`, received };
+}
+
+/** Only a direct call with a parameter carried into the callee body is supported. */
+export function verifyDirectCallHop(projectRoot: string, from: PathPoint, to: PathPoint, carrier: string): HopVerification {
+  const source = readSource(projectRoot, from);
+  const target = readSource(projectRoot, to);
+  if (!source || !target || source.language !== target.language) {
+    return { status: "unknown", reason: "源码不可读、语言不支持或跨语言调用需要其他验证" };
+  }
+  const destination = definitionAt(target, to.line - 1);
+  if (!destination) return { status: "unknown", reason: "下一跳不是可识别的函数定义" };
+  const route = verifyRouteRegistration(projectRoot, from, to, source, target, destination, carrier);
+  if (route) return route;
+  const origin = enclosingDefinition(source, from.line - 1);
+  if (!origin) return { status: "unknown", reason: "调用点不在可识别的函数体内" };
+  const line = source.codeLines[from.line - 1]!;
+  const callSite = origin.endLine === from.line - 1 && definitionAt(source, from.line - 1)
+    ? line.slice(origin.headerEnd) : line;
+  const argumentsAtCall = callArguments(callSite, destination.name);
+  if (!argumentsAtCall) return { status: "unknown", reason: `调用点未直接调用 ${destination.name}` };
+  if (!crossFileResolved(projectRoot, from, to, source, target, destination.name, callSite)) {
+    return { status: "unknown", reason: "跨文件调用缺少可核对的导入或声明关系" };
+  }
+  const onLine = new RegExp(`${exactName(destination.name)}\\s*\\(`).exec(callSite);
+  const bodyLines = origin.body.split("\n");
+  const offset = from.line - 1 - origin.startLine;
+  const prefix = [...bodyLines.slice(0, offset), bodyLines[offset]?.slice(0, onLine?.index ?? 0) ?? ""].join("\n");
+  if (!onLine || hasGuardBefore(prefix, prefix.length) || hasConditionalSuffix(callSite, onLine.index)) {
+    return { status: "unknown", reason: "调用前存在未核实的分支或认证守卫" };
+  }
+  const exactCarrier = carrier.trim();
+  if (!IDENTIFIER.test(exactCarrier) || !origin.params.includes(exactCarrier.split(".")[0]!)) {
+    return { status: "unknown", reason: "传递值未对应调用方的可定位参数" };
+  }
+  const position = argumentsAtCall.findIndex((argument) => argument === exactCarrier);
+  if (position < 0 || !destination.params[position]) {
+    return { status: "unknown", reason: "调用实参与声明的传递值不一致" };
+  }
+  const received = destination.params[position]!;
+  const use = new RegExp(`\\b[A-Za-z_$][\\w$.]*\\s*\\([^)]*${exactName(received)}[^)]*\\)`);
+  const useAt = use.exec(destination.body);
+  if (!useAt) {
+    return { status: "unknown", reason: "接收方函数体未在调用中使用该参数" };
+  }
+  if (hasGuardBefore(destination.body, useAt.index) || hasConditionalSuffix(destination.body, useAt.index)) {
+    return { status: "unknown", reason: "接收方使用参数前存在未核实的分支或认证守卫" };
+  }
+  return { status: "supported", reason: `直接调用 ${destination.name}，${exactCarrier} 传入参数 ${received} 并在接收方使用`, received };
+}
+
+/** Check known terminal capabilities against the actual callee body and received parameter. */
+export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impact: string, received: string): HopVerification {
+  const source = readSource(projectRoot, point);
+  const definition = source && definitionAt(source, point.line - 1);
+  if (!definition || !definition.params.includes(received)) {
+    return { status: "unknown", reason: "终点函数或接收参数不可识别" };
+  }
+  const rce = "(?:(?<![\\w.])(?:system|popen|exec|eval|spawn|execFile|shell_exec|passthru|proc_open|ProcessBuilder|runInNewContext)|(?:os\\.system|child_process\\.(?:exec|spawn|execFile)|subprocess\\.(?:run|Popen|call)|vm\\.runInNewContext))";
+  const ssrf = "(?:fetch|http_get|urlopen|curl_exec|openConnection|requests\\.(?:get|post|request)|axios\\.(?:get|post|request)|http\\.(?:Get|Post)|client\\.Do)";
+  const pattern = impact === "ssrf" ? ssrf : impact === "rce" || impact.startsWith("rce-") ? rce : undefined;
+  if (!pattern) return { status: "supported", reason: "该目标类型暂无终点 API 规则；保留逐跳源码核验" };
+  const sink = new RegExp(`\\b${pattern}\\s*\\([^)]*${exactName(received)}[^)]*\\)`, "i");
+  if (!sink.test(definition.body)) {
+    return { status: "unknown", reason: `终点未显示 ${received} 进入 ${impact} 类操作` };
+  }
+  const at = sink.exec(definition.body)!.index;
+  if (hasGuardBefore(definition.body, at) || hasConditionalSuffix(definition.body, at)) {
+    return { status: "unknown", reason: "目标操作前存在未核实的分支或认证守卫" };
+  }
+  return { status: "supported", reason: `${received} 进入 ${impact} 类操作` };
+}

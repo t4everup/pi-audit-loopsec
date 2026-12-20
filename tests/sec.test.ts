@@ -149,8 +149,8 @@ function tmpProject(): string {
  */
 function seeded(cwd = tmpProject()): string {
   for (const [rel, body] of [
-    ["src/http/server.c", "int main(void) { return 0; }\n"],
-    ["src/http/router.c", '{"public": ["/diag/ping"]}\n'],
+    ["src/http/server.c", "void fetch_url(char *url) { http_get(url); } int main(void) { return 0; }\n"],
+    ["src/http/router.c", 'void run_cmd(char *); void fetch_url(char *); void dispatch(char *x) { run_cmd(x); fetch_url(x); } /* {"public": ["/diag/ping"]} */\n'],
     ["src/util/shell.c", "void run_cmd(char *c) { system(c); }\n"],
     ["src/auth/session.c", "int check_auth(void) { return 1; }\n"],
     ["src/handlers/upload.c", 'void up(void) { fopen(name, "w"); }\n'],
@@ -5779,7 +5779,7 @@ function goalRun(cwd: string, objective = "认证前漏洞审计"): void {
   assert.equal(started.ok, true);
 }
 
-function supportedGoalPath(cwd: string, steps: SecFindingStep[], carrier = "request value"): SecFindingStep[] {
+function supportedGoalPath(cwd: string, steps: SecFindingStep[], carrier = "x"): SecFindingStep[] {
   const ids = steps.map((step) => {
     assert.ok(step.file && step.line);
     const evidence = recordObservation(cwd, {
@@ -5840,7 +5840,7 @@ test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contrac
       { file: "src/http/server.c", line: 1, detail: "request reaches internal client" },
     ]) });
   assert.equal(found.ok, true, found.ok ? "" : found.errors.join("; "));
-  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, true);
   assert.doesNotMatch(renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop), /达到【终点】:/);
   const combine = renderSecCombineBrief(loadSec(cwd).snapshot, "确认外部输入是否可控地访问内部服务", 3);
   assert.match(combine, /impact=ssrf/);
@@ -5849,22 +5849,23 @@ test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contrac
 
 test("a matching impact without a located source-to-result path remains a lead", () => {
   const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "entry.c"), "void client_request(char *); void entry(char *url) { client_request(url); }\n");
   goalRun(cwd, "确认可控请求触达内部服务");
   const goal = recordGoal(cwd, { text: "确认可控请求触达内部服务", impact: "ssrf" });
   assert.equal(goal.ok, true);
   const label = recordFinding(cwd, { title: "SSRF label only", category: "ssrf", impact: "ssrf",
-    file: "src/http/server.c", line: 1 });
+    file: "entry.c", line: 1 });
   assert.equal(label.ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
   assert.match(renderGoalBlock(loadSec(cwd).snapshot, cwd), /入口到结果的可定位 path/);
   const barePath: SecFindingStep[] = [
-    { file: "src/http/router.c", line: 1, detail: "request enters" },
+    { file: "entry.c", line: 1, detail: "request enters" },
     { file: "missing.c", line: 1, detail: "client request is sent" },
   ];
   assert.equal(updateFinding(cwd, label.value.id, { path: barePath }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
     "two located lines without an evidenced transition are still a lead");
-  const pathFinding = updateFinding(cwd, label.value.id, { path: supportedGoalPath(cwd, barePath) });
+  const pathFinding = updateFinding(cwd, label.value.id, { path: supportedGoalPath(cwd, barePath, "url") });
   assert.equal(pathFinding.ok, true);
   const linked = loadSec(cwd).snapshot.findings.find((item) => item.id === label.value.id)!.path!;
   assert.equal(updateFinding(cwd, label.value.id, { path: [{ ...linked[0]!, toNext: {
@@ -5873,12 +5874,38 @@ test("a matching impact without a located source-to-result path remains a lead",
     "one-sided evidence does not establish a transfer");
   assert.equal(updateFinding(cwd, label.value.id, { path: linked }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "missing source is not proof");
-  fs.writeFileSync(path.join(cwd, "missing.c"), "client_request(url);\n");
+  fs.writeFileSync(path.join(cwd, "missing.c"), "void client_request(char *url) { fetch(url); }\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   assert.equal(updateFinding(cwd, label.value.id, { path: [{ ...linked[0]!, toNext: {
     ...linked[0]!.toNext!, status: "refuted" } }, linked[1]!] }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
     "a refuted transition reopens the goal");
+});
+
+test("a goal stays open when two real evidenced locations have no call or data handoff", () => {
+  const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "entry.c"), "void run_cmd(char *); void route(char *input) { audit(input); }\n");
+  fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { system(cmd); }\n");
+  goalRun(cwd, "确认命令执行链是否成立");
+  const goal = recordGoal(cwd, { text: "确认入口到命令执行的完整链", impact: "rce-arbitrary" });
+  if (!goal.ok) return assert.fail(goal.errors.join("; "));
+  const finding = recordFinding(cwd, { title: "claimed execution chain", category: "rce", impact: "rce-arbitrary",
+    file: "sink.c", line: 1, path: supportedGoalPath(cwd, [
+      { file: "entry.c", line: 1, detail: "route receives input" },
+      { file: "sink.c", line: 1, detail: "run_cmd executes input" },
+    ], "input") });
+  if (!finding.ok) return assert.fail(finding.errors.join("; "));
+  const disconnected = loadSec(cwd).snapshot;
+  assert.equal(goalStates(disconnected, [goal.value], cwd)[0]!.met, false);
+  assert.match(closestToGoal(disconnected, goal.value, cwd)!.gaps.join("; "), /源码关系未证实/);
+  fs.writeFileSync(path.join(cwd, "entry.c"), "void run_cmd(char *); void route(char *input) { run_cmd(input); }\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { log(cmd); }\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+    "a matching impact label cannot replace a terminal execution operation");
+  fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { db.exec(cmd); }\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+    "a database exec method is not arbitrary code execution");
 });
 
 test("goal scope uses source-derived entry and sink candidates beyond registered surfaces", () => {
@@ -5983,13 +6010,14 @@ test("an SSRF-to-RCE goal needs a recorded, ordered and located combination", ()
     chainOf: [ssrf.value.id, sink.value.id], path: supportedGoalPath(cwd, [
       { file: "ssrf.py", line: 2, detail: "attacker controls outbound destination" },
       { file: "sink.py", line: 3, detail: "internal command endpoint consumes the request" },
-    ]) });
+    ], "url") });
   assert.equal(chain.ok, true, chain.ok ? "" : chain.errors.join("; "));
-  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, false,
+    "without a project root the source chain cannot be independently checked");
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, false,
     "source coordinates must still exist when evaluating a real project");
-  fs.writeFileSync(path.join(cwd, "ssrf.py"), "# route\nfetch(url)\n");
-  fs.writeFileSync(path.join(cwd, "sink.py"), "# internal\n# check\nexec(cmd)\n");
+  fs.writeFileSync(path.join(cwd, "ssrf.py"), "def ssrf(url):\n    from sink import sink; sink(url)\n");
+  fs.writeFileSync(path.join(cwd, "sink.py"), "# internal\n# check\ndef sink(url): exec(url)\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, true);
 });
 
@@ -6377,7 +6405,7 @@ test("blocking needs a REASON that says what is needed, and cannot block a met o
       { file: "src/util/shell.c", line: 1, detail: "input reaches system" },
     ]),
   });
-  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, true);
   const onMet = blockGoal(cwd, "G-0001", "其实我需要一个实例才能确认这一条目标真的成立");
   assert.equal(onMet.ok, false);
   assert.match(onMet.ok ? "" : onMet.errors.join(" "), /ALREADY satisfied by F-0001/, "and names the finding that satisfies it");
@@ -8152,7 +8180,7 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
     path: supportedGoalPath(cwd, [
       { file: "routes.py", line: 2, detail: "public route" },
       { file: "sink.py", line: 10, detail: "calls interpreter" },
-    ]),
+    ], "value"),
   });
   if (!direct.ok) return assert.fail(direct.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "public reach is still unknown");
@@ -8165,7 +8193,16 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   recordResearch(cwd, { coverage: [{ axis: "deployment", status: "assessed", evidenceIds: [deployed.value.id], note: "public listener configured" }] });
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the deployed version must be tied to the audited source");
   recordResearch(cwd, { coverage: [{ axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" }] });
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
+    "a source-backed goal cannot be accepted without its project root");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from sink import handle\ndef route(value): handle(value)\n");
+  fs.writeFileSync(path.join(cwd, "sink.py"), Array.from({ length: 10 }, (_, i) =>
+    i === 9 ? "def handle(value): exec(value)" : `# line ${i + 1}`).join("\n"));
+  fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
+  fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
+  assert.equal(recordObservation(cwd, { text: "Interpreter sink is reached by the public request path in this fixture",
+    location: { file: "sink.py", line: 10 }, candidateKind: "sink", candidateDisposition: "reachable" }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, false, "the finding is a milestone, not the end of scope review");
   recordFinding(cwd, { title: "related file read", category: "file-read", file: "read.py", line: 6, impact: "file-read" });
   assert.equal(shouldCombine(loadSec(cwd).snapshot), true);
@@ -8183,15 +8220,6 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /缺少独立证据/);
   assessGoalAxes(cwd);
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, true);
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "a recorded path is not yet source-backed");
-  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /项目文件或行号未核实/);
-  fs.writeFileSync(path.join(cwd, "routes.py"), "# listener\nroute('/public')\n");
-  fs.writeFileSync(path.join(cwd, "sink.py"), Array.from({ length: 10 }, (_, i) =>
-    i === 9 ? "exec(value)" : `# line ${i + 1}`).join("\n"));
-  fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
-  fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
-  assert.equal(recordObservation(cwd, { text: "Interpreter sink is reached by the public request path in this fixture",
-    location: { file: "sink.py", line: 10 }, candidateKind: "sink", candidateDisposition: "reachable" }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true);
   const validPath = loadSec(cwd).snapshot.findings.find((finding) => finding.id === direct.value.id)!.path!;
@@ -8247,7 +8275,7 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   const goal = recordGoal(cwd, { text: "找到认证绕过到代码执行链", impact: "rce-arbitrary" });
   if (!goal.ok) return assert.fail(goal.errors.join("; "));
   const bypass = recordFinding(cwd, { title: "auth bypass", category: "auth-bypass", file: "auth.py", line: 4, impact: "auth-bypass", preAuth: true });
-  const sink = recordFinding(cwd, { title: "restricted template consumer", category: "template-consumer", file: "exec.py", line: 9, impact: "other", preAuth: false });
+  const sink = recordFinding(cwd, { title: "restricted template consumer", category: "template-consumer", file: "executor.py", line: 9, impact: "other", preAuth: false });
   if (!bypass.ok || !sink.ok) return assert.fail("parts must record");
   const chain = recordFinding(cwd, {
     title: "bypass reaches execution", category: "rce-chain", impact: "rce-arbitrary",
@@ -8258,9 +8286,15 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   const anchoredPath = supportedGoalPath(cwd, [
     { file: "routes.py", line: 2, detail: "public request enters auth" },
     { file: "auth.py", line: 4, detail: "bypass creates a session" },
-    { file: "exec.py", line: 9, detail: "session reaches execution" },
-  ]);
+    { file: "executor.py", line: 9, detail: "session reaches execution" },
+  ], "request");
   updateFinding(cwd, chain.value.id, { path: anchoredPath });
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from auth import auth_path\ndef route(request): auth_path(request)\n");
+  fs.writeFileSync(path.join(cwd, "auth.py"), "from executor import execute\n# line 2\n# line 3\ndef auth_path(request): execute(request)\n");
+  fs.writeFileSync(path.join(cwd, "executor.py"), Array.from({ length: 9 }, (_, i) =>
+    i === 8 ? "def execute(request): exec(request)" : `# line ${i + 1}`).join("\n"));
+  fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
+  fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
   const deployed = recordObservation(cwd, { text: "服务监听公开接口且路由注册在默认部署配置中", location: { file: "deploy.conf", line: 3 } });
   if (!deployed.ok) return assert.fail(deployed.errors.join("; "));
   const baseline = recordObservation(cwd, { text: "Version 1.2.3 is pinned in the deployment manifest for this fixture.", location: { file: "manifest.yml", line: 4 } });
@@ -8269,17 +8303,19 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
     { axis: "deployment", status: "assessed", evidenceIds: [deployed.value.id], note: "public listener configured" },
     { axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" },
   ] });
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
+    "a source-backed goal cannot be accepted without its project root");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   updateFinding(cwd, chain.value.id, { path: [anchoredPath[0]!, anchoredPath[2]!, anchoredPath[1]!] });
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the bypass must precede the execution anchor");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "the bypass must precede the execution anchor");
   updateFinding(cwd, chain.value.id, { path: [anchoredPath[0]!, anchoredPath[1]!,
     { file: "elsewhere.py", line: 9, detail: "unrelated sink" }] });
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a different sink cannot complete the chain");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "a different sink cannot complete the chain");
   updateFinding(cwd, chain.value.id, { path: anchoredPath });
   updateFinding(cwd, bypass.value.id, { blockers: ["deployment blocks the bypass route"] });
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a blocked dependency invalidates the chain");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "a blocked dependency invalidates the chain");
   updateFinding(cwd, bypass.value.id, { blockers: [], pursuitClosed: "the bypass is refuted in this deployment" });
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "a refuted dependency cannot satisfy the goal");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "a refuted dependency cannot satisfy the goal");
 });
 
 test("an open candidate chain is continued even when activeThread was omitted", () => {

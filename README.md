@@ -226,7 +226,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
-| evidenced source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, a named transferred value or capability, and independent observation or earlier finding IDs anchored at both ends |
+| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact caller-side argument expression, and evidence IDs anchored at both ends; a source verifier must also confirm the call and parameter handoff |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
@@ -238,7 +238,13 @@ fields on every tick:
 It is **recomputed**, so withdrawing a finding un-settles its goal; only `abandoned` is read,
 because giving up is a decision the record cannot contradict. Goal acceptance checks source coordinates and
 transition evidence. Missing or refuted transitions leave the goal open; earlier records with only two located
-lines remain leads until updated. All goal scopes recheck cited project files and line numbers; public objectives
+lines remain leads until updated. The source verifier currently recognizes simple direct calls in C-family,
+Python and JS/TS source, plus direct two-argument JS/TS route registrations. It checks a caller parameter,
+the call target and argument, the callee parameter's use, and known RCE/SSRF terminal operations. It masks
+comments and strings, checks cross-file imports or declarations, and leaves unproven guards unresolved.
+Callbacks, cross-service transitions, indirect calls, returned values and other forms remain unverified and
+do not satisfy the goal automatically. Live goal evaluation requires the audited project root; without it the
+goal remains open. All goal scopes recheck cited project files and line numbers; public objectives
 also check deployment and baseline references. This is an auditable evidence trail, not automatic proof that
 the described value really flows between functions.
 

@@ -95,7 +95,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "`preAuth` is tri-state: true (reachable without authentication), false (needs one), or omitted. Omitting it means NOT ASSESSED, which the report prints as such and does NOT count as pre-auth.",
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
         "Use sec_update to correct a finding you already recorded rather than recording a second one.",
-        "Give the CALL CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: status=supported, the transferred value or capability, an explanation, and independent observation or component-finding IDs located at both ends. Missing/refuted hops remain leads.",
+        "Give the CALL CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: status=supported, carrier as the exact caller-side argument expression, an explanation, and independent observation or component-finding IDs located at both ends. Source verification currently recognizes simple direct calls and two-argument JS/TS route registrations; unresolved or guarded hops remain leads.",
         "ASK THE COMBINATION QUESTION EVERY TIME: does what you just found, together with something ALREADY recorded, reach somewhere neither reaches alone? If so, record the chain as its own finding with chainOf=[...] — it is usually the heaviest finding the run produces, and the report cannot state it unless you record it.",
       ],
       parameters: Type.Object({
@@ -132,14 +132,14 @@ export function registerSecTools(pi: ExtensionAPI): void {
               line: Type.Optional(Type.Number({ description: "1-based line, with `file`." })),
               toNext: Type.Optional(Type.Object({
                 status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
-                carrier: Type.String({ description: "The specific value, request, file, or capability passed to the next step." }),
+                carrier: Type.String({ description: "The exact caller-side argument expression for a direct call (e.g. input or request.url), or the handler request parameter for a direct JS/TS route registration. Prose labels cannot be source-verified." }),
                 evidenceIds: Type.Array(Type.String(), { description: "Observation or earlier finding IDs anchored at both ends of this transition." }),
                 note: Type.String({ description: "Why the next step consumes this output; name any guard or transformation." }),
               })),
             }),
             {
               description:
-                "The CALL CHAIN, one step per hop, from entrypoint to result. /goalsec requires each adjacent transition to cite independent evidence IDs anchored at both ends; use sec_observe to record those facts. A path with only locations remains a lead.",
+                "The CALL CHAIN, one step per hop, from entrypoint to result. /goalsec requires each adjacent transition to cite independent evidence IDs anchored at both ends and pass source-based call/parameter checks; use sec_observe to record those facts. A path with only locations or an unrecognized transition remains a lead.",
             },
           ),
         ),
@@ -541,7 +541,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
           detail: Type.String(), file: Type.Optional(Type.String()), line: Type.Optional(Type.Number()),
           toNext: Type.Optional(Type.Object({
             status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
-            carrier: Type.String(), evidenceIds: Type.Array(Type.String()), note: Type.String(),
+            carrier: Type.String({ description: "Exact caller-side argument expression, or request parameter for a simple JS/TS route registration." }),
+            evidenceIds: Type.Array(Type.String()), note: Type.String(),
           })),
         }), { description: "Replace the located entry-to-sink path and its evidenced transitions." })),
         file: Type.Optional(Type.String()),

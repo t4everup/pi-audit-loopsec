@@ -55,6 +55,7 @@ import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, res
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
+import { verifyDirectCallHop, verifyTerminalImpact } from "./pathVerifier.js";
 import { splitLines } from "./executor.js";
 import {
   allowDestructiveProbesOf,
@@ -1339,6 +1340,7 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
   const at = (location: { file?: string; line?: number } | undefined, step: SecFindingStep): boolean =>
     Boolean(location?.file && location.line && location.file === step.file && location.line === step.line &&
       (!projectRoot || sourceCoordinateExists(projectRoot, location.file, location.line)));
+  let terminalReceived: string | undefined;
   for (let index = 0; index < f.path!.length - 1; index++) {
     const from = f.path![index]!;
     const to = f.path![index + 1]!;
@@ -1363,6 +1365,17 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
       if (atTo) toSeen = true;
     }
     if (!fromSeen || !toSeen || invalidEvidence) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少两端可定位的独立证据`);
+    if (projectRoot && from.file && from.line && to.file && to.line) {
+      const verified = verifyDirectCallHop(projectRoot,
+        { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier);
+      if (verified.status !== "supported") gaps.push(`第 ${index + 1}→${index + 2} 跳源码关系未证实：${verified.reason}`);
+      if (index === f.path!.length - 2) terminalReceived = verified.received;
+    }
+  }
+  if (projectRoot && terminalReceived && f.impact) {
+    const last = f.path!.at(-1)!;
+    const terminal = verifyTerminalImpact(projectRoot, { file: last.file!, line: last.line! }, f.impact, terminalReceived);
+    if (terminal.status !== "supported") gaps.push(`终点能力未证实：${terminal.reason}`);
   }
   return gaps;
 }
@@ -1402,8 +1415,8 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   if (f.pursuitClosed) return false;
   // A live goal run needs a source-to-result trace. A matching label and an isolated sink line are leads.
   const liveGoal = snapshot?.loop?.goals?.some((item) => item.id === goal.id) === true;
-  if (liveGoal && (goalPathGaps(f, snapshot!, projectRoot).length > 0 || (projectRoot && f.path!.some((step) =>
-    !sourceCoordinateExists(projectRoot, step.file!, step.line!))))) return false;
+  if (liveGoal && (!projectRoot || goalPathGaps(f, snapshot!, projectRoot).length > 0 || f.path!.some((step) =>
+    !sourceCoordinateExists(projectRoot, step.file!, step.line!)))) return false;
   const via = goalRequiredVia(goal, snapshot);
   if (via.length > 0) {
     if (!snapshot || !locatedChain(f) || (f.chainOf?.length ?? 0) < 2) return false;
@@ -1834,7 +1847,7 @@ export function findingsInState(
  * then worse severity, then newer. A closed pursuit does NOT disqualify a finding here — it is exactly what
  * the reader needs to see, and hiding it would turn "this door is bricked up" into "nobody found a door".
  */
-export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproach | null {
+export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot?: string): GoalApproach | null {
   const sameImpact = snapshot.findings.filter((f) => f.impact === goal.impact);
   if (sameImpact.length === 0) return null;
   const matchesTarget = (f: SecFinding): boolean =>
@@ -1854,7 +1867,8 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
     }
     if (goal.publicReach && (f.publicReach !== true || !locatedChain(f))) gaps.push("公网入口或逐跳位置未证实");
     if (snapshot.loop?.goals?.some((item) => item.id === goal.id)) {
-      gaps.push(...goalPathGaps(f, snapshot));
+      if (!projectRoot) gaps.push("未提供项目根目录，源码链无法独立核验");
+      gaps.push(...goalPathGaps(f, snapshot, projectRoot));
     }
     if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
       item.axis === "deployment" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
@@ -1933,7 +1947,7 @@ export function renderStopSummary(snapshot: TreeSnapshot, projectRoot?: string):
       out.push(`目标 ${g.id} ✅ 由 ${st.matched.join(", ")} 达成`);
       continue;
     }
-    const approach = closestToGoal(snapshot, g);
+    const approach = closestToGoal(snapshot, g, projectRoot);
     if (approach) {
       out.push(
         `目标 ${g.id} 未达成 · 最接近：${describeApproach(approach)}` +
@@ -2664,10 +2678,14 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
           (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
-          "、入口到结果的可定位 path，且每一跳有两端证据及传递说明" +
+          "、入口到结果的可定位 path，且每一跳有两端证据、精确传递变量及源码独立核验" +
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
+      const nearest = closestToGoal(snapshot, g, projectRoot);
+      if (nearest?.gaps.length) {
+        lines.push(`      最近线索 ${nearest.finding.id} 尚缺：${nearest.gaps.slice(0, 3).join("；")}`);
+      }
       // ---- THE RUN MAY HAVE ALREADY CLOSED THE ONLY DOOR TO THIS GOAL ----------------------
       //
       // Measured on a real run: a `high` rce-arbitrary preAuth finding with its pursuit CLOSED on a
@@ -2681,7 +2699,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
       const approaches = snapshot.findings.filter((f) => f.impact === g.impact);
       const stillOpen = approaches.filter((f) => !f.pursuitClosed);
       if (approaches.length > 0 && stillOpen.length === 0) {
-        const best = closestToGoal(snapshot, g);
+        const best = closestToGoal(snapshot, g, projectRoot);
         lines.push("");
         lines.push(`      ⚠ **这条路已经被你自己关上了。** 命中 impact=${g.impact} 的发现全都结束了追索：`);
         for (const f of approaches.slice(0, 3)) {
@@ -2704,7 +2722,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
       } else if (stillOpen.length > 0 && stillOpen.every((f) => (f.blockers ?? []).length > 0)) {
         // Not closed, but gated: name what the goal is actually waiting on, so a round can be spent on it
         // instead of on the next item in the list.
-        const best = closestToGoal(snapshot, g);
+        const best = closestToGoal(snapshot, g, projectRoot);
         if (best && best.matchesTarget && best.blockers > 0) {
           lines.push(
             `      最近的一次：${describeApproach(best)} —— 攻它的门（\`sec_update ${best.finding.id} ...\` 或用 \`sec_dig\`）比扫下一个条目更接近目标。`,
@@ -2930,8 +2948,9 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
     lines.push('sec_finding title="<组合后实际得到的结果>" category="<实际类别>"');
     lines.push(`            chainOf=["F-0001", "F-0007"] impact="${goal?.impact ?? "<目标 impact>"}"` +
       (goal?.preAuth === true ? " preAuth=true" : ""));
-    lines.push('            path=[{file:"…",line:1,detail:"上一跳产出什么",toNext:{status:"supported",carrier:"传递的值",evidenceIds:["O-0001","O-0002"],note:"下一跳如何消费"}},{file:"…",line:9,detail:"到达结果"}]');
+    lines.push('            path=[{file:"…",line:1,detail:"调用下一跳",toNext:{status:"supported",carrier:"input",evidenceIds:["O-0001","O-0002"],note:"把 input 作为实参传入"}},{file:"…",line:9,detail:"接收并使用参数"}]');
     lines.push("仅在证据支持时填写该 impact；链尚未到终点就记录当前能力与未证跳，不要照抄示例。");
+    lines.push("源码核验可识别简单直接调用和双参数 JS/TS 路由注册；跨服务、回调、返回值传递或未解守卫保持未证实，不算目标达成。");
   } else {
     lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
     lines.push('            chainOf=["F-0001", "F-0007"] impact="rce-arbitrary" preAuth=true');

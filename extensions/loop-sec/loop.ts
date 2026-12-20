@@ -2350,7 +2350,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       let fewest: number | null = null;
       for (const st of states) {
         if (st.met) continue;
-        const approach = closestToGoal(snapshot, st.goal);
+        const approach = closestToGoal(snapshot, st.goal, projectRoot);
         if (!approach?.matchesTarget) continue;
         if (fewest === null || approach.blockers < fewest) fewest = approach.blockers;
       }
@@ -2394,7 +2394,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const unmet = goalStatesNow.filter((st) => !st.met && st.goal.state !== "abandoned");
     const scopeGaps = goalAuditReadiness(snapshot, projectRoot).gaps;
     const approaches = unmet
-      .map((st) => ({ goal: st.goal, close: closestToGoal(snapshot, st.goal) }))
+      .map((st) => ({ goal: st.goal, close: closestToGoal(snapshot, st.goal, projectRoot) }))
       .filter((x): x is { goal: SecGoal; close: GoalApproach } => x.close !== null);
     const nearest = approaches
       .filter((x) => x.close.matchesTarget)
