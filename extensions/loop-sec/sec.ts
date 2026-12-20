@@ -56,6 +56,7 @@ import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "./pathVerifier.js";
+import { hasAnonymousEntryCheck, verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import {
@@ -1464,6 +1465,12 @@ function goalRequiredVia(goal: SecGoal, snapshot?: TreeSnapshot): string[] {
   return requirements.via.filter((impact) => impact !== goal.impact);
 }
 
+function needsDirectAnonymousEntry(goal: SecGoal, f: SecFinding): boolean {
+  if (f.authPath === "bypass") return false;
+  return goal.preAuth === true || goal.authPath === "direct" ||
+    (goal.authPath === "either" && f.preAuth === true);
+}
+
 export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot, projectRoot?: string): boolean {
   if (f.impact !== goal.impact) return false;
   if (f.pursuitClosed) return false;
@@ -1498,6 +1505,9 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
       positions(part).includes(f.path!.length - 1))) return false;
   }
   if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
+  if (liveGoal && projectRoot && needsDirectAnonymousEntry(goal, f) &&
+      hasAnonymousEntryCheck(f.path![0]!.file!) &&
+      verifyStaticAnonymousEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! }).status !== "supported") return false;
   if (goal.publicReach) {
     if (f.publicReach !== true || !locatedChain(f) || !snapshot) return false;
     if (goalExposureMode(goal, snapshot) === "assumed" && projectRoot &&
@@ -1927,6 +1937,10 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
     if (goal.publicReach && goalExposureMode(goal, snapshot) === "assumed" && projectRoot && locatedChain(f)) {
       const entry = verifyStaticPublicEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! });
       if (entry.status !== "supported") gaps.push(`静态公网入口未证实：${entry.reason}`);
+    }
+    if (projectRoot && locatedChain(f) && needsDirectAnonymousEntry(goal, f) && hasAnonymousEntryCheck(f.path![0]!.file!)) {
+      const anonymous = verifyStaticAnonymousEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! });
+      if (anonymous.status !== "supported") gaps.push(`认证前入口未证实：${anonymous.reason}`);
     }
     if (snapshot.loop?.goals?.some((item) => item.id === goal.id)) {
       if (!projectRoot) gaps.push("未提供项目根目录，源码链无法独立核验");

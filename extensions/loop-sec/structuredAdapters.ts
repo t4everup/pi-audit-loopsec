@@ -240,18 +240,18 @@ const javaAdapter: VerificationAdapter = {
   entry(source, point) {
     const index = point.line - 1;
     const nearby = source.codeLines.slice(Math.max(0, index - 5), index + 1);
-    const context = nearby.join("\n");
     const controller = source.codeLines.slice(0, index).some((line) => /@(?:RestController|Controller)\b/.test(line)) &&
       source.codeLines.filter((line) => /\bclass\s+[A-Za-z_]\w*/.test(line)).length === 1;
     if (!controller) return UNKNOWN("Java 映射未绑定到可识别的控制器类");
     const mapping = nearby.findLastIndex((line) => /@(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(/.test(line));
     if (mapping < 0) return UNKNOWN("Java 入口缺少可定位的映射注解");
-    const permit = nearby.slice(0, mapping + 1).findLastIndex((line) => /@PermitAll\b/.test(line));
-    if (permit < 0 || nearby.slice(permit, mapping + 1).some((line) => line.trim() && !/^\s*@/.test(line)) ||
-        GUARD.test(context.replace(/@PermitAll\b/g, ""))) {
-      return UNKNOWN("Java 映射存在未核验的认证边界；需要明确的匿名访问证据");
+    const after = nearby.slice(mapping + 1);
+    if (after.some((line, offset) => line.trim() && !/^\s*@/.test(line) &&
+        !(offset === after.length - 1 &&
+          /^\s*(?:(?:public|private|protected|static|final|synchronized)\s+)+[\w<>?,.\[\]]+\s+[A-Za-z_]\w*\s*\(/.test(line)))) {
+      return UNKNOWN("Java 映射未直接绑定可识别的方法");
     }
-    return { status: "supported", reason: "Java 映射及 PermitAll 注解可定位；全局过滤器仍需单独核验" };
+    return { status: "supported", reason: "Java 控制器映射可定位；认证边界需独立核验" };
   },
   call(projectRoot, source, target, from, to, carrier) {
     const route = source.codeLines[from.line - 1] ?? "";

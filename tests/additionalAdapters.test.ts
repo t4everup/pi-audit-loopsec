@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
 import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.ts";
+import { verifyStaticAnonymousEntry } from "../extensions/loop-sec/authBoundary.ts";
 
 function fixture(extension: string, lines: string[]): { root: string; file: string; write: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-extra-"));
@@ -30,7 +31,8 @@ test("Kotlin Spring mapping follows a direct method call and executed process; g
   assert.ok(sourceCandidateInventory(root, ["rce-arbitrary"]).candidates.some((item) => item.kind === "sink" && item.line === 9));
   lines[2] = " @PreAuthorize(\"hasRole('ADMIN')\")";
   write();
-  assert.equal(verifyStaticPublicEntry(root, { file, line: 5 }).status, "unknown");
+  assert.equal(verifyStaticPublicEntry(root, { file, line: 5 }).status, "supported");
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "unknown");
   lines[2] = " @PermitAll";
   lines[8] = "  if (allowed) java.lang.Runtime.getRuntime().exec(cmd)";
   write();
@@ -60,7 +62,8 @@ test("Ruby Sinatra route passes a request parameter into a direct system call", 
   assert.ok(sourceCandidateInventory(root, ["rce-arbitrary"]).candidates.some((item) => item.kind === "entry" && item.line === 2));
   lines.splice(1, 0, "before do authenticate! end");
   write();
-  assert.equal(verifyStaticPublicEntry(root, { file, line: 3 }).status, "unknown");
+  assert.equal(verifyStaticPublicEntry(root, { file, line: 3 }).status, "supported");
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 3 }).status, "unknown");
   lines.splice(1, 1);
   lines[5] = " Kernel.system(cmd) if allowed";
   write();
@@ -106,7 +109,8 @@ test("Rust axum registration follows direct calls to a started Command", () => {
   lines[7] = " std::process::Command::new(cmd).status();";
   lines[1] = ' axum::Router::new().route("/run", axum::routing::post(handler)).layer(auth)';
   write();
-  assert.equal(verifyStaticPublicEntry(root, { file, line: 2 }).status, "unknown");
+  assert.equal(verifyStaticPublicEntry(root, { file, line: 2 }).status, "supported");
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 2 }).status, "unknown");
   lines[1] = ' axum::Router::new().route("/run", axum::routing::post(handler))';
   lines.splice(0, 0, "#[cfg(feature = \"server\")]");
   write();

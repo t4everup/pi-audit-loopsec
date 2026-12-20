@@ -190,18 +190,14 @@ export const kotlinAdapter: VerificationAdapter = {
     const index = point.line - 1;
     const scope = enclosing(source, index, "kotlin");
     const annotations = source.codeLines.slice(Math.max(0, index - 5), index);
-    const permit = annotations.findLastIndex((line) => /@PermitAll\b/.test(line));
     const mapping = annotations.findLastIndex((line) => /@(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(/.test(line));
     if (!scope || scope.kind !== "function" ||
         !source.codeLines.some((line) => /@RestController\b/.test(line)) ||
         source.codeLines.filter((line) => /\bclass\s+[A-Za-z_]\w*/.test(line)).length !== 1 ||
-        permit < 0 || mapping < permit ||
-        annotations.slice(permit).some((line) => line.trim() && !/^\s*@/.test(line)) ||
-        GUARD.test(annotations.slice(permit).join("\n").replace(/@PermitAll\b/g, "")) ||
-        source.codeLines.some((line) => /@(?:PreAuthorize|Secured|RolesAllowed|DenyAll|RequiresPermission)\b/.test(line))) {
-      return UNKNOWN("Kotlin Spring 入口缺少唯一控制器、映射或明确的匿名访问证据");
+        mapping < 0 || annotations.slice(mapping + 1).some((line) => line.trim() && !/^\s*@/.test(line))) {
+      return UNKNOWN("Kotlin Spring 入口缺少唯一控制器或直接绑定的映射");
     }
-    return { status: "supported", reason: "Kotlin Spring 映射和 PermitAll 可定位；全局策略仍需核验" };
+    return { status: "supported", reason: "Kotlin Spring 映射可定位；认证边界需独立核验" };
   },
   call(root, source, target, from, to, carrier) {
     const route = source.codeLines[from.line - 1] ?? "";
@@ -225,11 +221,10 @@ export const rubyAdapter: VerificationAdapter = {
     const index = point.line - 1;
     if (!rubyScopeAt(source, index) || !rubyTopLevelAt(source, index) ||
         !/^\s*(?:get|post|put|patch|delete)\s+['"]\/[^'"]*['"]\s+do\s*$/.test(source.lines[index] ?? "") ||
-        !source.lines.some((line) => /^\s*require\s+['"]sinatra['"]\s*$/.test(line)) ||
-        source.codeLines.some((line) => /^\s*(?:before|use|register|configure)\b/.test(line))) {
-      return UNKNOWN("Ruby 入口需要简单 Sinatra 路由且无未核验的全局过滤器");
+        !source.lines.some((line) => /^\s*require\s+['"]sinatra['"]\s*$/.test(line))) {
+      return UNKNOWN("Ruby 入口需要简单 Sinatra 路由");
     }
-    return { status: "supported", reason: "Ruby Sinatra 直接路由块可定位；部署和框架配置仍需核验" };
+    return { status: "supported", reason: "Ruby Sinatra 直接路由块可定位；认证和部署需独立核验" };
   },
   call(root, source, target, from, to, carrier) { return basicCall(root, source, target, from, to, carrier, "ruby"); },
   flow(source, from, to, carrier) {
@@ -255,11 +250,11 @@ export const rustAdapter: VerificationAdapter = {
     const scope = enclosing(source, point.line - 1, "rust");
     if (!/\baxum::Router::new\(\)\.route\s*\(/.test(code) ||
         !/\baxum::Router::new\(\)\.route\s*\(\s*"\/[^\"]*"\s*,\s*axum::routing::(?:get|post|put|patch|delete)\([A-Za-z_]\w*\)\s*\)/.test(raw) ||
-        !scope || source.codeLines.some((line) => /\.layer\s*\(|\.route_layer\s*\(|#\s*\[\s*cfg\b/.test(line)) ||
+        !scope || source.codeLines.some((line) => /#\s*\[\s*cfg\b/.test(line)) ||
         !unguarded(source, scope, point, code.indexOf("axum::Router"))) {
-      return UNKNOWN("Rust axum 入口需要直接路由注册且无未核验的 layer 或条件");
+      return UNKNOWN("Rust axum 入口需要无条件的直接路由注册");
     }
-    return { status: "supported", reason: "Rust axum 直接路由注册可定位；部署策略仍需核验" };
+    return { status: "supported", reason: "Rust axum 直接路由注册可定位；中间件和部署需独立核验" };
   },
   call(root, source, target, from, to, carrier) {
     const raw = source.lines[from.line - 1] ?? "";

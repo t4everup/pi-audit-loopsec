@@ -8396,6 +8396,36 @@ test("public exposure as a static premise does not require a live host or deploy
   assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /静态公网入口未证实/);
 });
 
+test("a Kotlin pre-auth goal needs an HTTP security rule in addition to @PermitAll", () => {
+  const cwd = seeded();
+  goalRun(cwd, "公网可达下，挖掘认证前 RCE 链");
+  const goal = recordGoal(cwd, { text: "找到匿名请求到执行命令的路径", impact: "rce-arbitrary",
+    preAuth: true, publicReach: true, authPath: "direct" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  fs.writeFileSync(path.join(cwd, "Audit.kt"), ["@RestController", "class Audit {", " @PermitAll",
+    ' @GetMapping("/run")', " fun handle(cmd: String) {", "  java.lang.Runtime.getRuntime().exec(cmd)", " }", "}"].join("\n"));
+  const steps = supportedGoalPath(cwd, [
+    { file: "Audit.kt", line: 5, detail: "route handler" },
+    { file: "Audit.kt", line: 6, detail: "command execution" },
+  ], "cmd");
+  steps[0]!.toNext!.kind = "flow";
+  const finding = recordFinding(cwd, { title: "Kotlin command path", category: "rce", file: "Audit.kt", line: 6,
+    impact: "rce-arbitrary", publicReach: true, preAuth: true, authPath: "direct", path: steps });
+  assert.equal(finding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+  assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /认证前入口未证实/);
+  const config = ["@Bean", "fun chain(http: HttpSecurity): SecurityFilterChain {", " http {",
+    "  authorizeHttpRequests {", '   authorize("/run", permitAll)', "   authorize(anyRequest, authenticated)",
+    "  }", " }", " return http.build()", "}"];
+  const writeConfig = () => fs.writeFileSync(path.join(cwd, "Security.kt"), config.join("\n") + "\n");
+  writeConfig();
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  config.splice(4, 0, '   authorize("/run", authenticated)');
+  writeConfig();
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+});
+
 test("a public route, handler call and same-function flow can form a source-checked goal path", () => {
   const cwd = seeded();
   goalRun(cwd, "公网可达下，查找认证前 RCE 链");

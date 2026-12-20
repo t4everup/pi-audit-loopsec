@@ -95,7 +95,8 @@ test("Java adapter recognizes explicit anonymous mapping and typed cross-file ca
   fs.writeFileSync(path.join(root, "ShellService.java"), sink.join("\n") + "\n");
   route[4] = " @PreAuthorize(\"hasRole('ADMIN')\")";
   fs.writeFileSync(path.join(root, "Routes.java"), route.join("\n") + "\n");
-  assert.equal(verifyStaticPublicEntry(root, { file: "Routes.java", line: 7 }).status, "unknown");
+  assert.equal(verifyStaticPublicEntry(root, { file: "Routes.java", line: 7 }).status, "supported",
+    "a protected method still has a route; anonymous reachability is checked separately");
   route[4] = " @PermitAll";
   route[3] = " private OtherService service;";
   fs.writeFileSync(path.join(root, "Routes.java"), route.join("\n") + "\n");
