@@ -118,9 +118,9 @@ parallel.
 - no deadlock by construction: the graph is a DAG, so while any item is open there is always one
   whose prerequisites are satisfied.
 
-## The contract — what counts as a result
+## The /loopsec sweep contract — what counts as its RCE result
 
-The objective is a DIRECTION. A model reading it literally hunts one unauthenticated entry into one
+For a `/loopsec` sweep, the objective is a DIRECTION. A model reading it literally hunts one unauthenticated entry into one
 sink, and the result that matters here is usually a **chain**. So the acceptance bar rides along with
 every brief: **full text in the first recon round**, then a six-line digest on every round after —
 because a page of rules repeated forty times is wallpaper.
@@ -145,8 +145,10 @@ IT IS ENFORCED, not just printed. Two finding fields make the bar checkable:
 | `impact` | the report **counts** "reached the bar"; free text would turn that count into a grep. `rce-arbitrary / rce-via-component / rce-scheduled` reach it; `file-read / blind-injection / fixed-command / db-superuser / …` explicitly do not. An unknown value is **recorded with a warning**, never refused — the artifact matters more than the label |
 | `assumptions` | hops marked [假设]. A finding with assumptions **cannot** be counted as reaching the bar until each hop is verified |
 
-The report's header states it and counts: `**达到【终点】: 1/3** 条发现`, plus how many are excluded by
+The `/loopsec` report's header states it and counts: `**达到【终点】: 1/3** 条发现`, plus how many are excluded by
 assumptions and how many have no `impact` at all.
+
+`/goalsec` uses the operator's objective as its acceptance bar. Its brief carries general chain and evidence discipline, and its report counts declared goals instead of applying this fixed RCE bar. It does not seed or inject `contract.md`.
 
 ## /goalsec — an autonomous researcher with a finish line
 
@@ -168,6 +170,8 @@ and uses `sec_surface` / `sec_clear` / `sec_observe` as the question requires. G
 things still outrank it: a **breakthrough** (`pursue` — one step from the finish line), and a
 **combine** triggered by new findings or linked code facts. Open candidate chains are continued even when
 `activeThread` was omitted; the most evidence-backed open line is selected first.
+
+The outcome is chosen by the operator. For example, `确认 SSRF 是否可控地访问内部服务` can declare `impact="ssrf"`; `利用已发现的 SSRF 达到 RCE` declares an RCE outcome with `via=["ssrf"]`. Prior run findings relevant to the objective appear as startup leads. The new run must recheck their source and conditions and record them again before using them in `chainOf`. Any stable lowercase impact slug can be used for other vulnerability classes.
 
 ```text
 sec_research                                   READ the memory
@@ -204,6 +208,8 @@ its plateau, it pauses for review and can be resumed; the pause is not a verdict
 
 ```text
 sec_goal text="找到一条从无认证入口到任意命令执行的完整链" impact="rce-arbitrary" preAuth=true
+sec_goal text="沿已发现的 SSRF 找到命令执行链"           impact="rce-arbitrary" via=["ssrf"]
+sec_goal text="确认可控请求触达内部服务"                impact="ssrf"
 sec_goal text="认证前拿到管理员权限"                     impact="auth-bypass" preAuth=true
 sec_goal abandon=G-0002 reason="这个应用没有管理员角色，权限模型只有 user 一种"
 ```
@@ -220,6 +226,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
+| `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
 | no `assumptions` | the contract's 纪律: a chain resting on a `[假设]` hop is not a conclusion |
@@ -232,7 +239,7 @@ because giving up is a decision the record cannot contradict. For public objecti
 reopens cited project files and checks that source and deployment references stay inside the project and
 their line numbers exist. This checks the coordinates, not the semantic validity of each call-flow hop.
 
-A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. The report distinguishes a reached goal from the scope assessed, and lists unknown or blocked work when the run pauses or stops early.
+A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; irrelevant authentication boundaries may be excluded with evidence, and a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. The report distinguishes a reached goal from the registered scope assessed; it does not claim that unregistered code was exhaustively audited.
 
 ### Constraints — extracted first, injected above everything
 
@@ -452,7 +459,7 @@ model's opinion of what the output means.
 | `active.json` | `{current, turn}` — which run your commands mean, and which run the in-flight round is working |
 | `runs/<name>/` | one directory per run: its own `tree.jsonl`, `SEC-REPORT.md`, `recon.md`, `settings.json` |
 | `recon.md` | the recon note mirrored for re-reading (or a deep run's seed) |
-| `contract.md` | the acceptance bar injected into every brief — editable per target |
+| `contract.md` | the `/loopsec` sweep acceptance bar injected into its briefs — editable per target |
 | `turn.lock/` | one round at a time across PROCESSES (an atomic `mkdir`; `owner.json` names the pid) |
 | `deep/<F-id>/` | a deep run's own `tree.jsonl`, `SEC-REPORT.md`, `recon.md`, `settings.json` |
 

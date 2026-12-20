@@ -89,6 +89,7 @@ import {
   type SecConstraint,
   type SecVerification,
   FINDING_IMPACTS,
+  IMPACTS_REACHING_THE_BAR,
   verdictOf,
   reachesTheBar,
   type SecVerifyInput,
@@ -341,13 +342,10 @@ export function validateFinding(input: FindingInput): Result<FindingInput> {
   }
   // AN UNKNOWN IMPACT IS A WARNING, NOT A REFUSAL.
   //
-  // The vocabulary is closed so the report can COUNT "reached the bar", but refusing the finding over the
-  // WORD would throw away its artifact — a real pre-auth RCE lost because the model wrote "rce" instead
-  // of "rce-arbitrary". The evidence is the thing this mode cannot afford to drop; the label is a label.
-  // It is stored verbatim, counted as unclassified, and the tool response names the allowed values.
+  // Goal runs accept custom impact slugs. Warn only about the legacy sweep's RCE tally.
   const impactWarning =
     input.impact !== undefined && !(FINDING_IMPACTS as readonly string[]).includes(input.impact)
-      ? `impact "${input.impact}" is not in the vocabulary (${FINDING_IMPACTS.join("|")}) — the finding was RECORDED, and it counts as unclassified. Fix it with sec_update if you want it counted against the bar.`
+      ? `impact "${input.impact}" was recorded. /goalsec can match this exact slug; the legacy /loopsec RCE tally only recognizes ${IMPACTS_REACHING_THE_BAR.join("|")}.`
       : null;
   // BLOCKERS ARE STATES OF THE WORLD, and a blank one is not a state. Capped at 6 because a finding
   // gated by more than six independent things is not one finding — it is a description of the
@@ -1326,9 +1324,43 @@ function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
   });
 }
 
+function goalRequiredVia(goal: SecGoal, snapshot?: TreeSnapshot): string[] {
+  if (goal.via?.length) return goal.via;
+  if (!snapshot?.loop?.goals?.some((item) => item.id === goal.id)) return [];
+  const requirements = objectiveRequirements(snapshot.loop.objective);
+  if (requirements.needsRce && !reachesTheBar(goal.impact)) return [];
+  return requirements.via.filter((impact) => impact !== goal.impact);
+}
+
 export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot, projectRoot?: string): boolean {
   if (f.impact !== goal.impact) return false;
   if (f.pursuitClosed) return false;
+  const via = goalRequiredVia(goal, snapshot);
+  if (via.length > 0) {
+    if (!snapshot || !locatedChain(f) || (f.chainOf?.length ?? 0) < 2) return false;
+    if (projectRoot && f.path!.some((step) => !sourceCoordinateExists(projectRoot, step.file!, step.line!))) return false;
+    const parts = f.chainOf!.map((id) => snapshot.findings.find((item) => item.id === id));
+    const eligible = (part?: SecFinding): part is SecFinding => Boolean(part && !part.pursuitClosed &&
+      (part.assumptions ?? []).length === 0 && (part.blockers ?? []).length === 0);
+    const positions = (part: SecFinding): number[] => {
+      const anchors = [part.location, part.path?.at(-1)].filter((item) => item?.file && item.line);
+      return f.path!.flatMap((step, index) => anchors.some((anchor) =>
+        step.file === anchor!.file && step.line === anchor!.line) ? [index] : []);
+    };
+    let previous = -1;
+    const used = new Set<string>();
+    for (const impact of via) {
+      const match = parts.flatMap((part) => eligible(part) &&
+        (part.impact === impact || (impact === "rce" && reachesTheBar(part.impact))) && !used.has(part.id)
+        ? positions(part).filter((index) => index > previous && index < f.path!.length - 1)
+          .map((index) => ({ part, index })) : [])[0];
+      if (!match) return false;
+      previous = match.index;
+      used.add(match.part.id);
+    }
+    if (!parts.some((part) => eligible(part) && !used.has(part.id) &&
+      positions(part).includes(f.path!.length - 1))) return false;
+  }
   if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
   if (goal.publicReach) {
     const deployment = snapshot?.loop?.research?.coverage?.find((item) => item.axis === "deployment");
@@ -1762,6 +1794,11 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
     }
     if (goal.authPath === "bypass" && !bypassChain(f, snapshot)) gaps.push("未连接认证绕过到终点");
     if (goal.authPath === "either" && !(f.preAuth === true && f.authPath !== "bypass") && !bypassChain(f, snapshot)) gaps.push("认证前或绕过路径未成立");
+    const via = goalRequiredVia(goal, snapshot);
+    if (via.length > 0 && !goalSatisfiedBy({ ...goal, publicReach: false, authPath: undefined,
+      preAuth: undefined, requireReproduced: false }, f, false, snapshot)) {
+      gaps.push(`未连接中间能力 ${via.join("、")} 到终点`);
+    }
     if (blockers > 0) gaps.push(`${blockers} 个门未开`);
     if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
     if (goal.requireReproduced === true && f.verification?.verdict !== "reproduced") gaps.push("未复现（目标要求 PoC）");
@@ -1983,7 +2020,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
   if (pendingThreads.length > 0) gaps.push(`${pendingThreads.length} 条候选链仍未结案`);
   const openLeads = snapshot.findings.filter((finding) =>
     finding.severity && severityRank(finding.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
-    !finding.pursuitClosed && depthReasons(finding, false).length > 0);
+    !finding.pursuitClosed && depthReasons(finding, false, authGateRelevant(snapshot)).length > 0);
   if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
   if (projectRoot && objectiveRequirements(loop.objective).publicReach && gaps.length === 0) {
     for (const axis of required) {
@@ -2083,6 +2120,7 @@ const RESULT_WORDS = /完整链|命令执行|执行命令|拿到|读取|写入|�
 export interface GoalInput {
   text: string;
   impact: string;
+  via?: string[];
   preAuth?: boolean;
   publicReach?: boolean;
   authPath?: "direct" | "bypass" | "either";
@@ -2092,19 +2130,28 @@ export interface GoalInput {
 }
 
 /** Keep the operator's reachability requirements when a broad objective becomes findings-based goals. */
-export function objectiveRequirements(objective: string): { publicReach: boolean; authPath?: "direct" | "bypass" | "either"; needsRce: boolean } {
+export function objectiveRequirements(objective: string): { publicReach: boolean; authPath?: "direct" | "bypass" | "either"; needsRce: boolean; via: string[] } {
   const publicReach = /公网|互联网可达|internet-facing|(?:exposed|reachable) (?:to|from) (?:the )?internet|publicly (?:reachable|accessible)|public-facing|public endpoint|external(?:ly)? reachable/i.test(objective);
   const direct = /认证前|无认证|未认证|无需认证|pre.auth|unauthenticated|unauth/i.test(objective);
   const bypass = /认证绕过|绕过认证|auth(?:entication)?[ -]?bypass/i.test(objective);
-  const needsRce = /\bRCE\b|代码执行|命令执行|code execution|remote command execution/i.test(objective);
-  return { publicReach, ...(direct || bypass ? { authPath: direct && bypass ? "either" : bypass ? "bypass" : "direct" } : {}), needsRce };
+  const rceMentioned = /\bRCE\b|代码执行|命令执行|code execution|remote command execution/i.test(objective);
+  const rceAsSource = /(?:利用|通过|基于|借助|经由|via|through|using)\s*(?:已发现的?|已有的?|现有的?|existing|the)?\s*(?:rce|代码执行|命令执行)|(?:rce|代码执行|命令执行)\s*(?:到|至|->|→|to|into)/i.test(objective);
+  const needsRce = rceMentioned && !rceAsSource;
+  const primitive = "ssrf|sqli|xss|xxe|file-read|file-write|auth-bypass|rce|文件读|文件写|认证绕过|代码执行|命令执行";
+  const viaTerms = [
+    ...objective.matchAll(new RegExp(`(?:利用|通过|基于|借助|经由|via|through|using)\\s*(?:已发现的?|已有的?|现有的?|existing|the)?\\s*(${primitive})`, "gi")),
+    ...objective.matchAll(new RegExp(`(${primitive})\\s*(?:到|至|->|→|to|into)`, "gi")),
+  ];
+  const translated: Record<string, string> = { "文件读": "file-read", "文件写": "file-write", "认证绕过": "auth-bypass", "代码执行": "rce", "命令执行": "rce" };
+  const via = [...new Set(viaTerms.map((match) => translated[match[1]!] ?? match[1]!.toLowerCase()))];
+  return { publicReach, ...(direct || bypass ? { authPath: direct && bypass ? "either" : bypass ? "bypass" : "direct" } : {}), needsRce, via };
 }
 
 export function goalDeclarationNeeded(snapshot: TreeSnapshot): boolean {
   const goals = snapshot.loop?.goals;
   if (!Array.isArray(goals)) return false;
   if (goals.length === 0) return true;
-  return objectiveRequirements(snapshot.loop!.objective).needsRce && !goals.some((goal) => goal.impact.startsWith("rce-"));
+  return objectiveRequirements(snapshot.loop!.objective).needsRce && !goals.some((goal) => reachesTheBar(goal.impact));
 }
 
 export interface ConstraintInput {
@@ -2129,10 +2176,13 @@ export function validateGoalInput(input: GoalInput, id: string): Result<GoalInpu
   // goal is often six to eight characters ("读出一个受限文件"). Same lesson as the observation threshold.
   if (text.length < 6) errors.push("text is required — one sentence describing the RESULT you are after");
   const impact = asText(input?.impact).trim();
-  if (!(FINDING_IMPACTS as readonly string[]).includes(impact)) {
-    errors.push(
-      `impact must be one of ${FINDING_IMPACTS.join("|")} — it is what the goal is CHECKED against, so it cannot be free text`,
-    );
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(impact) || impact.length > 64) {
+    errors.push("impact must be a stable lowercase slug, e.g. ssrf, file-read or rce-arbitrary");
+  }
+  const via = input?.via ?? [];
+  if (!Array.isArray(via) || via.length > 8 || via.some((item) =>
+    typeof item !== "string" || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(item) || item.length > 64)) {
+    errors.push("via must contain at most 8 lowercase impact slugs");
   }
   if (input?.publicReach !== undefined && typeof input.publicReach !== "boolean") errors.push("publicReach must be boolean when supplied");
   if (input?.authPath !== undefined && input.authPath !== "direct" && input.authPath !== "bypass" && input.authPath !== "either") {
@@ -2147,7 +2197,7 @@ export function validateGoalInput(input: GoalInput, id: string): Result<GoalInpu
   }
   void id;
   return errors.length === 0
-    ? { ok: true, value: { ...input, text, impact }, warnings }
+    ? { ok: true, value: { ...input, text, impact, ...(via.length > 0 ? { via: [...new Set(via)] } : {}) }, warnings }
     : { ok: false, errors };
 }
 
@@ -2213,9 +2263,10 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
   if (!validated.ok) return { ok: false, errors: validated.errors };
   const text = validated.value.text;
   const requirements = objectiveRequirements(loop.objective);
-  const outcomeGoal = !requirements.needsRce || validated.value.impact.startsWith("rce-");
+  const outcomeGoal = !requirements.needsRce || reachesTheBar(validated.value.impact);
   const authPath = outcomeGoal ? requirements.authPath ?? input.authPath : input.authPath;
   const publicReach = outcomeGoal && (requirements.publicReach || input.publicReach === true);
+  const via = [...new Set([...(validated.value.via ?? []), ...(outcomeGoal ? requirements.via : [])])];
   // A goal that asks for proof says so in its own words; that is the only signal available, and requiring a
   // probe unconditionally would make a goal unreachable in a project that forbids them.
   const requireReproduced =
@@ -2230,6 +2281,7 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
         : typeof input.preAuth === "boolean" ? { preAuth: input.preAuth } : {}),
     ...(publicReach ? { publicReach: true } : {}),
     ...(authPath ? { authPath } : {}),
+    ...(via.length > 0 ? { via } : {}),
     count: typeof input.count === "number" && Number.isFinite(input.count) ? Math.max(1, Math.floor(input.count)) : 1,
     ...(requireReproduced ? { requireReproduced: true } : {}),
     state: "open",
@@ -2384,9 +2436,10 @@ export function renderSecGoalBrief(
   lines.push(`Objective: ${objective}`);
   lines.push("");
   const required = objectiveRequirements(objective);
-  if (required.needsRce && !declared.some((goal) => goal.impact.startsWith("rce-"))) {
-    lines.push("**原目标要求 RCE 结果：至少声明一条 RCE impact 目标。认证绕过只能作为链中的能力，不能单独替代终点。**");
+  if (required.needsRce && !declared.some((goal) => reachesTheBar(goal.impact))) {
+    lines.push("**原目标要求 RCE 结果：至少声明一条 RCE impact 目标。其它漏洞若只是利用链起点，不能单独替代终点。**");
   }
+  if (required.via.length > 0) lines.push(`**原目标指定的链路起点**：${required.via.join("、")}；结果目标会自动要求这些中间能力通过 chainOf 和逐跳 path 连接到终点。`);
   if (required.publicReach || required.authPath) {
     lines.push(`**原目标的路径条件**：${required.publicReach ? "公网入口必须有可定位证据；" : ""}${required.authPath ? `认证路径=${required.authPath}。` : ""}这些条件会自动附在结果目标上。`);
   }
@@ -2414,15 +2467,22 @@ export function renderSecGoalBrief(
   lines.push("一条目标要能被**记录在案的东西**判定为完成。判据包括：");
   lines.push("  - `impact` —— 攻击者得到什么（`rce-arbitrary` / `auth-bypass` / `file-read` …）");
   lines.push("  - `preAuth` —— 从不认证的位置算起吗");
+  lines.push("  - `via` —— 明确指定的中间能力必须出现在同一条有证据的组合链里");
   lines.push("  - 没有 `assumptions`（[假设] 的跳不算）、没有 `blockers`（被门挡住的不算达成）");
   lines.push("  - 若目标要求公网可达，需有可定位的入口到终点路径、部署可达性的观察记录和版本基线");
   lines.push("  - 若目标允许认证绕过，需把认证前绕过发现与后续终点连接成一条链");
   lines.push("");
-  lines.push("所以目标要写成**那个结果**，然后给出同口径的 impact：");
+  lines.push("目标要写成**本次要求的结果**，然后给出同口径的 impact。下面只是字段格式示例，不要把示例当成额外目标：");
   lines.push("```");
-  lines.push('sec_goal text="找到一条从无认证入口到任意命令执行的完整链"  impact="rce-arbitrary" preAuth=true');
-  lines.push('sec_goal text="读出一个受限文件（任意路径，任意内容）"           impact="file-read"');
-  lines.push('sec_goal text="认证前拿到管理员权限"                          impact="auth-bypass" preAuth=true count=1');
+  if (required.needsRce) {
+    lines.push(`sec_goal text="${required.via.length ? `沿 ${required.via.join("、")} 找到命令执行链` : "找到可核验的命令执行结果"}" impact="rce-arbitrary"${required.via.length ? ` via=[${required.via.map((value) => `"${value}"`).join(",")}]` : ""}`);
+  } else if (/文件读|读取.*文件|file.read/i.test(objective)) {
+    lines.push(`sec_goal text="读出一个受限文件" impact="file-read"${required.via.length ? ` via=[${required.via.map((value) => `"${value}"`).join(",")}]` : ""}`);
+  } else if (/ssrf/i.test(objective)) {
+    lines.push('sec_goal text="确认可控请求触达内部服务" impact="ssrf"');
+  } else {
+    lines.push('sec_goal text="<本次要证明的具体安全结果>" impact="<对应的稳定小写类别>"');
+  }
   lines.push("```");
   lines.push("");
   lines.push("**不臆造**：用户没提到的目标不要加。一个目标达成不了就如实写，之后可以用");
@@ -2443,12 +2503,12 @@ export function renderSecGoalBrief(
   lines.push("```");
   lines.push("");
   lines.push("约束会进入**每一轮简报的顶部**，并且印在报告里 —— 声明的边界要能压过「再看一个入口」的冲动。");
-  lines.push("下一轮先登记与目标有关的入口、认证边界、数据流、危险操作；公网目标还需部署可达性和版本基线的证据。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
+  lines.push("下一轮登记与目标有关的入口、能力起点、控制条件、数据流和终点；仅在目标涉及时追认证边界，公网目标还需部署可达性和版本基线证据。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
   lines.push("");
   if (declared.length > 0 || constraints.length > 0) {
     lines.push("--- 已声明 ---");
     for (const g of declared) {
-      lines.push(`  ${g.id} [${g.state}] ${g.impact}${g.preAuth === true ? " · 认证前" : ""}${g.count > 1 ? ` · ${g.count} 条` : ""} — ${g.text}`);
+      lines.push(`  ${g.id} [${g.state}] ${g.impact}${g.via?.length ? ` · 经由 ${g.via.join("、")}` : ""}${g.preAuth === true ? " · 认证前" : ""}${g.count > 1 ? ` · ${g.count} 条` : ""} — ${g.text}`);
     }
     for (const c of constraints) lines.push(`  ${c.id} ${c.kind}: ${c.text}`);
     lines.push("");
@@ -2471,6 +2531,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
   }
   for (const st of states) {
     const g = st.goal;
+    const via = goalRequiredVia(g, snapshot);
     const tag = st.met ? "✅ met" : g.state === "abandoned" ? "⊘ abandoned" : "open";
     const where =
       st.met && st.matched.length > 0
@@ -2480,7 +2541,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           : st.shortBy > 0 && g.count > 1
             ? ` —— 还差 ${st.shortBy} 条`
             : "";
-    lines.push(`  ${g.id} [${tag}]  ${g.impact}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.publicReach ? " · 公网入口" : ""}${g.authPath ? ` · 路径 ${g.authPath}` : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
+    lines.push(`  ${g.id} [${tag}]  ${g.impact}${via.length ? ` · 经由 ${via.join("、")}` : ""}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.publicReach ? " · 公网入口" : ""}${g.authPath ? ` · 路径 ${g.authPath}` : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
     lines.push(`      ${clip(g.text, 110)}`);
     // What would satisfy it, said at the point of use rather than in a rule the model read in round 1.
     if (!st.met && g.state === "open") {
@@ -2489,6 +2550,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
           (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
+          (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
@@ -4116,10 +4178,16 @@ export function renderDeepSeedNote(f: SecFinding, parentDir: string, directive?:
   return out.join("\n");
 }
 
-export function gatesOfFinding(f: SecFinding): string[] {
+export function authGateRelevant(snapshot: TreeSnapshot): boolean {
+  const loop = snapshot.loop;
+  return !Array.isArray(loop?.goals) || loop.goals.some((goal) => goal.preAuth === true || goal.authPath !== undefined) ||
+    objectiveRequirements(loop.objective).authPath !== undefined;
+}
+
+export function gatesOfFinding(f: SecFinding, implicitAuth = true): string[] {
   const explicit = f.blockers ?? [];
   if (explicit.length > 0) return explicit;
-  if (f.preAuth === false) return [SEC_IMPLICIT_AUTH_GATE];
+  if (implicitAuth && f.preAuth === false) return [SEC_IMPLICIT_AUTH_GATE];
   return [];
 }
 
@@ -4155,9 +4223,9 @@ export const SEC_IMPLICIT_AUTH_GATE = "需要一个已认证会话（该发现�
  */
 export type DepthReason = "gate" | "deepen" | "unproven";
 
-export function depthReasons(f: SecFinding, probesAllowed: boolean): DepthReason[] {
+export function depthReasons(f: SecFinding, probesAllowed: boolean, implicitAuth = true): DepthReason[] {
   const reasons: DepthReason[] = [];
-  if (gatesOfFinding(f).length > 0) reasons.push("gate");
+  if (gatesOfFinding(f, implicitAuth).length > 0) reasons.push("gate");
   if (f.deepen === true) reasons.push("deepen");
   if (probesAllowed && !!f.severity && severityRank(f.severity) <= severityRank(PURSUIT_MIN_SEVERITY) && !f.verification) {
     reasons.push("unproven");
@@ -4186,11 +4254,12 @@ export function nextPursuit(
   snapshot: TreeSnapshot,
   pursuitBudget: number | ((finding: SecFinding) => number),
   probesAllowed = false,
+  implicitAuth = authGateRelevant(snapshot),
 ): SecFinding | null {
   const budgetFor = typeof pursuitBudget === "number" ? () => pursuitBudget : pursuitBudget;
   const candidates = snapshot.findings.filter(
     (f) =>
-      depthReasons(f, probesAllowed).length > 0 &&
+      depthReasons(f, probesAllowed, implicitAuth).length > 0 &&
       !f.pursuitClosed &&
       (f.pursuitSpent ?? 0) < budgetFor(f) &&
       !!f.severity &&
@@ -5054,8 +5123,8 @@ export function renderSecPursuitBrief(
 ): string {
   const budget = opts.pursuitBudget ?? 2;
   const spent = finding.pursuitSpent ?? 0;
-  const gates = gatesOfFinding(finding);
-  const reasons = depthReasons(finding, opts.probesAllowed === true);
+  const gates = gatesOfFinding(finding, authGateRelevant(snapshot));
+  const reasons = depthReasons(finding, opts.probesAllowed === true, authGateRelevant(snapshot));
   const lines: string[] = [];
   lines.push(`[SEC ROUND ${round} — PURSUE ${finding.id}]`);
   lines.push("");
@@ -5550,6 +5619,7 @@ export function renderSecReport(
   const depthCtx: DepthCtx = {
     probesAllowed: opts.probesAllowed ?? false,
     pursuitBudget: opts.pursuitBudget ?? 0,
+    implicitAuth: authGateRelevant(snapshot),
   };
   const lines: string[] = [];
   const findings = snapshot.findings;
@@ -5727,11 +5797,16 @@ export function renderSecReport(
               g.text,
               `impact=${g.impact}` +
                 (g.preAuth !== undefined ? `, preAuth=${g.preAuth}` : "") +
+                (goalRequiredVia(g, snapshot).length ? `, via=${goalRequiredVia(g, snapshot).join(",")}` : "") +
                 (lang === "zh" ? ", 无 assumptions, 无 blockers" : ", no assumptions or blockers") +
                 (g.requireReproduced ? (lang === "zh" ? ", 已复现" : ", reproduced") : ""),
             ),
           );
         }
+        const via = goalRequiredVia(g, snapshot);
+        if (via.length > 0) lines.push(lang === "zh"
+          ? `  要求链路经由：${via.join("、")}（同一 chainOf 与逐跳 path）`
+          : `  Required chain via: ${via.join(", ")} (same chainOf and located path)`);
       }
       lines.push("");
       const audit = goalAuditReadiness(snapshot, projectRoot);
@@ -5760,7 +5835,7 @@ export function renderSecReport(
   // findings is not the deliverable — "did this run reach arbitrary command execution from an
   // unauthenticated start" is. A report that prints ten findings and never answers that is the failure
   // mode the bar exists to prevent.
-  {
+  if (!Array.isArray(snapshot.loop?.goals)) {
     const reached = findings.filter((f) => reachesTheBar(f.impact) && (f.assumptions ?? []).length === 0);
     const withAssumptions = findings.filter((f) => (f.assumptions ?? []).length > 0).length;
     const unassessed = findings.filter((f) => !f.impact).length;
@@ -5818,7 +5893,7 @@ export function renderSecReport(
   // `gatesOfFinding`, not `f.blockers`: a POST-AUTH finding has an IMPLICIT gate, and counting only
   // explicit blockers made exactly the near miss this report exists to surface invisible in the
   // summary — the finding that is one step from the objective did not appear in the count.
-  const gated = findings.filter((f) => gatesOfFinding(f).length > 0 && !f.pursuitClosed);
+  const gated = findings.filter((f) => gatesOfFinding(f, depthCtx.implicitAuth).length > 0 && !f.pursuitClosed);
   if (gated.length > 0) {
     lines.push(`| ${t.rowGated(gated.length, findings.length)} | **${gated.length}/${findings.length}** |`);
   }
@@ -6141,6 +6216,7 @@ function pct(part: number, whole: number): number {
 interface DepthCtx {
   probesAllowed: boolean;
   pursuitBudget: number;
+  implicitAuth: boolean;
 }
 
 function renderSecFinding(
@@ -6184,7 +6260,7 @@ function renderSecFinding(
   // The reasons come from `depthReasons`, the same function the loop ranks with, fed the same
   // `probesAllowed` — so the report cannot describe a different judgement than the one made.
   if (f.deepen === true || (f.pursuitSpent ?? 0) > 0) {
-    const reasons = depthReasons(f, depthCtx.probesAllowed);
+    const reasons = depthReasons(f, depthCtx.probesAllowed, depthCtx.implicitAuth);
     const named = reasons
       .map((r) =>
         r === "gate" ? t.depthReasonGate : r === "deepen" ? t.depthReasonDeepen : t.depthReasonUnproven,
@@ -6218,7 +6294,7 @@ function renderSecFinding(
   // `gatesOfFinding` decides, not `f.blockers`: a POST-AUTH finding has an IMPLICIT gate even when
   // nobody wrote a blocker list, and printing the gate is how a reader sees that the run treated it
   // as a near miss rather than filing it.
-  const gateList = gatesOfFinding(f);
+  const gateList = gatesOfFinding(f, depthCtx.implicitAuth);
   if (gateList.length > 0 || f.pursuitClosed) {
     const gateBody: string[] = [];
     for (const b of gateList) gateBody.push(`- ${b}`);

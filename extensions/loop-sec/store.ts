@@ -1817,6 +1817,8 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
     ...(typeof o.preAuth === "boolean" ? { preAuth: o.preAuth } : {}),
     ...(o.publicReach === true ? { publicReach: true } : {}),
     ...(o.authPath === "direct" || o.authPath === "bypass" || o.authPath === "either" ? { authPath: o.authPath } : {}),
+    ...(Array.isArray(o.via) ? { via: o.via.filter((x): x is string =>
+      typeof x === "string" && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(x)).slice(0, 8) } : {}),
     count,
     ...(o.requireReproduced === true ? { requireReproduced: true } : {}),
     state,

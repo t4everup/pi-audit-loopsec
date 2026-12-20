@@ -152,7 +152,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         impact: Type.Optional(
           Type.String({
             description:
-              "WHAT THE ATTACKER GETS — the contract end point. One of: rce-arbitrary | rce-via-component | rce-scheduled (these REACH the bar), auth-bypass | file-read | file-write | blind-injection | fixed-command | db-superuser | info-disclosure | other (these do NOT). Closed vocabulary: the report COUNTS how many findings reached the bar, and free text would turn that count into a grep.",
+              "What the attacker gets. Use a stable lowercase slug such as ssrf, file-read, auth-bypass, or rce-arbitrary. A /goalsec goal checks the exact impact slug; the legacy /loopsec RCE count only includes the three rce-* impacts.",
           }),
         ),
         assumptions: Type.Optional(
@@ -203,7 +203,16 @@ export function registerSecTools(pi: ExtensionAPI): void {
         // A wall of rules the model reads once is wallpaper. This is the part it cannot ignore: the
         // response says whether this finding MEETS the bar, and if not, what the chain still needs.
         const contractLines: string[] = [];
-        if (reachesTheBar(f.impact)) {
+        const goalSnapshot = loadSec(root).snapshot;
+        const goals = goalSnapshot.loop?.goals;
+        const matchedGoals = Array.isArray(goals)
+          ? goalStates(goalSnapshot, goals, root).filter((state) => state.matched.includes(f.id)).map((state) => state.goal.id)
+          : [];
+        if (Array.isArray(goals)) {
+          contractLines.push("", matchedGoals.length > 0
+            ? `★ 满足目标 ${matchedGoals.join(", ")} 的发现已记录：${f.id}。仍需评估登记的审计范围。`
+            : `发现 ${f.id} 已记录（impact=${f.impact ?? "未定"}）。继续核对它对目标的作用和可连接的下一跳。`);
+        } else if (reachesTheBar(f.impact)) {
           contractLines.push(
             "",
             `★ 达到【终点】: ${f.impact}` +
@@ -915,7 +924,7 @@ pi.registerTool(
     promptGuidelines: [
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
       "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
-      "For /goalsec, maintain `coverage` for entry/auth/flow/sink, plus deployment and baseline when public reachability matters. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
+      "For /goalsec, maintain `coverage` for entry/auth/flow/sink, plus deployment and baseline when public reachability matters. For an irrelevant auth boundary, record it as excluded with evidence. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
       "Maintain `threads` as candidate chains: evidence IDs, missing hops, next step, and a closure or parking reason. Set `activeThread` to the open line you are pursuing.",
       "STAYING ON A LINE: keep `direction` unchanged and update `next`/`open`. An attempt that came back inconclusive refutes ONE hypothesis, not the line.",
       "LEAVING A LINE: change `direction` AND pass `closedThread` saying why it is finished. Only three things finish a line — it holds, it is refuted at the last hop, or it needs something only the operator can give.",
@@ -1056,10 +1065,10 @@ pi.registerTool(
         name: "sec_goal",
         label: "Declare, block or abandon a goal",
         description:
-          "Declare ONE outcome goal for a /goalsec run, or abandon one with a reason. Public reachability and auth-path conditions named by the operator are retained on RCE goals. Matching requires the impact, the relevant path evidence, and no unresolved assumptions or blockers. Goal matching is a milestone; the run also accounts for its registered audit scope before completion.",
+          "Declare ONE outcome goal for a /goalsec run, or abandon one with a reason. Conditions named by the operator are retained on outcome goals. A required intermediate capability uses via=[impact] and must appear in a connected chain. Matching requires the impact, relevant path evidence, and no unresolved assumptions or blockers. Goal matching is a milestone; the run also accounts for its registered audit scope before completion.",
         promptSnippet: "sec_goal — what counts as done",
         promptGuidelines: [
-          "A goal is the RESULT, not the process. '找到一条从无认证入口到命令执行的完整链' is a goal; '侦察入口' is not.",
+          "A goal is the RESULT, not the process. '确认可控请求触达内部服务' or '沿已发现的 SSRF 找到命令执行链' are goals; '侦察入口' is not.",
           "`impact` is the check: pick the one the goal would be satisfied by, not a wish.",
           "Never invent a goal the operator did not ask for, and never add one to look productive.",
           "A goal you cannot reach is ABANDONED with a reason — the report prints it as unmet, which is an honest result.",
@@ -1068,13 +1077,13 @@ pi.registerTool(
         parameters: Type.Object({
           text: Type.Optional(
             Type.String({
-              description: "One sentence describing the RESULT, e.g. '找到一条从无认证入口到任意命令执行的完整链'.",
+              description: "One sentence describing the operator's requested RESULT, e.g. '确认可控请求触达内部服务' or '沿 SSRF 找到命令执行链'.",
             }),
           ),
           impact: Type.Optional(
             Type.String({
               description:
-                "What the goal is CHECKED against: rce-arbitrary | rce-via-component | rce-scheduled | auth-bypass | file-read | file-write | blind-injection | fixed-command | db-superuser | info-disclosure | other.",
+                "Exact impact slug the goal is CHECKED against, e.g. ssrf, file-read, auth-bypass or rce-arbitrary. Custom lowercase slugs are allowed.",
             }),
           ),
           preAuth: Type.Optional(
@@ -1082,6 +1091,7 @@ pi.registerTool(
           ),
           publicReach: Type.Optional(Type.Boolean({ description: "Require a located, externally reachable entry. The objective also supplies this automatically when it says 公网可达." })),
           authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass"), Type.Literal("either")], { description: "Direct unauthenticated path, bypass chain, or either. Inferred from the operator objective when stated." })),
+          via: Type.Optional(Type.Array(Type.String(), { description: "Intermediate finding impact slugs that must be linked in the same combined finding via chainOf and a located path, e.g. [\"ssrf\"] for SSRF to RCE." })),
           count: Type.Optional(Type.Number({ description: "How many findings must match. Default 1." })),
           requireReproduced: Type.Optional(
             Type.Boolean({
@@ -1143,6 +1153,7 @@ pi.registerTool(
             ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
             ...(typeof params.publicReach === "boolean" ? { publicReach: params.publicReach } : {}),
             ...(params.authPath ? { authPath: params.authPath } : {}),
+            ...(params.via ? { via: params.via } : {}),
             ...(typeof params.count === "number" ? { count: params.count } : {}),
             ...(typeof params.requireReproduced === "boolean" ? { requireReproduced: params.requireReproduced } : {}),
           });
@@ -1150,7 +1161,8 @@ pi.registerTool(
             return text(`Goal REJECTED — nothing was recorded:\n${recorded.errors.map((e) => `  - ${e}`).join("\n")}`);
           }
           const g = recorded.value;
-          const states = goalStates(loadSec(root).snapshot, loadSec(root).snapshot.loop?.goals ?? []);
+          const goalSnapshot = loadSec(root).snapshot;
+          const states = goalStates(goalSnapshot, goalSnapshot.loop?.goals ?? [], root);
           return text(
             [
               `Declared ${g.id}: ${g.text}`,
@@ -1158,6 +1170,7 @@ pi.registerTool(
                 (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
                 (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
                 (g.authPath ? `、认证路径=${g.authPath}` : "") +
+                (g.via?.length ? `、经由=${g.via.join(",")}` : "") +
                 "、无 assumptions、无 blockers" +
                 (g.requireReproduced ? "、且已复现" : ""),
               `  现在：${goalTally(states)}`,

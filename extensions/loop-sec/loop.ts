@@ -132,7 +132,7 @@ import { loadSettings, lockTtlMsOf, pauseOnSilentRoundsOf, reportLanguageOf } fr
 import { secToolCallCount } from "./activity.js";
 import { adoptableAssets, loadProjectAssets, projectStamp } from "./assets.js";
 import { acquireTurnLock, releaseTurnLock } from "./lock.js";
-import { contractPath, ensureContractFile, renderContractDigest, renderContractFull } from "./contract.js";
+import { contractPath, ensureContractFile, renderContractDigest, renderContractFull, renderGoalResearchContract } from "./contract.js";
 import {
   SEC_DIG_BUDGET,
   renderGoalBlock,
@@ -140,6 +140,7 @@ import {
   nextOpenSurface,
   secCoverage,
   gatesOfFinding,
+  authGateRelevant,
   nextPursuit,
   nextGoalThread,
   objectiveHits,
@@ -1803,25 +1804,21 @@ export function withBriefExtras(
   lang: ReportLanguage,
   projectRoot?: string,
 ): string {
-  // ---- THE CONTRACT, ON EVERY BRIEF ------------------------------------------------
-  //
-  // The objective ("挖掘认证前rce") is a DIRECTION. A model reading it literally hunts one
-  // unauthenticated entry into one sink, and the result that matters in this mode is usually a CHAIN —
-  // an unauthenticated entry plus one primitive already recorded, reaching arbitrary command execution.
-  // So the acceptance bar rides along with every brief.
-  //
-  // FULL TEXT ONCE, DIGEST EVERY ROUND AFTER. A page of rules repeated forty times is wallpaper: the
-  // model stops reading it and the operator stops seeing whether it was followed. The first recon round
-  // is where the run decides what it is doing, so that is where the whole thing goes.
-  const contractFull = snapshot.loop ? reconSections(snapshot) === 0 : false;
-  const contractText = projectRoot
+  // Goal runs derive their acceptance bar from the objective. The editable RCE contract belongs to sweeps.
+  const isGoalRun = Array.isArray(snapshot.loop?.goals);
+  const contractFull = snapshot.loop
+    ? isGoalRun ? snapshot.roundRecords.length === 0 : reconSections(snapshot) === 0
+    : false;
+  const contractText = isGoalRun
+    ? renderGoalResearchContract(snapshot.loop!.objective, contractFull)
+    : projectRoot
     ? contractFull
       ? ensureContractFile(projectRoot) || renderContractFull()
       : renderContractDigest(
           projectRoot ? path.relative(projectRoot, contractPath(projectRoot)).split(path.sep).join("/") : ".pi-loopsec/contract.md",
         )
     : "";
-  if (projectRoot && contractFull) ensureContractFile(projectRoot);
+  if (projectRoot && contractFull && !isGoalRun) ensureContractFile(projectRoot);
 
   const focus = snapshot.loop?.focus ?? [];
   const withFocus = focus.length > 0 ? afterBanner(brief, renderFocus(focus)) : brief;
@@ -1962,6 +1959,34 @@ export function withBriefExtras(
     return out;
   })();
 
+  // Prior findings are leads for a new goal run, not proof in this run. Only surface them at startup.
+  const priorFindingBlock = ((): string => {
+    if (!projectRoot || !isGoalRun || snapshot.findings.length > 0 || snapshot.roundRecords.length > 2) return "";
+    const activeDir = readActiveRun(projectRoot)?.dir ?? ".";
+    const wanted = new Set([
+      ...snapshot.loop!.goals!.flatMap((goal) => goal.via ?? []),
+      ...["ssrf", "sqli", "xss", "auth-bypass", "file-read", "file-write", "rce"].filter((term) =>
+        snapshot.loop!.objective.toLowerCase().includes(term)),
+    ]);
+    if (wanted.size === 0) return "";
+    const leads = listRuns(projectRoot).filter((run) => run.exists && run.dir !== activeDir).slice(-8)
+      .flatMap((run) => (loadSecIn(projectRoot, run.dir)?.snapshot.findings ?? [])
+        .filter((finding) => wanted.has((finding.impact ?? "").toLowerCase()) ||
+          wanted.has(finding.category.toLowerCase()))
+        .map((finding) => ({ run: run.run, finding }))).slice(-5);
+    if (leads.length === 0) return "";
+    const lines = [lang === "zh" ? "## 其它运行留下的相关发现线索" : "## Relevant findings from earlier runs", ""];
+    lines.push(lang === "zh"
+      ? "以下记录尚未在本次运行复核。先读取来源记录并核实当前代码、版本和可利用条件，再在本次运行登记组成 finding；旧 ID 不能直接写入本次 chainOf。"
+      : "These records are not verified in this run. Recheck current source, version and conditions, then record the component here; old IDs cannot be used in this run's chainOf.");
+    lines.push("");
+    for (const { run, finding } of leads) {
+      lines.push(`- ${run}/${finding.id} [${finding.impact ?? finding.category}] ${clip(finding.title, 100)}` +
+        (finding.location ? ` — ${finding.location.file}:${finding.location.line}` : ""));
+    }
+    return lines.join("\n");
+  })();
+
   // ---- THE AUDITED PROJECT IS DATA, NOT INSTRUCTIONS -----------------------------------------------
   //
   // Taken from opencode's goal plugin, which wraps the objective in `<untrusted_objective>` and tells its
@@ -1993,7 +2018,7 @@ export function withBriefExtras(
   // assetBlock is ONE element: it is a markdown list, and the blank-line join that is right between
   // paragraphs turns consecutive list items into broken ones.
   return withNotes(
-    [withRead, assetBlock.join("\n"), languageNote, discipline].filter((part) => part !== "").join("\n\n"),
+    [withRead, assetBlock.join("\n"), priorFindingBlock, languageNote, discipline].filter((part) => part !== "").join("\n\n"),
     snapshot,
   );
 }
@@ -2004,8 +2029,8 @@ export function renderFocus(focus: readonly string[]): string {
     "",
     "This REORDERS the work list: an item whose `categories` include one of those classes is assigned",
     "before an item that was enumerated earlier. It does not narrow what you may record — if you find",
-    "something in another class, RECORD it (a pre-auth RCE is often reached by chaining a finding from",
-    "somewhere else) — but the round you are given will be aimed at these classes.",
+    "something in another class, RECORD it; a later chain may need that capability.",
+    "The round you are given will still be aimed at the focused classes.",
     "If the brief below does not name one of these classes, the list has nothing left in scope and you",
     "are being given the plan order instead.",
     "When you enumerate a new item in one of these classes, PASS `categories` to `sec_surface` — an",
@@ -2623,19 +2648,19 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       lang,
       projectRoot,
     );
-    // THE OBJECTIVE HIT, at the TOP of the summary.
-    //
-    // The round summary is what the operator actually sees while a run is going. For a pre-auth hunt,
-    // the moment a PRE-AUTH HIGH-or-worse finding lands is the moment they can stop — and before this
-    // line existed the only way to know was to re-read the report, which is exactly the "stop and
-    // check by hand" this mode is supposed to remove. `★` marks one recorded in the last round, so a
-    // new hit is distinguishable from a standing one.
-    const hits = objectiveHits(snapshot);
+    // Summaries for goal runs only celebrate findings that satisfy their declared outcome.
+    const goalHitIds = Array.isArray(current.goals)
+      ? new Set(goalStates(snapshot, current.goals, projectRoot).flatMap((state) => state.matched))
+      : null;
+    const hits = goalHitIds
+      ? snapshot.findings.filter((finding) => goalHitIds.has(finding.id))
+      : objectiveHits(snapshot);
     const fresh = hits.filter((f) => f.round >= current.round - 1);
-    const hitLines = fresh.map((f) => `★ 认证前高危发现已记录：${f.id} [${f.severity}] ${f.category} — ${clip(f.title, 90)}`);
+    const hitLabel = Array.isArray(current.goals) ? "目标达成发现" : "认证前高危发现";
+    const hitLines = fresh.map((f) => `★ ${hitLabel}已记录：${f.id} [${f.severity}] ${f.category} — ${clip(f.title, 90)}`);
     const standingLines =
       fresh.length === 0 && hits.length > 0
-        ? [`★ 认证前高危发现 ${hits.length} 条（最新：${hits[0]!.id} [${hits[0]!.severity}] ${hits[0]!.category}）`]
+        ? [`★ ${hitLabel} ${hits.length} 条（最新：${hits[0]!.id} [${hits[0]!.severity}] ${hits[0]!.category}）`]
         : [];
     const summary = [
       ...hitLines,
@@ -2667,7 +2692,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
             ? [
                 `SEC ROUND ${round} — PURSUE ${pursuitTarget!.id}: deepen it (a breakthrough, not the work list)`,
                 `${pursuitTarget!.id} [${pursuitTarget!.severity ?? "unrated"}] ${pursuitTarget!.category} — ${clip(pursuitTarget!.title, 90)}`,
-                `${gatesOfFinding(pursuitTarget!).length} gate(s), pursuit ${pursuitTarget!.pursuitSpent ?? 0}/${pursuitBudget} — NOT working the work list this round`,
+                `${gatesOfFinding(pursuitTarget!, authGateRelevant(snapshot)).length} gate(s), pursuit ${pursuitTarget!.pursuitSpent ?? 0}/${pursuitBudget} — NOT working the work list this round`,
               ]
             : kindForRound === "combine"
               ? [

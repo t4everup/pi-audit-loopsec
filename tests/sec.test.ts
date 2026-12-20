@@ -94,6 +94,7 @@ import {
   goalSatisfiedBy,
   goalStates,
   goalAuditReadiness,
+  goalDeclarationNeeded,
   goalTally,
   abandonGoal,
   allGoalsBlockedOrSettled,
@@ -4575,7 +4576,7 @@ test("an unknown impact is a WARNING, not a refusal — the artifact matters mor
     title: "x", category: "rce", severity: "high", file: "a.py", line: 1, evidence: "e", impact: "rce-ish",
   });
   assert.equal(bad.ok, true, "the FINDING is recorded");
-  assert.match(bad.warnings.join(" "), /not in the vocabulary/);
+  assert.match(bad.warnings.join(" "), /legacy \/loopsec RCE tally/);
   assert.equal(loadSec(cwd).snapshot.findings[0]!.impact, "rce-ish", "stored verbatim, so sec_update can fix it");
   assert.equal(reachesTheBar("rce-ish"), false, "and it does not count as reaching the bar");
 
@@ -5790,6 +5791,117 @@ function assessGoalAxes(cwd: string): void {
   const result = recordResearch(cwd, { coverage });
   assert.equal(result.ok, true, result.ok ? "" : result.errors.join("; "));
 }
+
+test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contract", () => {
+  const cwd = seeded();
+  goalRun(cwd, "确认外部输入是否可控地访问内部服务");
+  const declared = withBriefExtras("STUB BRIEF", loadSec(cwd).snapshot, "zh", cwd);
+  assert.match(declared, /目标驱动安全研究/);
+  assert.doesNotMatch(declared, /任意服务账户|仅文件读.*不算终点/);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "确认可控请求触达内部服务", impact: "ssrf" });
+  assert.equal(goal.ok, true, goal.ok ? "" : goal.errors.join("; "));
+  const continued = withBriefExtras("STUB BRIEF", loadSec(cwd).snapshot, "zh", cwd);
+  assert.match(continued, /只按已声明目标判定终点/);
+  assert.doesNotMatch(continued, /1\. 从目标抽取/, "later rounds carry a short reminder");
+  const found = recordFinding(cwd, { title: "受控 URL 触达内网", category: "ssrf", impact: "ssrf",
+    file: "src/http/server.c", line: 1, evidence: "url passed to internal client" });
+  assert.equal(found.ok, true, found.ok ? "" : found.errors.join("; "));
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
+  assert.doesNotMatch(renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop), /达到【终点】:/);
+});
+
+test("an SSRF-to-RCE goal needs a recorded, ordered and located combination", () => {
+  const cwd = seeded();
+  goalRun(cwd, "利用已发现的 SSRF 达到 RCE");
+  const goal = recordGoal(cwd, { text: "沿已发现的 SSRF 找到命令执行链", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true, goal.ok ? "" : goal.errors.join("; "));
+  assert.deepEqual(goal.value.via, ["ssrf"]);
+  assert.equal(goal.value.preAuth, undefined, "no authentication requirement was stated");
+  const ssrf = recordFinding(cwd, { title: "可控出站请求", category: "ssrf", impact: "ssrf", file: "ssrf.py", line: 2 });
+  const sink = recordFinding(cwd, { title: "内部执行接口", category: "rce", impact: "fixed-command", file: "sink.py", line: 3 });
+  if (!ssrf.ok || !sink.ok) return assert.fail("both chain components must be recorded");
+  const standalone = recordFinding(cwd, { title: "独立的 RCE", category: "rce", impact: "rce-arbitrary", file: "other.py", line: 1 });
+  assert.equal(standalone.ok, true);
+  const wrongPath = recordFinding(cwd, { title: "未连接的组合", category: "rce", impact: "rce-arbitrary",
+    chainOf: [ssrf.value.id, sink.value.id], path: [
+      { file: "other.py", line: 1, detail: "unrelated entry" },
+      { file: "sink.py", line: 3, detail: "execution" },
+    ] });
+  assert.equal(wrongPath.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, false);
+  const legacy = { ...goal.value };
+  delete legacy.via;
+  assert.equal(goalStates(loadSec(cwd).snapshot, [legacy])[0]!.met, false,
+    "older goals still inherit the operator's required SSRF chain");
+  const chain = recordFinding(cwd, { title: "SSRF 到执行接口", category: "rce", impact: "rce-arbitrary",
+    chainOf: [ssrf.value.id, sink.value.id], path: [
+      { file: "ssrf.py", line: 2, detail: "attacker controls outbound destination" },
+      { file: "sink.py", line: 3, detail: "internal command endpoint consumes the request" },
+    ] });
+  assert.equal(chain.ok, true, chain.ok ? "" : chain.errors.join("; "));
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, false,
+    "source coordinates must still exist when evaluating a real project");
+  fs.writeFileSync(path.join(cwd, "ssrf.py"), "# route\nfetch(url)\n");
+  fs.writeFileSync(path.join(cwd, "sink.py"), "# internal\n# check\nexec(cmd)\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, true);
+});
+
+test("a new goal run receives prior SSRF findings as leads, never as current proof", () => {
+  const cwd = seeded();
+  runIn(cwd, "查找出站请求问题");
+  const old = recordFinding(cwd, { title: "URL 参数可达内部网络", category: "ssrf", impact: "ssrf",
+    file: "src/http/server.c", line: 1 });
+  assert.equal(old.ok, true);
+  const name = nextRunName(cwd, "利用已发现的 SSRF 达到 RCE");
+  const dir = `${RUNS_DIR_NAME}/${name}`;
+  fs.mkdirSync(path.join(cwd, ".pi-loopsec", dir), { recursive: true });
+  assert.equal(setActiveRun(cwd, { dir, run: name }).ok, true);
+  goalRun(cwd, "利用已发现的 SSRF 达到 RCE");
+  const brief = withBriefExtras("STUB BRIEF", loadSec(cwd).snapshot, "zh", cwd);
+  assert.match(brief, /其它运行留下的相关发现线索/);
+  assert.match(brief, /URL 参数可达内部网络/);
+  assert.match(brief, /旧 ID 不能直接写入本次 chainOf/);
+  assert.equal(loadSec(cwd).snapshot.findings.length, 0);
+});
+
+test("the intermediate capability is retained for a non-RCE chain objective", () => {
+  const cwd = seeded();
+  goalRun(cwd, "通过 SSRF 读取受限文件");
+  const goal = recordGoal(cwd, { text: "通过 SSRF 读出受限文件", impact: "file-read" });
+  assert.equal(goal.ok, true, goal.ok ? "" : goal.errors.join("; "));
+  assert.deepEqual(goal.value.via, ["ssrf"]);
+});
+
+test("a custom RCE-like slug cannot replace a stated RCE outcome", () => {
+  const cwd = seeded();
+  goalRun(cwd, "利用 SSRF 达到 RCE");
+  const weak = recordGoal(cwd, { text: "找到疑似命令执行结果", impact: "rce-ish" });
+  assert.equal(weak.ok, true, weak.ok ? "" : weak.errors.join("; "));
+  assert.equal(goalDeclarationNeeded(loadSec(cwd).snapshot), true);
+  assert.equal(weak.value.via, undefined);
+});
+
+test("RCE named as a starting capability does not become the required outcome", () => {
+  const cwd = seeded();
+  goalRun(cwd, "利用已发现的 RCE 读取受限文件");
+  const goal = recordGoal(cwd, { text: "利用已有执行能力读出受限文件", impact: "file-read" });
+  assert.equal(goal.ok, true, goal.ok ? "" : goal.errors.join("; "));
+  assert.deepEqual(goal.value.via, ["rce"]);
+  assert.equal(goalDeclarationNeeded(loadSec(cwd).snapshot), false);
+});
+
+test("a goal without an auth condition does not spend depth rounds on post-auth status", () => {
+  const cwd = seeded();
+  goalRun(cwd, "确认 SSRF 是否可控访问内部服务");
+  recordGoal(cwd, { text: "确认可控请求触达内部服务", impact: "ssrf" });
+  const finding = recordFinding(cwd, { title: "认证后可控出站请求", category: "ssrf", impact: "ssrf",
+    severity: "high", preAuth: false, file: "src/http/server.c", line: 1 });
+  assert.equal(finding.ok, true);
+  assert.equal(nextPursuit(loadSec(cwd).snapshot, 2, false), null);
+  assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /高价值线索仍未结案/);
+});
 
 test("a goal run declares BEFORE it explores, and its brief says so", () => {
   const cwd = seeded();
@@ -7766,7 +7878,7 @@ test("the CONTINUE brief still carries every mandatory injection", () => {
   assert.match(brief, /Objective: 挖掘登录逻辑/);
   assert.match(brief, /## 不可信数据/, "the untrusted-data rule is not optional in any brief");
   assert.match(brief, /物证/, "nor is the artifact rule");
-  assert.match(brief, /验收标准/, "nor the contract");
+  assert.match(brief, /目标驱动安全研究的验收纪律/, "nor the goal research contract");
   assert.match(brief, /sec_recall|sec_show/, "nor the read-side reminder");
   // And it is genuinely smaller than an open-ended brief — a continuation should be lean.
   assert.ok(brief.length < 6000, `continuation should be lean, got ${brief.length} chars`);

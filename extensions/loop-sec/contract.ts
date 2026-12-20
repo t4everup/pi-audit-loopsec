@@ -1,21 +1,16 @@
 /**
  * pi-audit-loopsec — extensions/loop-sec/contract.ts
  *
- * THE CONTRACT: what counts as the result, stated once in full and reminded every round.
+ * The /loopsec sweep contract and the objective-derived /goalsec research discipline.
  *
- * The loop already carried an objective — a sentence like "挖掘认证前rce". That is a DIRECTION, and a
- * model reading it literally hunts a direct path: one unauthenticated entry, one sink. The most valuable
- * result in this mode is usually not that. It is a CHAIN — an unauthenticated entry plus one primitive
- * already recorded, reaching arbitrary command execution. Nothing in the objective says so, so the
- * contract says it.
+ * The legacy sweep contract has a fixed pre-auth RCE bar. A goal run takes its bar from the operator's
+ * objective and uses the generic chain discipline rendered below.
  *
  * TWO LAYERS, because a wall of text repeated forty times is wallpaper:
  *   * the FULL text once, in the first recon brief — the round where the run decides what it is doing;
  *   * a SIX-LINE digest on every later brief, which is enough to keep the shape in view.
  *
- * And the file is SEEDED INTO THE PROJECT (`.pi-loopsec/contract.md`) so an operator can tighten it for a
- * target — a scope statement, a forbidden technique, a different endpoint bar — without touching code.
- * The seeded copy is what gets injected, so an edit takes effect on the next round.
+ * The sweep contract is seeded into the project as `.pi-loopsec/contract.md` and remains editable.
  */
 
 import * as fs from "node:fs";
@@ -89,6 +84,25 @@ export function renderContractDigest(where = ".pi-loopsec/contract.md"): string 
     `--- 验收标准（摘要，全文见 ${where}）---`,
     ...CONTRACT_DEFAULT.map((c, i) => `  ${i + 1}. **${c.head}** ${one(c.body)}`),
     "  → 每一跳由上一跳的产物驱动；只能读文件/只能盲注/只能跑固定命令 **不算终点**。",
+  ].join("\n");
+}
+
+/** Goal runs take their acceptance criteria from the operator's objective, never from the RCE sweep contract. */
+export function renderGoalResearchContract(objective: string, full: boolean): string {
+  const heading = "--- 本次目标驱动安全研究的验收纪律 ---";
+  if (!full) return [heading,
+    `目标：${objective}`,
+    "只按已声明目标判定终点；已发现的能力是待复核起点，不自动算达成。",
+    "逐跳追踪入口、控制条件、能力传递与终点；组合链每一跳须由前一跳产物驱动。",
+    "每个关键结论给可定位证据；未知跳写 assumptions，受阻条件写 blockers，并继续验证或明确结案。",
+  ].join("\n");
+  return [heading, "", `操作者目标：${objective}`, "",
+    "1. 从目标抽取最终结果、既有发现、限定条件与禁止事项。只把操作者要求的结果声明为 goal；类别与影响由本次目标决定。",
+    "2. 既有发现只是线索：先核对其代码位置、输入可控性、部署条件和实际能力，再沿数据流、权限流与执行流寻找可连接的下一跳。",
+    "3. 研究组合链时，上一跳的输出必须成为下一跳的输入或前置条件。登记各组成 finding，再用 chainOf 登记组合 finding；并列存在的漏洞不算组合链。",
+    "4. 对目标相关的入口、关键保护、数据流、危险操作及部署假设建立可定位证据；搜索同源根因、替代路径与阻断条件。高价值线索和候选链须结案。",
+    "5. 最终 finding 的 impact 必须吻合目标；要求中间能力时，目标 finding 的 chainOf 与逐跳 path 必须把该能力连接到终点。任一未证跳列入 assumptions，阻断条件列入 blockers。",
+    "6. 无法证实时报告已证实的能力、缺失的链路和剩余不确定性，不把阶段性发现冒充最终结果。",
   ].join("\n");
 }
 

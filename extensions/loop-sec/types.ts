@@ -70,16 +70,16 @@ export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export const SEVERITIES: readonly Severity[] = ["critical", "high", "medium", "low", "info"];
 
 /**
- * 攻击者实际得到什么 —— 契约【终点】的封闭词表。
+ * 攻击者实际得到什么。以下是内置类别；/goalsec 也接受自定义稳定 slug。
  *
- * 封闭而不是自由文本，是为了让报告能**数**「过没过线」，而不是靠 grep prose 里的 rce。
- * 前三个就是那条线（任意命令执行，任意服务账户）；其余明确**不是**链的终点。
+ * /loopsec 的旧 RCE 汇总只统计前三个类别；/goalsec 按目标声明的 impact 精确匹配。
  */
 export const FINDING_IMPACTS = [
   "rce-arbitrary",
   "rce-via-component",
   "rce-scheduled",
   "auth-bypass",
+  "ssrf",
   "file-read",
   "file-write",
   "blind-injection",
@@ -90,7 +90,7 @@ export const FINDING_IMPACTS = [
 ] as const;
 export type FindingImpact = (typeof FINDING_IMPACTS)[number] | (string & {});
 
-/** Impacts that satisfy the contract 的【终点】。 */
+/** Impacts that satisfy the legacy /loopsec RCE bar. */
 export const IMPACTS_REACHING_THE_BAR: readonly string[] = ["rce-arbitrary", "rce-via-component", "rce-scheduled"];
 
 export function reachesTheBar(impact?: string): boolean {
@@ -1221,6 +1221,8 @@ export interface SecGoal {
   publicReach?: boolean;
   /** How an unauthenticated attacker reaches the result. */
   authPath?: "direct" | "bypass" | "either";
+  /** Required intermediate finding impacts in a connected chain, e.g. SSRF before RCE. */
+  via?: string[];
   /** How many findings must match. Default 1. */
   count: number;
   /**
