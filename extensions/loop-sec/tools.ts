@@ -95,7 +95,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "`preAuth` is tri-state: true (reachable without authentication), false (needs one), or omitted. Omitting it means NOT ASSESSED, which the report prints as such and does NOT count as pre-auth.",
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
         "Use sec_update to correct a finding you already recorded rather than recording a second one.",
-        "Give the CALL CHAIN as `path` — one step per hop with a file:line on each. Do NOT bury the file:line references inside `reasoning`: a reader can scan a numbered list and cannot scan Chinese prose for a path.",
+        "Give the CALL CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: status=supported, the transferred value or capability, an explanation, and independent observation or component-finding IDs located at both ends. Missing/refuted hops remain leads.",
         "ASK THE COMBINATION QUESTION EVERY TIME: does what you just found, together with something ALREADY recorded, reach somewhere neither reaches alone? If so, record the chain as its own finding with chainOf=[...] — it is usually the heaviest finding the run produces, and the report cannot state it unless you record it.",
       ],
       parameters: Type.Object({
@@ -130,10 +130,16 @@ export function registerSecTools(pi: ExtensionAPI): void {
               detail: Type.String({ description: "What happens at this step." }),
               file: Type.Optional(Type.String({ description: "Project-relative path, when the step is a code location." })),
               line: Type.Optional(Type.Number({ description: "1-based line, with `file`." })),
+              toNext: Type.Optional(Type.Object({
+                status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
+                carrier: Type.String({ description: "The specific value, request, file, or capability passed to the next step." }),
+                evidenceIds: Type.Array(Type.String(), { description: "Observation or earlier finding IDs anchored at both ends of this transition." }),
+                note: Type.String({ description: "Why the next step consumes this output; name any guard or transformation." }),
+              })),
             }),
             {
               description:
-                "The CALL CHAIN, one step per hop, from the entrypoint to the sink. Use it instead of burying `file:line` references inside `reasoning` — a reader scans a numbered list and has to reconstruct prose. Example: [{detail: \"permitAll() lets the route through unauthenticated\", file: \"SecurityConfig.java\", line: 51}, {detail: \"dispatched to the deletion callback, which does not verify signatures\", file: \"ManagementRequestVerifier.java\", line: 165}]",
+                "The CALL CHAIN, one step per hop, from entrypoint to result. /goalsec requires each adjacent transition to cite independent evidence IDs anchored at both ends; use sec_observe to record those facts. A path with only locations remains a lead.",
             },
           ),
         ),
@@ -531,7 +537,13 @@ export function registerSecTools(pi: ExtensionAPI): void {
         authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass")])),
         impact: Type.Optional(Type.String({ description: "Correct the outcome label when further evidence changes it." })),
         chainOf: Type.Optional(Type.Array(Type.String(), { description: "Finding ids forming this combined chain." })),
-        path: Type.Optional(Type.Array(Type.Object({ detail: Type.String(), file: Type.Optional(Type.String()), line: Type.Optional(Type.Number()) }), { description: "Replace the located entry-to-sink path." })),
+        path: Type.Optional(Type.Array(Type.Object({
+          detail: Type.String(), file: Type.Optional(Type.String()), line: Type.Optional(Type.Number()),
+          toNext: Type.Optional(Type.Object({
+            status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
+            carrier: Type.String(), evidenceIds: Type.Array(Type.String()), note: Type.String(),
+          })),
+        }), { description: "Replace the located entry-to-sink path and its evidenced transitions." })),
         file: Type.Optional(Type.String()),
         line: Type.Optional(Type.Number()),
         evidence: Type.Optional(Type.String()),
@@ -736,6 +748,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
           "It must be locatable: file+line, or files when the fact is about a module/build/config rather than one line.",
           "Before ending a round, land what you learned. A round cut short by context limits loses anything not written down.",
           "Do NOT restate a finding here — findings have their own record and their own bar.",
+          "For a source-scan candidate, inspect its context and set candidateKind plus candidateDisposition at the exact file:line. Explain why it is reachable, guarded, irrelevant, or still unknown. A plain observation does not close the candidate.",
         ],
         parameters: Type.Object({
           text: Type.String({
@@ -749,6 +762,10 @@ export function registerSecTools(pi: ExtensionAPI): void {
           how: Type.Optional(Type.String({ description: "How you got it: the command, the read, the query. A later round can reuse it." })),
           surfaceId: Type.Optional(Type.String({ description: "The surface item this came out of, e.g. S-0003." })),
           findingId: Type.Optional(Type.String({ description: "The finding this came out of, e.g. F-0002." })),
+          candidateDisposition: Type.Optional(Type.Union([
+            Type.Literal("reachable"), Type.Literal("guarded"), Type.Literal("irrelevant"), Type.Literal("unknown"),
+          ], { description: "For a source-scan candidate at this exact file:line: reachable, guarded, irrelevant, or unknown. Explain the decision in text; unknown remains open." })),
+          candidateKind: Type.Optional(Type.Union([Type.Literal("entry"), Type.Literal("sink")], { description: "The candidate kind shown in the brief; required with candidateDisposition." })),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
@@ -760,6 +777,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
             ...(params.how ? { how: params.how } : {}),
             ...(params.surfaceId ? { surfaceId: params.surfaceId } : {}),
             ...(params.findingId ? { findingId: params.findingId } : {}),
+            ...(params.candidateDisposition ? { candidateDisposition: params.candidateDisposition } : {}),
+            ...(params.candidateKind ? { candidateKind: params.candidateKind } : {}),
           });
           if (!result.ok) {
             return text(`Observation REJECTED — nothing was recorded:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);

@@ -226,7 +226,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
-| located source-to-result `path` | every goal finding needs at least two located steps; a matching impact label or isolated sink is only a lead |
+| evidenced source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, a named transferred value or capability, and independent observation or earlier finding IDs anchored at both ends |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
@@ -236,13 +236,17 @@ fields on every tick:
 | `requireReproduced` | only when the goal itself asked for proof (its text says 复现 / PoC) |
 
 It is **recomputed**, so withdrawing a finding un-settles its goal; only `abandoned` is read,
-because giving up is a decision the record cannot contradict. For public objectives, completion also
-reopens cited project files and checks that source and deployment references stay inside the project and
-their line numbers exist. This checks the coordinates, not the semantic validity of each call-flow hop.
+because giving up is a decision the record cannot contradict. Goal acceptance checks source coordinates and
+transition evidence. Missing or refuted transitions leave the goal open; earlier records with only two located
+lines remain leads until updated. All goal scopes recheck cited project files and line numbers; public objectives
+also check deployment and baseline references. This is an auditable evidence trail, not automatic proof that
+the described value really flows between functions.
 
 A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; irrelevant authentication boundaries may be excluded with evidence, and a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps.
 
-For goal runs, a bounded source scan independently lists likely entry registrations and sinks relevant to the declared impacts and required intermediate capabilities. The scan covers recognized source extensions, excludes tests and fixtures, and reports when its file or line budget is exhausted. Each candidate must be accounted for with a source-located observation, an assessed surface, or a finding path before the run can complete. The brief shows the pending coordinates and matching line so the auditor can inspect the surrounding code and record why a candidate matters or does not. These matches are review prompts, not vulnerability findings; unfamiliar frameworks, generated routes, oversized files, excluded directories, and deployment differences can still be missed. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
+For goal runs, a bounded source scan independently lists likely entry registrations and sinks relevant to the declared impacts and required intermediate capabilities. It recognizes common route and sink forms in several languages and records how many source files and lines it scanned, plus unsupported files, excluded paths, oversized source files, and unreadable directories. A file or line budget hit, oversized source file, or unreadable directory prevents automatic scope completion. The brief shows each pending candidate's coordinate and matching line. A candidate closes only after `sec_observe` records its exact `file`, `line`, `candidateKind=entry|sink`, `candidateDisposition=reachable|guarded|irrelevant`, and a reason in `text`; `unknown` remains open. If that source line changes, its disposition expires. A generic observation, surface, or finding at the same line no longer closes it.
+
+These matches are review prompts, not vulnerability findings. The scan excludes tests and fixtures and can still miss unfamiliar frameworks, generated routes, other languages, configuration-driven entrypoints, indirect calls, and deployment differences. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
 
 ### Constraints — extracted first, injected above everything
 

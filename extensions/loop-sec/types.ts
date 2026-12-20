@@ -2246,6 +2246,13 @@ export interface SecFindingStep {
   /** Where it happens, when the step is a code location. */
   file?: string;
   line?: number;
+  /** Evidence that this step's output is consumed by the following step. */
+  toNext?: {
+    status: "supported" | "missing" | "refuted";
+    carrier: string;
+    evidenceIds: string[];
+    note: string;
+  };
 }
 
 /** The fields a finding update may change. */
@@ -2450,6 +2457,10 @@ export interface SecObservation {
   /** The surface item / finding this came from, when it came from one. */
   surfaceId?: string;
   findingId?: string;
+  /** Explicit disposition of a source-scan candidate at this exact location. */
+  candidateDisposition?: "reachable" | "guarded" | "irrelevant" | "unknown";
+  candidateKind?: "entry" | "sink";
+  candidateFingerprint?: string;
 }
 
 /**

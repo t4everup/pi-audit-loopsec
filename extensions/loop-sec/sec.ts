@@ -54,7 +54,7 @@ import * as path from "node:path";
 import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
-import { sourceCandidateInventory, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
+import { sourceCandidateInventory, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { splitLines } from "./executor.js";
 import {
   allowDestructiveProbesOf,
@@ -857,6 +857,8 @@ export interface ObservationInput {
   how?: string;
   surfaceId?: string;
   findingId?: string;
+  candidateDisposition?: "reachable" | "guarded" | "irrelevant" | "unknown";
+  candidateKind?: "entry" | "sink";
 }
 
 /**
@@ -897,6 +899,16 @@ export function validateObservation(input: ObservationInput): Result<Observation
   if (input?.findingId && !/^F-\d+$/.test(asText(input.findingId))) {
     errors.push(`findingId must look like F-0001, got "${asText(input.findingId)}"`);
   }
+  if (input?.candidateDisposition !== undefined) {
+    if (!["reachable", "guarded", "irrelevant", "unknown"].includes(input.candidateDisposition)) {
+      errors.push("candidateDisposition must be reachable, guarded, irrelevant, or unknown");
+    }
+    if (!hasLocation) errors.push("candidateDisposition requires an exact file and line");
+    if (input.candidateKind !== "entry" && input.candidateKind !== "sink") {
+      errors.push("candidateDisposition requires candidateKind=entry or sink");
+    }
+  }
+  if (input?.candidateKind && !input.candidateDisposition) errors.push("candidateKind requires candidateDisposition");
   // The value handed on is COERCED, so `recordObservation` never has to defend itself again.
   const cleaned: ObservationInput = {
     text,
@@ -905,6 +917,8 @@ export function validateObservation(input: ObservationInput): Result<Observation
     ...(input?.how ? { how: asText(input.how) } : {}),
     ...(input?.surfaceId ? { surfaceId: asText(input.surfaceId) } : {}),
     ...(input?.findingId ? { findingId: asText(input.findingId) } : {}),
+    ...(input?.candidateDisposition ? { candidateDisposition: input.candidateDisposition } : {}),
+    ...(input?.candidateKind ? { candidateKind: input.candidateKind } : {}),
   };
   return errors.length === 0 ? { ok: true, value: cleaned, warnings: [] } : { ok: false, errors };
 }
@@ -933,6 +947,15 @@ export function recordObservation(
 ): Result<SecObservation> {
   const validated = validateObservation(input);
   if (!validated.ok) return { ok: false, errors: validated.errors };
+  if (validated.value.candidateDisposition && validated.value.location &&
+      !sourceCoordinateExists(projectRoot, validated.value.location.file, validated.value.location.line)) {
+    return { ok: false, errors: ["candidateDisposition must cite an existing source file and line"] };
+  }
+  const candidateFingerprint = validated.value.candidateDisposition && validated.value.location
+    ? sourceLineFingerprint(projectRoot, validated.value.location.file, validated.value.location.line) : undefined;
+  if (validated.value.candidateDisposition && !candidateFingerprint) {
+    return { ok: false, errors: ["candidateDisposition could not fingerprint the cited source line"] };
+  }
   const snapshot = loadSec(projectRoot).snapshot;
 
   // A DUPLICATE OBSERVATION IS NOT PROGRESS.
@@ -948,7 +971,10 @@ export function recordObservation(
     (o) =>
       o.text.trim() === validated.value.text.trim() &&
       (o.location?.file ?? "") === (validated.value.location?.file ?? "") &&
-      (o.location?.line ?? 0) === (validated.value.location?.line ?? 0),
+      (o.location?.line ?? 0) === (validated.value.location?.line ?? 0) &&
+      o.candidateDisposition === validated.value.candidateDisposition &&
+      o.candidateKind === validated.value.candidateKind &&
+      o.candidateFingerprint === candidateFingerprint,
   );
   if (existing) {
     return {
@@ -971,6 +997,9 @@ export function recordObservation(
     ...(validated.value.how ? { how: validated.value.how } : {}),
     ...(validated.value.surfaceId ? { surfaceId: validated.value.surfaceId } : {}),
     ...(validated.value.findingId ? { findingId: validated.value.findingId } : {}),
+    ...(validated.value.candidateDisposition ? { candidateDisposition: validated.value.candidateDisposition } : {}),
+    ...(validated.value.candidateKind ? { candidateKind: validated.value.candidateKind } : {}),
+    ...(candidateFingerprint ? { candidateFingerprint } : {}),
   };
   if (!appendSecEvent(projectRoot, { type: "observation_recorded", at, observation })) {
     return { ok: false, errors: ["the observation could not be written to the log"] };
@@ -1303,6 +1332,41 @@ function locatedChain(f: SecFinding): boolean {
     typeof step.line === "number" && Number.isInteger(step.line) && step.line > 0);
 }
 
+/** Every adjacent transition needs independent, located evidence at both ends. */
+function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: string): string[] {
+  if (!locatedChain(f)) return ["缺少从入口到结果的可定位完整路径"];
+  const gaps: string[] = [];
+  const at = (location: { file?: string; line?: number } | undefined, step: SecFindingStep): boolean =>
+    Boolean(location?.file && location.line && location.file === step.file && location.line === step.line &&
+      (!projectRoot || sourceCoordinateExists(projectRoot, location.file, location.line)));
+  for (let index = 0; index < f.path!.length - 1; index++) {
+    const from = f.path![index]!;
+    const to = f.path![index + 1]!;
+    const link = from.toNext;
+    if (!link || link.status !== "supported" || !link.carrier?.trim() || !link.note?.trim()) {
+      gaps.push(`第 ${index + 1}→${index + 2} 跳缺少已证实的数据或能力传递`);
+      continue;
+    }
+    let fromSeen = false;
+    let toSeen = false;
+    let invalidEvidence = false;
+    for (const id of link.evidenceIds ?? []) {
+      const observation = snapshot.observations.find((item) => item.id === id);
+      const component = snapshot.findings.find((item) => item.id === id && item.id !== f.id &&
+        !item.pursuitClosed && (item.assumptions ?? []).length === 0 && (item.blockers ?? []).length === 0);
+      const locations = observation?.location ? [observation.location] :
+        component ? [component.location, ...(component.path ?? [])] : [];
+      const atFrom = locations.some((location) => at(location, from));
+      const atTo = locations.some((location) => at(location, to));
+      if (!atFrom && !atTo) invalidEvidence = true;
+      if (atFrom) fromSeen = true;
+      if (atTo) toSeen = true;
+    }
+    if (!fromSeen || !toSeen || invalidEvidence) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少两端可定位的独立证据`);
+  }
+  return gaps;
+}
+
 function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
   if (f.authPath !== "bypass" || !locatedChain(f) || !snapshot || (f.chainOf?.length ?? 0) < 2) return false;
   const parts = f.chainOf!.map((id) => snapshot.findings.find((item) => item.id === id));
@@ -1338,7 +1402,7 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   if (f.pursuitClosed) return false;
   // A live goal run needs a source-to-result trace. A matching label and an isolated sink line are leads.
   const liveGoal = snapshot?.loop?.goals?.some((item) => item.id === goal.id) === true;
-  if (liveGoal && (!locatedChain(f) || (projectRoot && f.path!.some((step) =>
+  if (liveGoal && (goalPathGaps(f, snapshot!, projectRoot).length > 0 || (projectRoot && f.path!.some((step) =>
     !sourceCoordinateExists(projectRoot, step.file!, step.line!))))) return false;
   const via = goalRequiredVia(goal, snapshot);
   if (via.length > 0) {
@@ -1789,8 +1853,8 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
       );
     }
     if (goal.publicReach && (f.publicReach !== true || !locatedChain(f))) gaps.push("公网入口或逐跳位置未证实");
-    if (snapshot.loop?.goals?.some((item) => item.id === goal.id) && !locatedChain(f)) {
-      gaps.push("缺少从入口到结果的可定位完整路径");
+    if (snapshot.loop?.goals?.some((item) => item.id === goal.id)) {
+      gaps.push(...goalPathGaps(f, snapshot));
     }
     if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
       item.axis === "deployment" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
@@ -2005,29 +2069,23 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string)
   const cached = goalInventoryMemo.get(snapshot);
   const inventory = cached?.key === key ? cached.inventory : sourceCandidateInventory(projectRoot, impacts);
   if (cached?.key !== key) goalInventoryMemo.set(snapshot, { key, inventory });
-  const reviewed = new Set<string>();
+  const dispositions = new Map<string, { status: SecObservation["candidateDisposition"]; fingerprint?: string }>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {
     const relative = path.relative(root, path.resolve(root, file));
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
     return `${relative.split(path.sep).join("/")}\0${line}`;
   };
-  const add = (location?: { file?: string; line?: number }): void => {
-    if (location?.file && location.line) {
-      const key = coordinateKey(location.file, location.line);
-      if (key) reviewed.add(key);
-    }
-  };
-  for (const item of snapshot.observations) add(item.location);
-  for (const item of snapshot.findings) {
-    add(item.location);
-    for (const step of item.path ?? []) add(step);
+  for (const item of snapshot.observations) {
+    if (!item.candidateDisposition || !item.candidateKind || !item.location) continue;
+    const key = coordinateKey(item.location.file, item.location.line);
+    if (key) dispositions.set(`${item.candidateKind}\0${key}`,
+      { status: item.candidateDisposition, fingerprint: item.candidateFingerprint });
   }
-  for (const item of snapshot.surfaces) {
-    if (item.status === "examined" || item.status === "cleared") add(item.location);
-  }
-  return { ...inventory, pending: inventory.candidates.filter((candidate) =>
-    !reviewed.has(`${candidate.file}\0${candidate.line}`)) };
+  return { ...inventory, pending: inventory.candidates.filter((candidate) => {
+    const disposition = dispositions.get(`${candidate.kind}\0${candidate.file}\0${candidate.line}`);
+    return !disposition || disposition.status === "unknown" || disposition.fingerprint !== candidate.fingerprint;
+  }) };
 }
 
 /** A reached finding is a milestone; the audit is complete only when its declared scope is accounted for. */
@@ -2076,21 +2134,22 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
       gaps.push(`${inventory.pending.length} 个源码候选点未交代：${examples}${inventory.pending.length > 4 ? " 等" : ""}`);
     }
   }
-  if (projectRoot && objectiveRequirements(loop.objective).publicReach && gaps.length === 0) {
+  if (projectRoot) {
     for (const axis of required) {
       const item = coverage.find((entry) => entry.axis === axis);
-      if (item && item.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id))) {
+      if (item && (item.status === "assessed" || item.status === "excluded") &&
+          item.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id))) {
         gaps.push(`${axis} 引用的项目文件或行号未核实`);
       }
     }
-    for (const state of goalStates(snapshot, loop.goals)) {
-      if (!state.met || !state.goal.publicReach) continue;
-      for (const id of state.matched) {
-        const finding = snapshot.findings.find((item) => item.id === id);
-        if (finding && (!finding.path?.every((step) =>
+  }
+  if (projectRoot && objectiveRequirements(loop.objective).publicReach) {
+    for (const goal of loop.goals.filter((item) => item.publicReach)) {
+      for (const finding of snapshot.findings.filter((item) => item.impact === goal.impact && item.publicReach)) {
+        if (!finding.path?.every((step) =>
           step.file && step.line && sourceCoordinateExists(projectRoot, step.file, step.line)) ||
-          (finding.location && !sourceCoordinateExists(projectRoot, finding.location.file, finding.location.line)))) {
-          gaps.push(`${id} 公网调用链引用的项目文件或行号未核实`);
+          (finding.location && !sourceCoordinateExists(projectRoot, finding.location.file, finding.location.line))) {
+          gaps.push(`${finding.id} 公网调用链引用的项目文件或行号未核实`);
         }
       }
     }
@@ -2605,7 +2664,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
           (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
-          "、入口到结果的可定位 path" +
+          "、入口到结果的可定位 path，且每一跳有两端证据及传递说明" +
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
@@ -2659,12 +2718,18 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
     lines.push(`  审计范围：${audit.complete ? "已交代" : `待补 ${audit.gaps.join("；")}`}`);
     if (projectRoot) {
       const source = goalSourceInventory(snapshot, projectRoot);
+      lines.push(`  扫描范围：源码文件 ${source.scannedFiles}、代码行 ${source.scannedLines}；非支持格式 ${source.unsupportedFiles}、排除的文件 ${source.excludedFiles}、排除的目录 ${source.excludedDirectories}、过大源码文件 ${source.skippedOversized.length}、不可读目录 ${source.unreadableDirectories.length}。`);
+      if (source.unsupportedSamples.length > 0) lines.push(`  非支持格式样例：${source.unsupportedSamples.slice(0, 4).join("、")}。`);
+      if (source.excludedSamples.length > 0 || source.excludedDirectorySamples.length > 0) {
+        lines.push(`  排除路径样例：${[...source.excludedSamples, ...source.excludedDirectorySamples].slice(0, 4).join("、")}。`);
+      }
+      if (source.truncated) lines.push(`  扫描未完成：${source.reason}；过大文件：${source.skippedOversized.slice(0, 4).join("、") || "无"}。`);
       if (source.pending.length > 0) {
         lines.push("  源码扫描提示的待核查候选点（规则匹配不是漏洞结论）：");
         for (const item of source.pending.slice(0, 8)) {
           lines.push(`    ${item.kind} ${item.file}:${item.line} — source=${JSON.stringify(clip(item.signal, 100))}`);
         }
-        lines.push("  逐点读取上下文并交代结果：用带精确 file/line 的 `sec_observe` 记录事实，或用已评估的 `sec_surface` / 有逐跳 path 的 `sec_finding` 覆盖；无关点也需说明原因。");
+        lines.push("  逐点读取上下文后，用 `sec_observe file=… line=… candidateKind=entry|sink candidateDisposition=reachable|guarded|irrelevant|unknown text=\"结论和理由\"` 结案；unknown 仍待核查。普通观察或仅同位置的 finding 不会自动结案。");
       }
     }
     lines.push("  目标命中是里程碑；已评估范围、未解线索和部署未知项仍须在报告中交代。");
@@ -2865,7 +2930,7 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
     lines.push('sec_finding title="<组合后实际得到的结果>" category="<实际类别>"');
     lines.push(`            chainOf=["F-0001", "F-0007"] impact="${goal?.impact ?? "<目标 impact>"}"` +
       (goal?.preAuth === true ? " preAuth=true" : ""));
-    lines.push('            path=[{file:"…",line:1,detail:"上一跳产出什么"},{file:"…",line:9,detail:"下一跳如何消费并到达结果"}]');
+    lines.push('            path=[{file:"…",line:1,detail:"上一跳产出什么",toNext:{status:"supported",carrier:"传递的值",evidenceIds:["O-0001","O-0002"],note:"下一跳如何消费"}},{file:"…",line:9,detail:"到达结果"}]');
     lines.push("仅在证据支持时填写该 impact；链尚未到终点就记录当前能力与未证跳，不要照抄示例。");
   } else {
     lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
@@ -4202,6 +4267,7 @@ export function renderDeepSeedNote(f: SecFinding, parentDir: string, directive?:
     out.push("");
     f.path.forEach((step, i) => {
       out.push(`${i + 1}. ${step.file ? `${step.file}${step.line ? `:${step.line}` : ""} — ` : ""}${step.detail}`);
+      if (step.toNext) out.push(`   → ${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]`);
     });
     out.push("");
     out.push("**每一步都要重新对一眼源码。** 一份父运行写的调用链是结论，不是证据。");
@@ -5900,6 +5966,12 @@ export function renderSecReport(
         ? `**审计范围状态**：${audit.complete ? "已评估所登记的范围" : "仍有未交代项目"}`
         : `**Audit scope**: ${audit.complete ? "registered scope assessed" : "open scope gaps"}`);
       if (!audit.complete) for (const gap of audit.gaps) lines.push(`- ${scopeGapForLanguage(gap, lang)}`);
+      if (projectRoot) {
+        const source = goalSourceInventory(snapshot, projectRoot);
+        lines.push(lang === "zh"
+          ? `扫描记录：${source.scannedFiles} 个源码文件、${source.scannedLines} 行；非支持格式 ${source.unsupportedFiles} 个文件、排除 ${source.excludedFiles} 个文件和 ${source.excludedDirectories} 个目录、过大源码文件 ${source.skippedOversized.length} 个、不可读目录 ${source.unreadableDirectories.length} 个。`
+          : `Scan manifest: ${source.scannedFiles} source files, ${source.scannedLines} lines; ${source.unsupportedFiles} unsupported files, ${source.excludedFiles} excluded files, ${source.excludedDirectories} excluded directories, ${source.skippedOversized.length} oversized source files, ${source.unreadableDirectories.length} unreadable directories.`);
+      }
       lines.push(lang === "zh"
         ? "该状态只覆盖已登记的攻击面与证据；未列入的代码和部署差异仍需单独说明。"
         : "This status covers registered surfaces and evidence; unlisted code and deployment differences remain unknown.", "");
@@ -6396,7 +6468,7 @@ function renderSecFinding(
     const body = f.path
       .map((step, i) =>
         step.file
-          ? `${i + 1}. ${step.file}${step.line ? `:${step.line}` : ""}\n   ${step.detail}`
+          ? `${i + 1}. ${step.file}${step.line ? `:${step.line}` : ""}\n   ${step.detail}${step.toNext ? `\n   → ${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]` : ""}`
           : `${i + 1}. ${step.detail}`,
       )
       .join("\n");

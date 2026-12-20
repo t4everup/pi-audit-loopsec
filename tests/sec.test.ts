@@ -133,6 +133,7 @@ import {
   surfaceSections,
 } from "../extensions/loop-sec/sec.ts";
 import { adoptableAssets, loadProjectAssets, projectAssetsPath, projectStamp, stampFresh } from "../extensions/loop-sec/assets.ts";
+import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.ts";
 
 function tmpProject(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "hypo-sec-"));
@@ -5778,6 +5779,23 @@ function goalRun(cwd: string, objective = "认证前漏洞审计"): void {
   assert.equal(started.ok, true);
 }
 
+function supportedGoalPath(cwd: string, steps: SecFindingStep[], carrier = "request value"): SecFindingStep[] {
+  const ids = steps.map((step) => {
+    assert.ok(step.file && step.line);
+    const evidence = recordObservation(cwd, {
+      text: `Independent source evidence for ${step.file}:${step.line}: ${step.detail}`,
+      location: { file: step.file, line: step.line },
+    });
+    if (!evidence.ok) return assert.fail(evidence.errors.join("; "));
+    return evidence.value.id;
+  });
+  return steps.map((step, index) => index === steps.length - 1 ? step : {
+    ...step,
+    toNext: { status: "supported" as const, carrier, evidenceIds: [ids[index]!, ids[index + 1]!],
+      note: `Source at ${step.file}:${step.line} transfers ${carrier} to ${steps[index + 1]!.file}:${steps[index + 1]!.line}` },
+  });
+}
+
 function assessGoalAxes(cwd: string): void {
   const axisFiles = {
     entry: "src/http/router.c", auth: "src/auth/session.c",
@@ -5793,6 +5811,14 @@ function assessGoalAxes(cwd: string): void {
   });
   const result = recordResearch(cwd, { coverage });
   assert.equal(result.ok, true, result.ok ? "" : result.errors.join("; "));
+  for (const [file, text] of [
+    ["src/util/shell.c", "Command execution sink inspected for the current goal"],
+    ["src/auth/session.c", "Authentication guard inspected for the current goal"],
+    ["src/handlers/upload.c", "File operation inspected for the current goal"],
+  ] as const) {
+    assert.equal(recordObservation(cwd, { text, location: { file, line: 1 },
+      candidateKind: "sink", candidateDisposition: "reachable" }).ok, true);
+  }
 }
 
 test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contract", () => {
@@ -5809,10 +5835,10 @@ test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contrac
   assert.doesNotMatch(continued, /1\. 从目标抽取/, "later rounds carry a short reminder");
   const found = recordFinding(cwd, { title: "受控 URL 触达内网", category: "ssrf", impact: "ssrf",
     file: "src/http/server.c", line: 1, evidence: "url passed to internal client",
-    path: [
+    path: supportedGoalPath(cwd, [
       { file: "src/http/router.c", line: 1, detail: "external request selects route" },
       { file: "src/http/server.c", line: 1, detail: "request reaches internal client" },
-    ] });
+    ]) });
   assert.equal(found.ok, true, found.ok ? "" : found.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
   assert.doesNotMatch(renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop), /达到【终点】:/);
@@ -5831,19 +5857,33 @@ test("a matching impact without a located source-to-result path remains a lead",
   assert.equal(label.ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
   assert.match(renderGoalBlock(loadSec(cwd).snapshot, cwd), /入口到结果的可定位 path/);
-  const pathFinding = updateFinding(cwd, label.value.id, { path: [
-      { file: "src/http/router.c", line: 1, detail: "request enters" },
-      { file: "missing.c", line: 1, detail: "client request is sent" },
-    ] });
+  const barePath: SecFindingStep[] = [
+    { file: "src/http/router.c", line: 1, detail: "request enters" },
+    { file: "missing.c", line: 1, detail: "client request is sent" },
+  ];
+  assert.equal(updateFinding(cwd, label.value.id, { path: barePath }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
+    "two located lines without an evidenced transition are still a lead");
+  const pathFinding = updateFinding(cwd, label.value.id, { path: supportedGoalPath(cwd, barePath) });
   assert.equal(pathFinding.ok, true);
+  const linked = loadSec(cwd).snapshot.findings.find((item) => item.id === label.value.id)!.path!;
+  assert.equal(updateFinding(cwd, label.value.id, { path: [{ ...linked[0]!, toNext: {
+    ...linked[0]!.toNext!, evidenceIds: linked[0]!.toNext!.evidenceIds.slice(0, 1) } }, linked[1]!] }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
+    "one-sided evidence does not establish a transfer");
+  assert.equal(updateFinding(cwd, label.value.id, { path: linked }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "missing source is not proof");
   fs.writeFileSync(path.join(cwd, "missing.c"), "client_request(url);\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  assert.equal(updateFinding(cwd, label.value.id, { path: [{ ...linked[0]!, toNext: {
+    ...linked[0]!.toNext!, status: "refuted" } }, linked[1]!] }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+    "a refuted transition reopens the goal");
 });
 
 test("goal scope uses source-derived entry and sink candidates beyond registered surfaces", () => {
   const cwd = seeded();
-  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(url);\n');
+  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(config.fixedUrl);\n');
   fs.mkdirSync(path.join(cwd, "tests"), { recursive: true });
   fs.writeFileSync(path.join(cwd, "tests", "fixture.ts"), 'app.get("/decoy", handler);\nfetch(url);\n');
   goalRun(cwd, "确认可控请求触达内部服务");
@@ -5857,11 +5897,63 @@ test("goal scope uses source-derived entry and sink candidates beyond registered
     [2, "Outbound fetch inspected; URL control is still unproven"]] as const) {
     assert.equal(recordObservation(cwd, { text, location: { file: "src/api.ts", line } }).ok, true);
   }
+  assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 2,
+    "a generic observation does not settle a candidate");
+  assert.equal(recordObservation(cwd, { text: "Route registration exists, but public exposure is still unknown",
+    location: { file: "src/api.ts", line: 1 }, candidateKind: "entry", candidateDisposition: "unknown" }).ok, true);
+  assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 2,
+    "unknown remains open");
+  assert.equal(recordObservation(cwd, { text: "Route registration is reachable in this local configuration",
+    location: { file: "src/api.ts", line: 1 }, candidateKind: "entry", candidateDisposition: "reachable" }).ok, true);
+  const originalDecision = recordObservation(cwd, { text: "Outbound fetch uses a configured URL and cannot take the route argument",
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded" });
+  assert.equal(originalDecision.ok, true);
   assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 0);
   assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点未交代/);
+  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(config.newFixedUrl);\n');
+  assert.deepEqual(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.map((item) => `${item.kind} ${item.file}:${item.line}`),
+    ["sink src/api.ts:2"], "a changed source line invalidates the old disposition");
+  const repeatedDecision = recordObservation(cwd, { text: "Outbound fetch uses a configured URL and cannot take the route argument",
+    location: { file: "src/api.ts", line: 2 }, candidateKind: "sink", candidateDisposition: "guarded" });
+  assert.equal(repeatedDecision.ok, true);
+  assert.notEqual(repeatedDecision.value.id, originalDecision.value.id,
+    "a changed source line creates a fresh disposition even with the same wording");
+  assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 0);
   saveSettings(cwd, { maxFilesScanned: 1 });
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点扫描未完成/,
     "a scan stopped by its budget must not certify scope completion");
+  fs.writeFileSync(path.join(cwd, "src/oversized.ts"), `fetch(url);${" ".repeat(1500)}\n`);
+  saveSettings(cwd, { maxFilesScanned: 4000, maxFileBytes: 1024 });
+  const manifest = goalSourceInventory(loadSec(cwd).snapshot, cwd);
+  assert.deepEqual(manifest.skippedOversized, ["src/oversized.ts"]);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点扫描未完成/);
+});
+
+test("non-public goal scope also verifies cited source coordinates", () => {
+  const cwd = seeded();
+  goalRun(cwd, "确认内部请求能否访问服务");
+  assert.equal(recordGoal(cwd, { text: "确认内部请求能否访问服务", impact: "ssrf" }).ok, true);
+  assessGoalAxes(cwd);
+  const fake = recordObservation(cwd, { text: "This entry evidence names a file absent from the source tree",
+    location: { file: "missing-route.py", line: 1 } });
+  if (!fake.ok) return assert.fail(fake.errors.join("; "));
+  assert.equal(recordResearch(cwd, { coverage: [{ axis: "entry", status: "assessed",
+    evidenceIds: [fake.value.id], note: "entry review" }] }).ok, true);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /entry 引用的项目文件或行号未核实/);
+});
+
+test("source scan records broader route and execution forms plus skipped format samples", () => {
+  const cwd = tmpProject();
+  fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "src/routes.py"), "path('/run', handler)\n");
+  fs.writeFileSync(path.join(cwd, "src/worker.go"), "exec.Command(cmd)\n");
+  fs.writeFileSync(path.join(cwd, "src/api.mjs"), "router.get('/x', handler)\n");
+  fs.writeFileSync(path.join(cwd, "src/other.ex"), "exec(cmd)\n");
+  const scan = sourceCandidateInventory(cwd, ["rce-arbitrary"]);
+  assert.deepEqual(scan.candidates.map((item) => `${item.kind} ${item.file}:${item.line}`),
+    ["entry src/api.mjs:1", "entry src/routes.py:1", "sink src/worker.go:1"]);
+  assert.deepEqual(scan.unsupportedSamples, ["src/other.ex"]);
+  assert.equal(scan.truncated, false);
 });
 
 test("an SSRF-to-RCE goal needs a recorded, ordered and located combination", () => {
@@ -5877,10 +5969,10 @@ test("an SSRF-to-RCE goal needs a recorded, ordered and located combination", ()
   const standalone = recordFinding(cwd, { title: "独立的 RCE", category: "rce", impact: "rce-arbitrary", file: "other.py", line: 1 });
   assert.equal(standalone.ok, true);
   const wrongPath = recordFinding(cwd, { title: "未连接的组合", category: "rce", impact: "rce-arbitrary",
-    chainOf: [ssrf.value.id, sink.value.id], path: [
+    chainOf: [ssrf.value.id, sink.value.id], path: supportedGoalPath(cwd, [
       { file: "other.py", line: 1, detail: "unrelated entry" },
       { file: "sink.py", line: 3, detail: "execution" },
-    ] });
+    ]) });
   assert.equal(wrongPath.ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, false);
   const legacy = { ...goal.value };
@@ -5888,10 +5980,10 @@ test("an SSRF-to-RCE goal needs a recorded, ordered and located combination", ()
   assert.equal(goalStates(loadSec(cwd).snapshot, [legacy])[0]!.met, false,
     "older goals still inherit the operator's required SSRF chain");
   const chain = recordFinding(cwd, { title: "SSRF 到执行接口", category: "rce", impact: "rce-arbitrary",
-    chainOf: [ssrf.value.id, sink.value.id], path: [
+    chainOf: [ssrf.value.id, sink.value.id], path: supportedGoalPath(cwd, [
       { file: "ssrf.py", line: 2, detail: "attacker controls outbound destination" },
       { file: "sink.py", line: 3, detail: "internal command endpoint consumes the request" },
-    ] });
+    ]) });
   assert.equal(chain.ok, true, chain.ok ? "" : chain.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, false,
@@ -5980,10 +6072,10 @@ test("the run is NOT complete while a goal is still open, and IS complete when e
   recordSurface(cwd, { title: "S1", kind: "sink", file: "src/util/shell.c", line: 1 });
   recordFinding(cwd, {
     title: "认证前 RCE", category: "rce", severity: "critical", file: "src/util/shell.c", line: 1, evidence: "system(c)",
-    preAuth: true, impact: "rce-arbitrary", path: [
+    preAuth: true, impact: "rce-arbitrary", path: supportedGoalPath(cwd, [
       { file: "src/http/router.c", line: 1, detail: "public route" },
       { file: "src/util/shell.c", line: 1, detail: "user input reaches system" },
-    ],
+    ]),
   });
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", "one goal met is not the finish");
   assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
@@ -6280,10 +6372,10 @@ test("blocking needs a REASON that says what is needed, and cannot block a met o
   recordSurface(cwd, { title: "POST /expr/parse", kind: "entrypoint", file: "src/http/router.c", line: 1, categories: ["rce"] });
   recordFinding(cwd, {
     title: "认证前 RCE", category: "rce", severity: "critical", file: "src/util/shell.c", line: 1, evidence: "e",
-    preAuth: true, impact: "rce-arbitrary", path: [
+    preAuth: true, impact: "rce-arbitrary", path: supportedGoalPath(cwd, [
       { file: "src/http/router.c", line: 1, detail: "public route" },
       { file: "src/util/shell.c", line: 1, detail: "input reaches system" },
-    ],
+    ]),
   });
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
   const onMet = blockGoal(cwd, "G-0001", "其实我需要一个实例才能确认这一条目标真的成立");
@@ -6423,10 +6515,10 @@ test("MEETING one goal never turns the remaining ones into a round-count stop", 
   // One of the two goals lands. The tally is tracked (it is what `goalTally` reports).
   recordFinding(cwd, {
     title: "认证前 RCE", category: "rce", severity: "critical", file: "src/util/shell.c", line: 1, evidence: "e",
-    preAuth: true, impact: "rce-arbitrary", path: [
+    preAuth: true, impact: "rce-arbitrary", path: supportedGoalPath(cwd, [
       { file: "src/http/router.c", line: 1, detail: "public route" },
       { file: "src/util/shell.c", line: 1, detail: "input reaches system" },
-    ],
+    ]),
   });
   modelActed();
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
@@ -8057,10 +8149,10 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   const direct = recordFinding(cwd, {
     title: "direct code execution", category: "rce", file: "sink.py", line: 10,
     impact: "rce-arbitrary", preAuth: true, authPath: "direct",
-    path: [
+    path: supportedGoalPath(cwd, [
       { file: "routes.py", line: 2, detail: "public route" },
       { file: "sink.py", line: 10, detail: "calls interpreter" },
-    ],
+    ]),
   });
   if (!direct.ok) return assert.fail(direct.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "public reach is still unknown");
@@ -8098,6 +8190,8 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
     i === 9 ? "exec(value)" : `# line ${i + 1}`).join("\n"));
   fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
   fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
+  assert.equal(recordObservation(cwd, { text: "Interpreter sink is reached by the public request path in this fixture",
+    location: { file: "sink.py", line: 10 }, candidateKind: "sink", candidateDisposition: "reachable" }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true);
   const validPath = loadSec(cwd).snapshot.findings.find((finding) => finding.id === direct.value.id)!.path!;
@@ -8116,10 +8210,10 @@ test("a matched goal keeps pursuing and combining queued leads before completion
   assert.equal(goal.ok, true);
   const hit = recordFinding(cwd, {
     title: "direct execution", category: "rce", file: "src/util/shell.c", line: 1,
-    impact: "rce-arbitrary", preAuth: true, authPath: "direct", path: [
+    impact: "rce-arbitrary", preAuth: true, authPath: "direct", path: supportedGoalPath(cwd, [
       { file: "src/http/router.c", line: 1, detail: "public entry" },
       { file: "src/util/shell.c", line: 1, detail: "executes request input" },
-    ],
+    ]),
   });
   const lead = recordFinding(cwd, {
     title: "file read primitive", category: "file-read", file: "src/handlers/upload.c", line: 1,
@@ -8161,11 +8255,11 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   });
   if (!chain.ok) return assert.fail(chain.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false, "the cross-file path has not been located");
-  const anchoredPath = [
+  const anchoredPath = supportedGoalPath(cwd, [
     { file: "routes.py", line: 2, detail: "public request enters auth" },
     { file: "auth.py", line: 4, detail: "bypass creates a session" },
     { file: "exec.py", line: 9, detail: "session reaches execution" },
-  ];
+  ]);
   updateFinding(cwd, chain.value.id, { path: anchoredPath });
   const deployed = recordObservation(cwd, { text: "服务监听公开接口且路由注册在默认部署配置中", location: { file: "deploy.conf", line: 3 } });
   if (!deployed.ok) return assert.fail(deployed.errors.join("; "));

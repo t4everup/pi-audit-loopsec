@@ -1223,7 +1223,16 @@ function normalizeStep(value: unknown): SecFindingStep | null {
   const o = value as Record<string, unknown>;
   if (typeof o.detail !== "string" || !o.detail.trim()) return null;
   const location = normalizeLocation({ file: o.file, line: o.line });
-  return { detail: o.detail, ...(location ? { file: location.file, line: location.line } : {}) };
+  const link = o.toNext && typeof o.toNext === "object" && !Array.isArray(o.toNext)
+    ? o.toNext as Record<string, unknown> : null;
+  const toNext = link && (link.status === "supported" || link.status === "missing" || link.status === "refuted") &&
+    typeof link.carrier === "string" && link.carrier.trim() && typeof link.note === "string" && link.note.trim()
+    ? { status: link.status as "supported" | "missing" | "refuted", carrier: link.carrier.trim(), note: link.note.trim(),
+        evidenceIds: Array.isArray(link.evidenceIds)
+          ? link.evidenceIds.filter((id): id is string => typeof id === "string" && id.trim() !== "") : [] }
+    : undefined;
+  return { detail: o.detail, ...(location ? { file: location.file, line: location.line } : {}),
+    ...(toNext ? { toNext } : {}) };
 }
 
 function normalizeStepList(value: unknown): SecFindingStep[] {
@@ -1288,6 +1297,12 @@ function normalizeObservation(value: unknown): SecObservation | null {
     ...(typeof o.how === "string" && o.how ? { how: o.how } : {}),
     ...(typeof o.surfaceId === "string" && o.surfaceId ? { surfaceId: o.surfaceId } : {}),
     ...(typeof o.findingId === "string" && o.findingId ? { findingId: o.findingId } : {}),
+    ...(location && (o.candidateKind === "entry" || o.candidateKind === "sink") &&
+      (o.candidateDisposition === "reachable" || o.candidateDisposition === "guarded" ||
+        o.candidateDisposition === "irrelevant" || o.candidateDisposition === "unknown")
+      ? { candidateKind: o.candidateKind, candidateDisposition: o.candidateDisposition,
+          ...(typeof o.candidateFingerprint === "string" && /^[a-f0-9]{64}$/.test(o.candidateFingerprint)
+            ? { candidateFingerprint: o.candidateFingerprint } : {}) } : {}),
   };
 }
 

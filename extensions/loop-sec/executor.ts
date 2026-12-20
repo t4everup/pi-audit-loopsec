@@ -17,6 +17,9 @@ export interface WalkResult {
   truncated: boolean;
   /** Why the walk stopped early, when it did. */
   reason: string;
+  skippedOversized: string[];
+  unreadableDirectories: string[];
+  excludedDirectories: string[];
 }
 
 /** True when the regex compiles. Returns the error message otherwise. */
@@ -54,12 +57,16 @@ export function walkProject(
   // Never walk outside the project: a probe must not read the host.
   const rel = path.relative(root, start);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    return { files: [], truncated: true, reason: `"${subPath}" resolves outside the project root` };
+    return { files: [], truncated: true, reason: `"${subPath}" resolves outside the project root`,
+      skippedOversized: [], unreadableDirectories: [], excludedDirectories: [] };
   }
 
   const files: string[] = [];
   let truncated = false;
   let reason = "";
+  const skippedOversized: string[] = [];
+  const unreadableDirectories: string[] = [];
+  const excludedDirectories: string[] = [];
   const stack: string[] = [start];
 
   while (stack.length > 0) {
@@ -73,6 +80,7 @@ export function walkProject(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      unreadableDirectories.push(path.relative(root, dir) || ".");
       continue;
     }
     // Sorted so two runs of the same probe walk the same files in the same
@@ -82,15 +90,22 @@ export function walkProject(
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (PROBE_SKIP_DIRS.includes(entry.name)) continue;
+        if (PROBE_SKIP_DIRS.includes(entry.name)) {
+          excludedDirectories.push(path.relative(root, path.join(dir, entry.name)));
+          continue;
+        }
         stack.push(path.join(dir, entry.name));
         continue;
       }
       if (!entry.isFile()) continue;
       const abs = path.join(dir, entry.name);
       try {
-        if (fs.statSync(abs).size > settings.maxFileBytes) continue;
+        if (fs.statSync(abs).size > settings.maxFileBytes) {
+          skippedOversized.push(path.relative(root, abs));
+          continue;
+        }
       } catch {
+        skippedOversized.push(path.relative(root, abs));
         continue;
       }
       files.push(abs);
@@ -105,5 +120,5 @@ export function walkProject(
       }
     }
   }
-  return { files, truncated, reason };
+  return { files, truncated, reason, skippedOversized, unreadableDirectories, excludedDirectories };
 }
