@@ -147,7 +147,8 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
     const rawLines = splitLines(content);
     const extension = path.extname(relative).toLowerCase();
     const codeLines = extension === ".py" ? codeOnly(rawLines, "python") :
-      MASK_EXTENSIONS.has(extension) ? codeOnly(rawLines, "brace") : rawLines;
+      extension === ".php" ? codeOnly(rawLines, "php") :
+        MASK_EXTENSIONS.has(extension) ? codeOnly(rawLines, "brace") : rawLines;
     for (const [index, line] of rawLines.entries()) {
       if (scannedLines >= settings.maxLinesScanned) {
         truncated = true;

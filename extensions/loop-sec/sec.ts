@@ -1998,6 +1998,10 @@ export function renderStopSummary(snapshot: TreeSnapshot, projectRoot?: string):
       out.push(`目标 ${g.id} ⊘ 已放弃：${clip(g.abandonedReason ?? "(未记录理由)", 140)}`);
       continue;
     }
+    if (g.state === "inconclusive") {
+      out.push(`目标 ${g.id} ? 未证实：${clip(g.inconclusiveReason ?? "(未记录理由)", 140)}`);
+      continue;
+    }
     if (g.state === "blocked" && !st.met) {
       out.push(`目标 ${g.id} ⏸ 被阻塞，需要操作者：${clip(g.blockedReason ?? "(未记录需要什么)", 140)}`);
       continue;
@@ -2081,7 +2085,7 @@ export interface GoalState {
 export function goalStates(snapshot: TreeSnapshot, goals: readonly SecGoal[], projectRoot?: string): GoalState[] {
   return goals.map((goal) => {
     const matched = goalMatches(snapshot, goal, projectRoot).map((f) => f.id);
-    const met = goal.state === "abandoned" ? false : matched.length >= Math.max(1, goal.count);
+    const met = goal.state === "abandoned" || goal.state === "inconclusive" ? false : matched.length >= Math.max(1, goal.count);
     return { goal, met, matched, shortBy: Math.max(0, Math.max(1, goal.count) - matched.length) };
   });
 }
@@ -2096,7 +2100,7 @@ export function allGoalsSettled(states: readonly GoalState[]): boolean {
   if (states.length === 0) return false;
   // `blocked` is NOT settled: the goal still needs the operator, and completing there would report success on
   // something nobody reached.
-  return states.every((st) => st.met || st.goal.state === "abandoned");
+  return states.every((st) => st.met || st.goal.state === "abandoned" || st.goal.state === "inconclusive");
 }
 
 /** A recorded coordinate must still point into the current source tree at evaluation time. */
@@ -2283,7 +2287,7 @@ export function allGoalsBlockedOrSettled(states: readonly GoalState[]): boolean 
   if (states.some((st) => st.met)) return false;
   const blocked = states.filter((st) => !st.met && st.goal.state === "blocked");
   if (blocked.length === 0) return false;
-  return states.every((st) => st.goal.state === "abandoned" || st.goal.state === "blocked");
+  return states.every((st) => st.goal.state === "abandoned" || st.goal.state === "inconclusive" || st.goal.state === "blocked");
 }
 
 /** What the operator has to provide, one line per blocked goal. */
@@ -2301,8 +2305,9 @@ export function goalTally(states: readonly GoalState[], language: ReportLanguage
   if (states.length === 0) return language === "zh" ? "尚未声明目标" : "No goals declared";
   const met = states.filter((st) => st.met).length;
   const abandoned = states.filter((st) => !st.met && st.goal.state === "abandoned").length;
-  if (language === "en") return `${met}/${states.length} goals met` + (abandoned > 0 ? `, ${abandoned} abandoned` : "");
-  return `${met}/${states.length} 目标达成` + (abandoned > 0 ? `，${abandoned} 个放弃` : "");
+  const inconclusive = states.filter((st) => !st.met && st.goal.state === "inconclusive").length;
+  if (language === "en") return `${met}/${states.length} goals met` + (abandoned > 0 ? `, ${abandoned} abandoned` : "") + (inconclusive > 0 ? `, ${inconclusive} inconclusive` : "");
+  return `${met}/${states.length} 目标达成` + (abandoned > 0 ? `，${abandoned} 个放弃` : "") + (inconclusive > 0 ? `，${inconclusive} 个未证实` : "");
 }
 
 // -----------------------------------------------------------------
@@ -2542,17 +2547,29 @@ export function abandonGoal(projectRoot: string, id: string, reason: string, at 
   };
 }
 
-/**
- * A goal that cannot move without the OPERATOR — not a failure, and not the same as abandoning it.
- *
- * opencode's goal reviewer has a `blocked` verdict for exactly this, with the rule "slow progress is not a
- * blocker". Without the distinction, the only honest way to stop asking is to ABANDON the goal, which records
- * a failure the operator never caused: a run that needs a live instance, a credential or a decision either
- * burns its plateau to the stop or lies about the outcome.
- *
- * A blocked goal PAUSES the run and names what is needed. `resume` clears the block — the operator resuming is
- * the operator saying "you have it now" — so no separate unblock verb is needed.
- */
+/** Settle an unmet goal as unproven while preserving the reason and scope gaps. */
+export function concludeGoalInconclusive(projectRoot: string, id: string, reason: string, at = nowIso()): Result<SecGoal> {
+  const key = asText(id).trim().toUpperCase();
+  const explanation = asText(reason).trim();
+  const snapshot = loadSec(projectRoot).snapshot;
+  const goal = (snapshot.loop?.goals ?? []).find((item) => item.id === key);
+  if (!goal) return { ok: false, errors: [`${key || "(no id)"} is not a goal of this run`] };
+  if (explanation.length < 20) return { ok: false, errors: ["reason must explain the unresolved evidence or scope in at least 20 characters"] };
+  if (goal.state === "abandoned" || goal.state === "inconclusive") return { ok: false, errors: [`${key} is already settled`] };
+  const state = goalStates(snapshot, [goal], projectRoot)[0];
+  if (state?.met) return { ok: false, errors: [`${key} is already proven by ${state.matched.join(", ")}; correct the finding first if its evidence is wrong`] };
+  const next: SecGoal = { ...goal, state: "inconclusive", inconclusiveReason: explanation };
+  if (!appendSecEvent(projectRoot, { type: "goal_updated", at, id: key, goal: next })) {
+    return { ok: false, errors: ["the goal could not be written to the log"] };
+  }
+  const nearest = closestToGoal(snapshot, goal, projectRoot);
+  return { ok: true, value: next, warnings: [
+    "The goal remains UNPROVEN. The final report retains source coverage gaps and unresolved chain hops.",
+    ...(nearest ? [`Nearest chain: ${describeApproach(nearest)}`] : []),
+  ] };
+}
+
+/** Pause a goal that needs a specific operator-owned input; resume clears this state. */
 export function blockGoal(projectRoot: string, id: string, reason: string, at = nowIso()): Result<SecGoal> {
   const key = asText(id).trim().toUpperCase();
   const text = asText(reason).trim();
@@ -2854,10 +2871,26 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
       if (source.exploratory.length > 0) lines.push(`  探索性跨类别线索 ${source.exploratory.length} 个；这些图谱祖先仅供择优追查，不计入必须逐点结案的范围。`);
       if (source.pending.length > 0) {
         lines.push("  源码扫描提示的待核查候选点（规则匹配不是漏洞结论）：");
+        const pendingEntries = source.pending.filter((item) => item.kind === "entry");
+        const entryGroups = new Map<string, SourceCandidate[]>();
+        for (const item of pendingEntries) {
+          const group = entryGroups.get(item.file) ?? [];
+          group.push(item);
+          entryGroups.set(item.file, group);
+        }
+        const citedEntry = new Set(snapshot.findings.flatMap((finding) => finding.path ?? [])
+          .filter((step) => step.file && step.line)
+          .map((step) => `${step.file}\0${step.line}`));
+        const linked = (item: SourceCandidate): boolean => citedEntry.has(`${item.file}\0${item.line}`);
+        const entrySample = [...entryGroups.values()]
+          .sort((left, right) => Number(right.some(linked)) - Number(left.some(linked)))
+          .map((group) => group.find(linked) ?? group[0]!)
+          .slice(0, 5);
+        if (pendingEntries.length > 0) lines.push(`  入口按文件分组：${entryGroups.size} 组、${pendingEntries.length} 个待核查；每组先看一个代表，沿目标终点反查相关处理函数，再处理组内其余入口。`);
         const review = [
           ...source.pending.filter((item) => item.kind === "sink").slice(0, 3),
           ...source.pending.filter((item) => item.kind === "bridge").slice(0, 3),
-          ...source.pending.filter((item) => item.kind === "entry").slice(0, 2),
+          ...entrySample,
         ];
         for (const item of review) {
           lines.push(`    ${item.kind}${item.capability ? `(${item.capability})` : ""} ${item.file}:${item.line} — source=${JSON.stringify(clip(item.signal, 100))}`);
@@ -5184,6 +5217,7 @@ export function renderContinueBrief(
   if (r?.why) lines.push(`**为什么值得追**：${r.why}`);
   lines.push("");
   lines.push("**这一轮继续它。不要换题。**");
+  lines.push("如果连续几轮没有新增可定位证据或缩小未证实的跳，停止改写同一段研究记录；如源码仍不足以证明目标，用 `sec_goal inconclusive=G-... reason=\"尚缺的跳与范围\"` 如实结案。");
   lines.push("");
 
   // WHERE IT GOT TO, so continuing does not mean re-deriving.
@@ -5220,7 +5254,7 @@ export function renderContinueBrief(
     "一次尝试失败，只说明**那个假设**不成立。那条线索还在：换一个假设、换一个入口、换一层调用，继续在这条线上。",
   );
   lines.push("");
-  lines.push("这条线只有三种方式**结束**（都要写进 `sec_research`）：");
+  lines.push("这条线有四种方式**结束**；证据不足时保留未证实结论：");
   if (active) lines.push(`当前是 ${active.id}：改追另一条链前，在 threads 中把它设为 closed 或 parked 并写 closure。`);
   lines.push("");
   lines.push(
@@ -5236,8 +5270,8 @@ export function renderContinueBrief(
     "3. **卡在需要别人的东西上** —— `sec_finding blockers=[...]` 或 `sec_goal block=`。它会进报告，运行会等你。",
   );
   lines.push("");
-  lines.push("**除此之外都算这一条还没走完。** 觉得它没价值了，也要用上面第 2 条说明它为什么没价值 —— 一句话也行，");
-  lines.push("但那句话会留在报告里，是这个决定唯一的依据。");
+  lines.push("4. **源码研究已尽但仍未证实** —— `sec_goal inconclusive=G-... reason=\"尚缺的跳与范围\"`。这不会宣称路径已证伪，报告保留缺口。");
+  lines.push("不要仅改写研究方向或下一步来维持循环；每一轮都要新增可核验结果或如实结案。");
 
   // ---- THE EVIDENCE, COMPACT ----------------------------------------------------------------
   const counts = evidenceCounts(snapshot);
@@ -6083,6 +6117,10 @@ export function renderSecReport(
           lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
         } else if (g.state === "abandoned") {
           lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? t.goalNoReason));
+        } else if (g.state === "inconclusive") {
+          lines.push(lang === "zh"
+            ? `目标 ${g.id} 未证实：${g.text}。原因：${g.inconclusiveReason ?? "未记录"}`
+            : `Goal ${g.id} inconclusive: ${g.text}. Reason: ${g.inconclusiveReason ?? "not recorded"}`);
         } else if (g.state === "blocked") {
           lines.push(t.goalBlockedLine(g.id, g.text, g.blockedReason ?? t.goalNoReason));
           if (g.publicReach && goalExposureMode(g, snapshot) === "assumed" &&

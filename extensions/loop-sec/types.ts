@@ -1244,7 +1244,7 @@ export interface SecGoal {
    * caused — so a run that needs a live instance, a credential or a decision either burns the plateau or
    * lies about the outcome. A blocked goal PAUSES the run and names what is needed.
    */
-  state: "open" | "met" | "abandoned" | "blocked";
+  state: "open" | "met" | "abandoned" | "blocked" | "inconclusive";
   /** What the operator has to provide. Required to block. */
   blockedReason?: string;
   /** The findings that satisfied it. */
@@ -1252,6 +1252,8 @@ export interface SecGoal {
   metAt?: string;
   /** Why it was given up. Required to abandon. */
   abandonedReason?: string;
+  /** Why the available evidence cannot establish the requested result. */
+  inconclusiveReason?: string;
 }
 
 /**
@@ -1430,7 +1432,8 @@ export interface AuditLoopState {
   /**
    * The best approach reached so far, and the round it was reached at.
    *
-   * `closest` is the fewest gates left on a finding that matches a goal's impact AND auth position;
+   * `closest` counts the larger of unresolved blockers and independently checked path gaps on a
+   * finding that matches the goal's impact AND auth position;
    * `null` means nothing matched yet. Two signals because "goal met" is a STEP FUNCTION: a goal shaped
    * "one complete chain" converts in a single round at the end, so a met-count alone stays 0 for the whole
    * run and any threshold on "rounds since it went up" fires before the step. Measured on a real run: a
@@ -1512,6 +1515,8 @@ export interface AuditLoopState {
    * interruption" from turning into "never stop".
    */
   silentStreak?: number;
+  /** Consecutive research rounds that added no auditable result. */
+  researchIdleRounds?: number;
   /**
    * Paused time already banked, in milliseconds.
    *

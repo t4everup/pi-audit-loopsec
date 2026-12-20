@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, escalateItem, evidenceCounts, findingsInState, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, findingsInState, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 
@@ -1093,7 +1093,7 @@ pi.registerTool(
     pi.registerTool(
       defineTool({
         name: "sec_goal",
-        label: "Declare, block or abandon a goal",
+        label: "Declare or settle a goal",
         description:
           "Declare ONE outcome goal for a /goalsec run, or abandon one with a reason. Conditions named by the operator are retained on outcome goals. A required intermediate capability uses via=[impact] and must appear in a connected chain. Matching requires the impact, relevant path evidence, and no unresolved assumptions or blockers. Goal matching is a milestone; the run also accounts for its registered audit scope before completion.",
         promptSnippet: "sec_goal — what counts as done",
@@ -1103,6 +1103,7 @@ pi.registerTool(
           "Never invent a goal the operator did not ask for, and never add one to look productive.",
           "A goal you cannot reach is ABANDONED with a reason — the report prints it as unmet, which is an honest result.",
           "A goal that needs something ONLY the operator can give is BLOCKED (`block=<id>`), not abandoned: the run pauses and names what is needed, and resume unblocks it. Abandoning it would record a failure the operator never caused.",
+          "When source work cannot prove the goal or prove it impossible, use `inconclusive=<id>` with the unresolved hops and coverage. This ends the run as unproven.",
         ],
         parameters: Type.Object({
           text: Type.Optional(
@@ -1131,6 +1132,7 @@ pi.registerTool(
             }),
           ),
           abandon: Type.Optional(Type.String({ description: "The goal id to give up, e.g. G-0001." })),
+          inconclusive: Type.Optional(Type.String({ description: "Goal id to conclude as unproven after source research is exhausted. Report retains unresolved path and scope gaps." })),
           block: Type.Optional(
             Type.String({
               description:
@@ -1140,12 +1142,20 @@ pi.registerTool(
           reason: Type.Optional(
             Type.String({
               description:
-                "Required with `abandon` (why it is unreachable, 20+ chars) and with `block` (WHAT you need from the operator: a live instance, a credential, a decision — 20+ chars). Not a description of the goal.",
+                "Required with `abandon` (why unreachable), `block` (what operator must provide), or `inconclusive` (the unresolved evidence and scope), 20+ chars.",
             }),
           ),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           const root = projectRootOf(ctx);
+          if (params.inconclusive) {
+            const concluded = concludeGoalInconclusive(root, params.inconclusive, params.reason ?? "");
+            if (!concluded.ok) return text(`Inconclusive REJECTED:\n${concluded.errors.map((e) => `  - ${e}`).join("\n")}`);
+            return text([`${concluded.value.id} INCONCLUSIVE — requested outcome remains unproven.`,
+              `  reason: ${concluded.value.inconclusiveReason}`,
+              ...concluded.warnings.map((warning) => `NOTE: ${warning}`)].join("\n"),
+              { goalId: concluded.value.id, state: "inconclusive" });
+          }
           if (params.block) {
             const blocked = blockGoal(root, params.block, params.reason ?? "");
             if (!blocked.ok) {

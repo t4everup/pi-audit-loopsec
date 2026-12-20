@@ -1232,6 +1232,7 @@ export function resumeLoop(
     stallRounds: 0,
     // CLEARED, or the very next tick re-pauses on a streak that belongs to the previous attempt.
     silentStreak: 0,
+    researchIdleRounds: 0,
     // A RESUMED RUN HAS NO ROUND IN FLIGHT. Clearing it here also HEALS a run that an earlier `pause`
     // left fenced (the fence used to survive a pause), and that is the only thing which makes such a
     // project schedulable again without hand-editing the log.
@@ -2169,6 +2170,10 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         ...current,
         awaitingRound: null,
         silentStreak,
+        researchIdleRounds: record.kind === "research" && !previous.silent
+          ? previous.produced ? 0 : (snapshot.loop?.research?.threadRound ?? 0) <= 1
+            ? 1 : (current.researchIdleRounds ?? 0) + 1
+          : 0,
         // THREE CASES, not two. `produced` resets the counter; a COUNTING empty round advances it; and
         // an EXEMPT silent round leaves it exactly where it was. Writing `counts ? +1 : 0` collapsed the
         // last two, so one interrupted turn erased a run's accumulated stalls — five empty rounds then
@@ -2287,9 +2292,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const pendingCombine = shouldCombine(snapshot);
     if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
         (states.every((st) => !st.met) ||
+          states.some((st) => st.goal.state === "inconclusive") ||
           (!pendingPursuit && !pendingCombine && goalAuditReadiness(snapshot, projectRoot).complete))) {
       const met = states.filter((st) => st.met);
       const abandoned = states.filter((st) => !st.met);
+      const inconclusive = abandoned.filter((st) => st.goal.state === "inconclusive");
+      const givenUp = abandoned.filter((st) => st.goal.state === "abandoned");
       const done: AuditLoopState = {
         ...current,
         status: "complete",
@@ -2298,7 +2306,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         stopReason:
           `${abandoned.length > 0 ? "goals settled" : "goal reached"} — ${goalTally(states)}` +
           (met.length > 0 ? `: ${met.map((st) => `${st.goal.id} ← ${st.matched.join(", ")}`).join("; ")}` : "") +
-          (abandoned.length > 0 ? `; abandoned: ${abandoned.map((st) => st.goal.id).join(", ")}` : ""),
+          (givenUp.length > 0 ? `; abandoned: ${givenUp.map((st) => st.goal.id).join(", ")}` : "") +
+          (inconclusive.length > 0 ? `; inconclusive: ${inconclusive.map((st) => st.goal.id).join(", ")}` : ""),
       };
       writeLoop(projectRoot, done, at);
       return { action: "complete", reason: done.stopReason!, round: current.round, previous };
@@ -2344,6 +2353,24 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     return { action: "paused", reason: pausedReason, round: current.round, previous };
   }
 
+  // Rewriting a research note is not progress. Pause a repeated empty direction early,
+  // while retaining the exact unresolved chain and scope for the operator.
+  if (Array.isArray(current.goals) && (current.researchIdleRounds ?? 0) >= 4) {
+    const states = goalStates(snapshot, current.goals, projectRoot);
+    const open = states.filter((state) => !state.met && state.goal.state === "open");
+    const nearest = open.map((state) => closestToGoal(snapshot, state.goal, projectRoot))
+      .find((approach) => approach?.matchesTarget) ?? null;
+    const scope = goalAuditReadiness(snapshot, projectRoot).gaps;
+    const pausedReason = `research idle — ${current.researchIdleRounds} consecutive research rounds added no finding, observation, surface or evidence-linked change. ` +
+      `${goalTally(states)}. ` +
+      (nearest ? `Nearest chain: ${describeApproach(nearest)}. ` : "No target-matching chain is proven. ") +
+      (scope.length > 0 ? `Open scope: ${scope.slice(0, 8).join("；")}. ` : "") +
+      "Review these gaps or conclude the goal with sec_goal inconclusive=<id> reason=<unproven hops and scope>; /goalsec resume continues research.";
+    const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at, pausedReason };
+    writeLoop(projectRoot, paused, at);
+    return { action: "paused", reason: pausedReason, round: current.round, previous };
+  }
+
   // 2c. TELEMETRY FOR THE REPORT: how close the run ever got.
   //
   // This used to be the goal-distance CLOCK — `atRound` measured "rounds since the tally last improved" and a
@@ -2359,7 +2386,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         if (st.met) continue;
         const approach = closestToGoal(snapshot, st.goal, projectRoot);
         if (!approach?.matchesTarget) continue;
-        if (fewest === null || approach.blockers < fewest) fewest = approach.blockers;
+        const distance = Math.max(approach.blockers, approach.gaps.length);
+        if (fewest === null || distance < fewest) fewest = distance;
       }
       return fewest;
     })();
@@ -2423,7 +2451,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         ? ""
         : allClosed
           ? ` 命中的发现全部结束了追索：这不是「还没找到」，而是这条路在本部署下被证明走不通（见上）。` +
-            ` 这种情况下正确的动作是 sec_goal block=（需要别人给条件）或 sec_goal abandon=（确实不可达），` +
+            ` 这种情况下可用 sec_goal block=（需要别人给条件）、sec_goal abandon=（确实不可达）或 sec_goal inconclusive=（证据不足），` +
             `而不是继续扫清单。`
           : ` 如果差的是别人才能给的东西，用 sec_goal block=<id> 说清楚，运行会暂停并把话说给你听。`;
     const plateauReason =

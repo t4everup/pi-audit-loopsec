@@ -100,6 +100,7 @@ import {
   objectiveRequirements,
   goalTally,
   abandonGoal,
+  concludeGoalInconclusive,
   allGoalsBlockedOrSettled,
   allGoalsSettled,
   blockGoal,
@@ -6613,6 +6614,60 @@ test("MEETING one goal never turns the remaining ones into a round-count stop", 
   }
 });
 
+test("a repeated research direction pauses after four empty rounds with the unmet goal visible", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "核对认证前到命令执行的源码链", impact: "rce-arbitrary", preAuth: true });
+  assert.equal(goal.ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  let result;
+  for (let round = 1; round <= 4; round++) {
+    modelActed();
+    recordResearch(cwd, { direction: "固定的 RCE 链追查", next: `复述已有缺口 ${round}` });
+    result = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (round < 4) assert.equal(result.action, "sent");
+  }
+  assert.equal(result?.action, "paused");
+  assert.match(result!.reason, /research idle/);
+  assert.match(result!.reason, /0\/1 目标达成/);
+  assert.match(result!.reason, /inconclusive/);
+  assert.equal(loadSec(cwd).snapshot.loop?.researchIdleRounds, 4);
+  assert.equal(resumeLoop(cwd, loadSec(cwd).snapshot).ok, true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", "resume grants a fresh research attempt");
+});
+
+test("an inconclusive goal closes honestly and keeps the scope gaps in the report", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "证明公网入口到 RCE 的完整链", impact: "rce-arbitrary", publicReach: true });
+  assert.equal(goal.ok, true);
+  const id = goal.ok ? goal.value.id : "";
+  assert.equal(concludeGoalInconclusive(cwd, id, "too short").ok, false);
+  assert.equal(concludeGoalInconclusive(cwd, id, "源码中存储到后续执行的触发关系仍未证明，入口覆盖也尚未完成").ok, true);
+  const state = goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!;
+  assert.equal(state.met, false);
+  assert.equal(state.goal.state, "inconclusive");
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
+  assert.equal(writeSecReport(cwd, loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop).ok, true);
+  const report = fs.readFileSync(path.join(secStateDir(cwd), "SEC-REPORT.md"), "utf8");
+  assert.match(report, /未证实/);
+  assert.match(report, /存储到后续执行/);
+  assert.match(report, /审计范围状态/);
+});
+
+test("PHP candidate scan ignores translation strings and comments but keeps real routes", () => {
+  const cwd = seeded();
+  fs.mkdirSync(path.join(cwd, "lang"), { recursive: true });
+  fs.mkdirSync(path.join(cwd, "routes"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "lang/messages.php"), `<?php\nreturn ['help' => 'Route::post(\\'/admin\\')'];\n// Route::get('/fake', x)\n`);
+  fs.writeFileSync(path.join(cwd, "routes/web.php"), `<?php\nRoute::post('/setup', [SetupController::class, 'doSetup']);\n`);
+  const scan = sourceCandidateInventory(cwd, ["rce-arbitrary"]);
+  assert.equal(scan.candidates.filter((item) => item.kind === "entry" && item.file === "lang/messages.php").length, 0);
+  assert.equal(scan.candidates.filter((item) => item.kind === "entry" && item.file === "routes/web.php").length, 1);
+});
+
 
 // =================================================================
 // THE CLASS LEDGER — a place is not handled because one of its angles was
@@ -7986,7 +8041,7 @@ test("a thread that is still open gets a CONTINUATION brief that forbids switchi
   assert.match(cont, /\*\*这一轮继续它。不要换题。\*\*/);
   assert.match(cont, /## 「试了没结果」不是这条线的终点/);
   assert.match(cont, /一次尝试失败，只说明\*\*那个假设\*\*不成立/, "a failed attempt refutes a hypothesis, not the line");
-  assert.match(cont, /它只有三种方式\*\*结束\*\*|这条线只有三种方式\*\*结束\*\*/);
+  assert.match(cont, /这条线有四种方式\*\*结束\*\*/);
   assert.match(cont, /closedThread=/, "and leaving requires saying why");
   assert.match(cont, /还在同一条\*\*线\*\*上|仍在\*\*同一条线\*\*上/, "even a finished next step stays on the line");
   // It does NOT re-ask the free-form question, which is what invited the switch.

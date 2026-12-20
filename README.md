@@ -201,6 +201,9 @@ kept close because they took a rewrite to get right:
 Editing `direction`, `why`, or `next` preserves continuity but does not reset the progress plateau. A new
 finding, observation, surface, or change to evidence-linked coverage/chain state does. If a goal run reaches
 its plateau, it pauses for review and can be resumed; the pause is not a verdict about the codebase.
+Four consecutive research rounds on the same direction without any of those auditable changes pause early,
+even when the general plateau is larger. The pause names the nearest unproven chain and open scope gaps;
+`resume` clears this short idle streak for a fresh attempt.
 
 > **A goal is a final verifiable result.** NOT goals: information gathering, reconnaissance,
 > endpoint scanning; vulnerability analysis and verification processes; attack steps and
@@ -212,7 +215,13 @@ sec_goal text="沿已发现的 SSRF 找到命令执行链"           impact="rce
 sec_goal text="确认可控请求触达内部服务"                impact="ssrf"
 sec_goal text="认证前拿到管理员权限"                     impact="auth-bypass" preAuth=true
 sec_goal abandon=G-0002 reason="这个应用没有管理员角色，权限模型只有 user 一种"
+sec_goal inconclusive=G-0001 reason="静态源码没有证明配置写入后由哪次请求触发执行，入口范围也尚未查完"
 ```
+
+Use `inconclusive` when available evidence neither proves the result nor proves it impossible. It
+finishes the run as **unproven** (`0/1` if no goal matched) and keeps the reason, nearest chain gaps,
+and incomplete source scope in the report. `abandon` means the objective is shown unreachable;
+`block` pauses for a specific input only the operator can provide.
 
 For an objective such as `公网可达下，挖掘认证前/认证绕过 RCE 链子`, the RCE goal retains the public-entry requirement and accepts either a direct pre-auth path or a recorded bypass leading to the sink. A bypass finding alone cannot replace the RCE outcome. `公网可达下` is a **static audit premise** by default: source evidence must establish the route, authentication boundary and complete chain, but a live host and deployment baseline are not prerequisites. This does not claim that a real deployment is exploitable. Use `sec_goal exposureMode="verified"` or explicitly ask for a real deployment to require deployment and version evidence.
 
@@ -226,7 +235,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
-| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and evidence IDs anchored at both ends; the source verifier checks direct calls and narrow same-function assignment/use flows. Storage and later-event edges remain unverified until independently established |
+| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and evidence IDs anchored at both ends; the source verifier checks direct calls, narrow same-function assignment/use flows, and simple PHP/Laravel route-to-controller references. Storage and later-event edges remain unverified until independently established |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |

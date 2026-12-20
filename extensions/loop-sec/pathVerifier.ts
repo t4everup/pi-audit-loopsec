@@ -7,7 +7,7 @@ import { splitLines } from "./executor.js";
 export interface PathPoint { file: string; line: number }
 export interface HopVerification { status: "supported" | "unknown"; reason: string; received?: string }
 
-type Language = "python" | "brace";
+type Language = "python" | "brace" | "php";
 interface SourceFile { lines: string[]; codeLines: string[]; language: Language }
 interface Definition { name: string; params: string[]; headerEnd: number; body: string; startLine: number; endLine: number }
 
@@ -25,6 +25,12 @@ function hasGuardBefore(body: string, callAt: number): boolean {
 
 function hasConditionalSuffix(callSite: string, callAt: number): boolean {
   return /\)[ \t]+if\b/.test(callSite.slice(callAt));
+}
+
+function phpHasUnresolvedMiddleware(source: SourceFile, through: number): boolean {
+  return source.codeLines.slice(0, through + 1).some((line, index) =>
+    /\b(?:middleware|auth)\s*\(/i.test(line) &&
+    !/->middleware\(\s*['"]guest['"]\s*\)/.test(source.lines[index] ?? ""));
 }
 
 /** Preserve positions and indentation while hiding comments and quoted text from syntax checks. */
@@ -50,8 +56,8 @@ export function codeOnly(lines: string[], language: Language): string[] {
         } else { result += " "; index++; }
         continue;
       }
-      if (language === "brace" && pair === "/*") { blockComment = true; result += "  "; index += 2; continue; }
-      if ((language === "brace" && pair === "//") || (language === "python" && char === "#")) {
+      if (language !== "python" && pair === "/*") { blockComment = true; result += "  "; index += 2; continue; }
+      if ((language !== "python" && pair === "//") || (language !== "brace" && char === "#")) {
         result += " ".repeat(line.length - index); break;
       }
       if (char === "'" || char === '"' || (language === "brace" && char === "`")) {
@@ -73,7 +79,7 @@ function readSource(projectRoot: string, point: PathPoint): SourceFile | undefin
     const relative = path.relative(root, absolute);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
     const extension = path.extname(absolute).toLowerCase();
-    const language: Language | undefined = extension === ".py" ? "python" : BRACE_EXT.has(extension) ? "brace" : undefined;
+    const language: Language | undefined = extension === ".py" ? "python" : extension === ".php" ? "php" : BRACE_EXT.has(extension) ? "brace" : undefined;
     if (!language || fs.statSync(absolute).size > 2_000_000) return undefined;
     const lines = splitLines(fs.readFileSync(absolute, "utf8"));
     if (!Number.isInteger(point.line) || point.line < 1 || point.line > lines.length) return undefined;
@@ -88,6 +94,9 @@ export function verifyStaticPublicEntry(projectRoot: string, point: PathPoint): 
   const index = point.line - 1;
   const route = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route)\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(/i;
   const line = source.codeLines[index]!;
+  if (source.language === "php" && phpHasUnresolvedMiddleware(source, index)) {
+    return { status: "unknown", reason: "PHP 路由前存在尚未核验的中间件或认证包装" };
+  }
   if (route.test(line)) return { status: "supported", reason: "入口位于路由注册语句" };
   if (source.language === "python") {
     const preceding = source.codeLines.slice(Math.max(0, index - 3), index + 1).join("\n");
@@ -149,10 +158,13 @@ function definitionAt(source: SourceFile, lineIndex: number): Definition | undef
   if (line === undefined) return undefined;
   const header = source.language === "python"
     ? /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^()]*)\)\s*:/.exec(line)
-    : /(?:^|[;{}]\s*)(?:(?:export|async|static|public|private|protected)\s+)*(?:(?:function|[A-Za-z_$][\w$*<>]*)\s+)+([A-Za-z_$][\w$]*)\s*\(([^()]*)\)\s*\{/.exec(line);
+    : source.language === "php"
+      ? /^\s*(?:(?:final|public|private|protected|static)\s+)*function\s+([A-Za-z_]\w*)\s*\(([^()]*)\)\s*(?::\s*\??[\\A-Za-z_]\w*)?\s*(?:\{|$)/.exec(line)
+      : /(?:^|[;{}]\s*)(?:(?:export|async|static|public|private|protected)\s+)*(?:(?:function|[A-Za-z_$][\w$*<>]*)\s+)+([A-Za-z_$][\w$]*)\s*\(([^()]*)\)\s*\{/.exec(line);
   if (!header || header.index === undefined) return undefined;
   const params = splitArguments(header[2]!).map((item) => parameterName(item, source.language) ?? "");
-  const headerEnd = header.index + header[0].length;
+  let openingLine = lineIndex;
+  let headerEnd = header.index + header[0].length;
   if (source.language === "python") {
     const indent = line.match(/^\s*/)?.[0].length ?? 0;
     let endLine = lineIndex;
@@ -164,11 +176,16 @@ function definitionAt(source: SourceFile, lineIndex: number): Definition | undef
     return { name: header[1]!, params, headerEnd, startLine: lineIndex, endLine,
       body: [line.slice(headerEnd), ...source.codeLines.slice(lineIndex + 1, endLine + 1)].join("\n") };
   }
+  if (source.language === "php" && !header[0].includes("{")) {
+    if (!/^\s*\{/.test(source.codeLines[lineIndex + 1] ?? "")) return undefined;
+    openingLine = lineIndex + 1;
+    headerEnd = source.codeLines[openingLine]!.indexOf("{") + 1;
+  }
   let depth = 1;
   const body: string[] = [];
   let endLine = lineIndex;
-  for (let index = lineIndex; index < Math.min(source.codeLines.length, lineIndex + 80); index++) {
-    const fragment = index === lineIndex ? source.codeLines[index]!.slice(headerEnd) : source.codeLines[index]!;
+  for (let index = openingLine; index < Math.min(source.codeLines.length, lineIndex + (source.language === "php" ? 500 : 80)); index++) {
+    const fragment = index === openingLine ? source.codeLines[index]!.slice(headerEnd) : source.codeLines[index]!;
     let end = fragment.length;
     for (let position = 0; position < fragment.length; position++) {
       if (fragment[position] === "{") depth++;
@@ -275,6 +292,29 @@ function verifyRouteRegistration(projectRoot: string, from: PathPoint, to: PathP
   return { status: "supported", reason: `路由直接注册 ${destination.name}，请求参数 ${received} 在处理函数中使用`, received };
 }
 
+function verifyLaravelRouteRegistration(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, destination: Definition, carrier: string): HopVerification | undefined {
+  if (source.language !== "php" || !/(?:^|\/)routes\/[^/]+\.php$/.test(from.file)) return undefined;
+  const raw = source.lines[from.line - 1] ?? "";
+  if (!/^\s*Route::(?:get|post|put|patch|delete|any|match)\s*\(/.test(source.codeLines[from.line - 1] ?? "")) return undefined;
+  const match = /^\s*Route::(?:get|post|put|patch|delete|any)\s*\(\s*['"]\/?[^'"]+['"]\s*,\s*\[\s*([A-Za-z_]\w*)::class\s*,\s*['"]([A-Za-z_]\w*)['"]\s*\]\s*\)\s*(?:->middleware\(\s*['"]guest['"]\s*\))?\s*;\s*$/.exec(raw);
+  if (!match || match[2] !== destination.name) return { status: "unknown", reason: "Laravel 路由处理函数或中间件链无法直接确认" };
+  const imports = source.lines.flatMap((line) => {
+    const parsed = /^\s*use\s+([\\\w]+)\s*;/.exec(line);
+    return parsed ? [parsed[1]!] : [];
+  });
+  const qualified = imports.find((item) => item.endsWith(`\\${match[1]}`));
+  if (!qualified) return { status: "unknown", reason: "路由未显式导入目标控制器" };
+  if (path.resolve(projectRoot, qualified.replace(/^App\\/, "app/").replaceAll("\\", "/") + ".php") !==
+      path.resolve(projectRoot, to.file)) return { status: "unknown", reason: "控制器导入路径与目标文件不一致" };
+  const received = destination.params[0];
+  if (!received || carrier.trim() !== received) return { status: "unknown", reason: "路由传递值未对应控制器请求参数" };
+  if (phpHasUnresolvedMiddleware(source, from.line - 1)) {
+    return { status: "unknown", reason: "路由附近存在未核实的中间件或认证条件" };
+  }
+  return { status: "supported", reason: `Laravel 路由引用 ${match[1]}::${destination.name}；认证与请求数据仍需分别核验`, received };
+}
+
 /** Only a direct call with a parameter carried into the callee body is supported. */
 export function verifyDirectCallHop(projectRoot: string, from: PathPoint, to: PathPoint, carrier: string): HopVerification {
   const source = readSource(projectRoot, from);
@@ -284,6 +324,8 @@ export function verifyDirectCallHop(projectRoot: string, from: PathPoint, to: Pa
   }
   const destination = definitionAt(target, to.line - 1);
   if (!destination) return { status: "unknown", reason: "下一跳不是可识别的函数定义" };
+  const laravel = verifyLaravelRouteRegistration(projectRoot, from, to, source, destination, carrier);
+  if (laravel) return laravel;
   const route = verifyRouteRegistration(projectRoot, from, to, source, target, destination, carrier);
   if (route) return route;
   const origin = enclosingDefinition(source, from.line - 1);

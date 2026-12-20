@@ -1838,7 +1838,7 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
   const text = typeof o.text === "string" ? o.text.trim() : "";
   if (!/^G-\d+$/.test(id) || text === "") return null;
   const state =
-    o.state === "met" || o.state === "abandoned" || o.state === "blocked" ? o.state : "open";
+    o.state === "met" || o.state === "abandoned" || o.state === "blocked" || o.state === "inconclusive" ? o.state : "open";
   const count = typeof o.count === "number" && Number.isFinite(o.count) ? Math.max(1, Math.floor(o.count)) : 1;
   const metBy = Array.isArray(o.metBy)
     ? (o.metBy as unknown[]).filter((x): x is string => typeof x === "string" && !!x)
@@ -1861,6 +1861,7 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
     ...(typeof o.blockedReason === "string" && o.blockedReason ? { blockedReason: o.blockedReason } : {}),
     ...(typeof o.metAt === "string" && o.metAt ? { metAt: o.metAt } : {}),
     ...(typeof o.abandonedReason === "string" && o.abandonedReason ? { abandonedReason: o.abandonedReason } : {}),
+    ...(typeof o.inconclusiveReason === "string" && o.inconclusiveReason ? { inconclusiveReason: o.inconclusiveReason } : {}),
   };
 }
 
@@ -1977,6 +1978,9 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
     stallRounds: num(o.stallRounds),
     ...(typeof o.silentStreak === "number" && Number.isFinite(o.silentStreak) && o.silentStreak > 0
       ? { silentStreak: Math.max(0, Math.floor(o.silentStreak)) }
+      : {}),
+    ...(typeof o.researchIdleRounds === "number" && Number.isFinite(o.researchIdleRounds) && o.researchIdleRounds > 0
+      ? { researchIdleRounds: Math.max(0, Math.floor(o.researchIdleRounds)) }
       : {}),
     // A loop written before these fields existed has no banked pause time and is
     // not mid-pause, which is exactly what these defaults say.

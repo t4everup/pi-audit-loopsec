@@ -104,3 +104,35 @@ test("route registration verifier resolves a handler but leaves middleware gated
   assert.equal(verifyDirectCallHop(root, { file: "routes.ts", line: 2 }, { file: "handler.ts", line: 1 }, "req").status,
     "unknown", "the middleware must be assessed before this entry path is accepted");
 });
+
+test("PHP Laravel route and local flow are checked, while middleware and unrelated controllers stay unknown", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-php-"));
+  fs.mkdirSync(path.join(root, "routes"));
+  fs.mkdirSync(path.join(root, "app/Http/Controllers"), { recursive: true });
+  const routes = path.join(root, "routes/web.php");
+  const controller = path.join(root, "app/Http/Controllers/SetupController.php");
+  fs.writeFileSync(routes, `<?php\nuse App\\Http\\Controllers\\SetupController;\nRoute::post('/setup', [SetupController::class, 'doSetup']);\n`);
+  fs.writeFileSync(controller, `<?php\nclass SetupController {\n public function doSetup($request) {\n  $cmd = $request;\n  proc_open($cmd, [], $pipes);\n }\n}\n`);
+  assert.equal(verifyStaticPublicEntry(root, { file: "routes/web.php", line: 3 }).status, "supported");
+  const routeHop = verifyDirectCallHop(root, { file: "routes/web.php", line: 3 },
+    { file: "app/Http/Controllers/SetupController.php", line: 3 }, "$request");
+  assert.equal(routeHop.status, "supported", routeHop.reason);
+  assert.equal(verifyLocalFlowHop(root, { file: "app/Http/Controllers/SetupController.php", line: 4 },
+    { file: "app/Http/Controllers/SetupController.php", line: 5 }, "$cmd").status, "supported");
+  assert.equal(verifyTerminalImpact(root, { file: "app/Http/Controllers/SetupController.php", line: 5 },
+    "rce-arbitrary", "$cmd").status, "supported");
+  fs.writeFileSync(routes, `<?php\nuse App\\Http\\Controllers\\SetupController;\nRoute::post('setup', [SetupController::class, 'doSetup'])->middleware('guest');\n`);
+  fs.writeFileSync(controller, `<?php\nclass SetupController {\n public function doSetup(StoreSetupRequest $request)\n {\n  $cmd = $request;\n  proc_open($cmd, [], $pipes);\n }\n}\n`);
+  assert.equal(verifyStaticPublicEntry(root, { file: "routes/web.php", line: 3 }).status, "supported");
+  assert.equal(verifyDirectCallHop(root, { file: "routes/web.php", line: 3 },
+    { file: "app/Http/Controllers/SetupController.php", line: 3 }, "$request").status, "supported");
+  assert.equal(verifyLocalFlowHop(root, { file: "app/Http/Controllers/SetupController.php", line: 5 },
+    { file: "app/Http/Controllers/SetupController.php", line: 6 }, "$cmd").status, "supported");
+  fs.writeFileSync(routes, `<?php\nuse App\\Http\\Controllers\\OtherController;\nRoute::post('/setup', [SetupController::class, 'doSetup']);\n`);
+  assert.equal(verifyDirectCallHop(root, { file: "routes/web.php", line: 3 },
+    { file: "app/Http/Controllers/SetupController.php", line: 3 }, "$request").status, "unknown");
+  fs.writeFileSync(routes, `<?php\nuse App\\Http\\Controllers\\SetupController;\nRoute::post('/setup', [SetupController::class, 'doSetup'])->middleware('auth');\n`);
+  assert.equal(verifyStaticPublicEntry(root, { file: "routes/web.php", line: 3 }).status, "unknown");
+  assert.equal(verifyDirectCallHop(root, { file: "routes/web.php", line: 3 },
+    { file: "app/Http/Controllers/SetupController.php", line: 3 }, "$request").status, "unknown");
+});
