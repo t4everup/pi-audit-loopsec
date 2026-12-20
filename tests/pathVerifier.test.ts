@@ -14,6 +14,8 @@ test("same-function flow only accepts an uninterrupted assignment and terminal u
   const to = { file: "handler.js", line: 3 };
   assert.equal(verifyLocalFlowHop(root, from, to, "cmd").status, "supported");
   assert.equal(verifyTerminalImpact(root, to, "rce-arbitrary", "cmd").status, "supported");
+  assert.equal(verifyTerminalImpact(root, to, "file-read", "cmd").status, "unknown",
+    "an impact without a terminal rule cannot be silently certified");
   fs.writeFileSync(file, "function handler(input) {\n exec(input);\n}\n");
   assert.equal(verifyLocalFlowHop(root, { file: "handler.js", line: 1 }, { file: "handler.js", line: 2 }, "input").status, "supported");
   fs.writeFileSync(file, "function handler(input) {\n const cmd = input;\n if (authorized) return;\n exec(cmd);\n}\n");

@@ -3,15 +3,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { splitLines } from "./executor.js";
+import { languageForFile, type MaskMode, type VerifierFamily } from "./languageRegistry.js";
+import { adapterFor } from "./structuredAdapters.js";
 
 export interface PathPoint { file: string; line: number }
 export interface HopVerification { status: "supported" | "unknown"; reason: string; received?: string }
 
-type Language = "python" | "brace" | "php";
-interface SourceFile { lines: string[]; codeLines: string[]; language: Language }
+export interface SourceFile { lines: string[]; codeLines: string[]; language: VerifierFamily }
 interface Definition { name: string; params: string[]; headerEnd: number; body: string; startLine: number; endLine: number }
 
-const BRACE_EXT = new Set([".c", ".h", ".cc", ".cpp", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
 const IDENTIFIER = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
 const GUARD = /\b(?:if|switch|case|while|for|catch|try|authorize|authenticate|check_auth|requireAuth|verifyToken|hasRole|isAuthenticated)\b\s*(?:\(|:|\b)/i;
 
@@ -34,7 +34,7 @@ function phpHasUnresolvedMiddleware(source: SourceFile, through: number): boolea
 }
 
 /** Preserve positions and indentation while hiding comments and quoted text from syntax checks. */
-export function codeOnly(lines: string[], language: Language): string[] {
+export function codeOnly(lines: string[], language: MaskMode): string[] {
   let blockComment = false;
   let quote = "";
   let triple = false;
@@ -56,7 +56,7 @@ export function codeOnly(lines: string[], language: Language): string[] {
         } else { result += " "; index++; }
         continue;
       }
-      if (language !== "python" && pair === "/*") { blockComment = true; result += "  "; index += 2; continue; }
+      if (language !== "python" && language !== "none" && pair === "/*") { blockComment = true; result += "  "; index += 2; continue; }
       if ((language !== "python" && pair === "//") || (language !== "brace" && char === "#")) {
         result += " ".repeat(line.length - index); break;
       }
@@ -78,12 +78,11 @@ function readSource(projectRoot: string, point: PathPoint): SourceFile | undefin
     const absolute = fs.realpathSync(path.resolve(projectRoot, point.file));
     const relative = path.relative(root, absolute);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
-    const extension = path.extname(absolute).toLowerCase();
-    const language: Language | undefined = extension === ".py" ? "python" : extension === ".php" ? "php" : BRACE_EXT.has(extension) ? "brace" : undefined;
-    if (!language || fs.statSync(absolute).size > 2_000_000) return undefined;
+    const support = languageForFile(absolute);
+    if (!support || support.verifier === "none" || fs.statSync(absolute).size > 2_000_000) return undefined;
     const lines = splitLines(fs.readFileSync(absolute, "utf8"));
     if (!Number.isInteger(point.line) || point.line < 1 || point.line > lines.length) return undefined;
-    return { lines, codeLines: codeOnly(lines, language), language };
+    return { lines, codeLines: codeOnly(lines, support.mask), language: support.verifier };
   } catch { return undefined; }
 }
 
@@ -91,6 +90,8 @@ function readSource(projectRoot: string, point: PathPoint): SourceFile | undefin
 export function verifyStaticPublicEntry(projectRoot: string, point: PathPoint): HopVerification {
   const source = readSource(projectRoot, point);
   if (!source) return { status: "unknown", reason: "入口源码不可读或语言不支持" };
+  const adapter = adapterFor(source.language);
+  if (adapter) return adapter.entry(source, point);
   const index = point.line - 1;
   const route = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route)\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(/i;
   const line = source.codeLines[index]!;
@@ -144,7 +145,7 @@ function splitArguments(value: string): string[] {
   return result;
 }
 
-function parameterName(raw: string, language: Language): string | undefined {
+function parameterName(raw: string, language: VerifierFamily): string | undefined {
   const value = raw.trim();
   if (!value) return undefined;
   if (language === "python") return /^([A-Za-z_]\w*)/.exec(value.replace(/^\*+/, ""))?.[1];
@@ -322,6 +323,8 @@ export function verifyDirectCallHop(projectRoot: string, from: PathPoint, to: Pa
   if (!source || !target || source.language !== target.language) {
     return { status: "unknown", reason: "源码不可读、语言不支持或跨语言调用需要其他验证" };
   }
+  const adapter = adapterFor(source.language);
+  if (adapter) return adapter.call(projectRoot, source, target, from, to, carrier);
   const destination = definitionAt(target, to.line - 1);
   if (!destination) return { status: "unknown", reason: "下一跳不是可识别的函数定义" };
   const laravel = verifyLaravelRouteRegistration(projectRoot, from, to, source, destination, carrier);
@@ -367,6 +370,14 @@ export function verifyDirectCallHop(projectRoot: string, from: PathPoint, to: Pa
 
 /** A narrow same-function assignment/use check. It deliberately rejects intervening guards or rewrites. */
 export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: PathPoint, carrier: string): HopVerification {
+  const adapter = adapterFor(languageForFile(from.file)?.verifier ?? "none");
+  if (adapter) {
+    const source = readSource(projectRoot, from);
+    const target = readSource(projectRoot, to);
+    return source && target && source.language === target.language
+      ? adapter.flow(source, from, to, carrier)
+      : { status: "unknown", reason: "源码不可读或跨语言数据流需要其他验证" };
+  }
   if (from.file !== to.file || from.line >= to.line || !IDENTIFIER.test(carrier) || carrier.includes(".")) {
     return { status: "unknown", reason: "同函数数据流要求同文件、顺序行号和单一变量名" };
   }
@@ -396,6 +407,8 @@ export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: Pat
 /** Check known terminal capabilities against the actual callee body and received parameter. */
 export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impact: string, received: string): HopVerification {
   const source = readSource(projectRoot, point);
+  const adapter = source && adapterFor(source.language);
+  if (source && adapter) return adapter.terminal(source, point, impact, received);
   const definition = source && definitionAt(source, point.line - 1);
   const enclosing = source && (definition ?? enclosingDefinition(source, point.line - 1));
   if (!source || !enclosing || (definition && !definition.params.includes(received))) {
@@ -404,7 +417,7 @@ export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impa
   const rce = "(?:(?<![\\w.])(?:system|popen|exec|eval|spawn|execFile|shell_exec|passthru|proc_open|ProcessBuilder|runInNewContext)|(?:os\\.system|child_process\\.(?:exec|spawn|execFile)|subprocess\\.(?:run|Popen|call)|vm\\.runInNewContext))";
   const ssrf = "(?:fetch|http_get|urlopen|curl_exec|openConnection|requests\\.(?:get|post|request)|axios\\.(?:get|post|request)|http\\.(?:Get|Post)|client\\.Do)";
   const pattern = impact === "ssrf" ? ssrf : impact === "rce" || impact.startsWith("rce-") ? rce : undefined;
-  if (!pattern) return { status: "supported", reason: "该目标类型暂无终点 API 规则；保留逐跳源码核验" };
+  if (!pattern) return { status: "unknown", reason: `该目标类型尚无独立终点规则：${impact}` };
   const sink = new RegExp(`\\b${pattern}\\s*\\([^)]*${exactName(received)}[^)]*\\)`, "i");
   const body = definition?.body ?? source.codeLines[point.line - 1]!;
   if (!sink.test(body)) {

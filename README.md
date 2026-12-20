@@ -225,6 +225,33 @@ and incomplete source scope in the report. `abandon` means the objective is show
 
 For an objective such as `公网可达下，挖掘认证前/认证绕过 RCE 链子`, the RCE goal retains the public-entry requirement and accepts either a direct pre-auth path or a recorded bypass leading to the sink. A bypass finding alone cannot replace the RCE outcome. `公网可达下` is a **static audit premise** by default: source evidence must establish the route, authentication boundary and complete chain, but a live host and deployment baseline are not prerequisites. This does not claim that a real deployment is exploitable. Use `sec_goal exposureMode="verified"` or explicitly ask for a real deployment to require deployment and version evidence.
 
+### Language coverage
+
+The source scanner and path verifier use one language registry in `extensions/loop-sec/languageRegistry.ts`.
+It records which file types can produce **candidates** and which have independently checked entry,
+call, local-flow and terminal rules. A report lists the languages actually scanned and labels each
+as `limited hop checks` or `candidate scan only`. Candidate-only files keep the audit scope open;
+their matches cannot silently complete an entry-to-sink path.
+
+| Language | Current independently checked forms |
+|---|---|
+| Python | Decorated routes, narrow imports/calls and local flow |
+| PHP/Laravel | Simple route-to-controller references, functions and local flow |
+| JavaScript/TypeScript, C/C++ | Existing narrow direct calls, routes where recognized, and local flow |
+| Go | Direct `net/http` handler registration, same-package direct calls, local flow, and executed `exec.Command(...).Run/Start/Output/CombinedOutput` or `http.Get` |
+| Java | Controller mapping with explicit `@PermitAll`, typed direct calls, local flow, and fully qualified `java.lang.Runtime.exec` or connected `java.net.URL` I/O |
+| C# | Direct Minimal API routes with `AllowAnonymous`, same-file calls, local flow, and fully qualified `System.Diagnostics.Process.Start` or `System.Net.Http.HttpClient.GetAsync` |
+| Kotlin, Ruby, Rust, Scala, Vue | Candidate scanning; path hops remain unverified |
+
+These are deliberately bounded source checks, not full language parsers or framework-wide authorization
+models. For example, a Go `exec.Command` object without execution and a Java `URL.openConnection()`
+without I/O remain unverified. Built-in terminal API rules currently recognize narrow RCE and SSRF
+forms. Other impacts rely on the located path and cited evidence without an API-specific terminal
+verdict; the report does not claim such a check. Add a language by declaring its extensions and checks in the registry
+and implementing the `VerificationAdapter` interface in `structuredAdapters.ts`; the central path
+evaluator and report then use it without changing the goal contract. Unsupported constructs remain
+research leads, and `sec_goal inconclusive=...` closes a run honestly when the goal cannot be proven.
+
 ### The check is computed, not claimed
 
 There is no "prove the goal" tool. ARTEX has `prove_goal` and guards it fail-closed (a fact

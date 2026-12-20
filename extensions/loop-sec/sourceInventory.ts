@@ -7,6 +7,7 @@ import { walkProject, splitLines } from "./executor.js";
 import { loadSettings } from "./settings.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { codeOnly } from "./pathVerifier.js";
+import { languageForFile, type HopCapability } from "./languageRegistry.js";
 
 export interface SourceCandidate {
   kind: "entry" | "sink" | "bridge";
@@ -35,16 +36,13 @@ export interface SourceInventory {
   unreadableDirectories: string[];
   truncated: boolean;
   reason: string;
+  /** Per-language scan count and the checks independently available to the path verifier. */
+  languageCoverage: { language: string; files: number; checks: readonly HopCapability[] }[];
 }
 
-const SOURCE_EXTENSIONS = new Set([
-  ".c", ".cc", ".cpp", ".cs", ".go", ".h", ".java", ".js", ".jsx", ".kt", ".php",
-  ".py", ".rb", ".rs", ".scala", ".ts", ".tsx", ".vue", ".mjs", ".cjs", ".mts", ".cts",
-]);
-const MASK_EXTENSIONS = new Set([".c", ".cc", ".cpp", ".h", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
-const ENTRY = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route|resource)\s*\(|@\s*(?:GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping|app\.(?:get|post|put|patch|delete|route)|router\.(?:get|post|put|patch|delete))\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(|#\[Route\s*\(/i;
-const RCE = /(?<![\w.])(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|os\.system|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|vm\.runInNewContext)\s*\(/i;
-const SSRF = /\b(?:fetch|urlopen|requests\.(?:get|post|request)|axios\.(?:get|post|request)|http\.(?:Get|Post|NewRequest)|client\.Do|curl_exec|openConnection)\s*\(/i;
+const ENTRY = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route|resource)\s*\(|\bapp\s*\.\s*Map(?:Get|Post|Put|Patch|Delete)\s*\(|@\s*(?:GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping|app\.(?:get|post|put|patch|delete|route)|router\.(?:get|post|put|patch|delete))\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(|#\[Route\s*\(/i;
+const RCE = /(?<![\w.])(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|os\.system|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|Process\.Start|vm\.runInNewContext)\s*\(/i;
+const SSRF = /\b(?:fetch|urlopen|requests\.(?:get|post|request)|axios\.(?:get|post|request)|http\.(?:Get|Post|NewRequest)|client\.Do|HttpClient\(\)\.GetAsync|curl_exec|openConnection)\s*\(/i;
 const FILE_READ = /\b(?:readFileSync|readFile|FileInputStream|fopen|open|Files\.read\w*)\s*\(/i;
 const FILE_WRITE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|fopen|open|Files\.write\w*|os\.WriteFile)\s*\(/i;
 const FILE_WRITE_BRIDGE = /\b(?:writeFileSync|writeFile|createWriteStream|FileOutputStream|Files\.write\w*|os\.WriteFile)\s*\(/i;
@@ -122,14 +120,16 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   const unsupportedSamples: string[] = [];
   let excludedFiles = 0;
   const excludedSamples: string[] = [];
-  const skippedOversized = walked.skippedOversized.filter((file) => SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase()));
+  const skippedOversized = walked.skippedOversized.filter((file) => languageForFile(file) !== undefined);
+  const languageCounts = new Map<string, { files: number; checks: readonly HopCapability[] }>();
   if (skippedOversized.length > 0 || walked.unreadableDirectories.length > 0) {
     truncated = true;
     if (!reason) reason = `${skippedOversized.length} oversized source files; ${walked.unreadableDirectories.length} unreadable directories`;
   }
   for (const absolute of walked.files) {
     const relative = path.relative(path.resolve(projectRoot), absolute).split(path.sep).join("/");
-    if (!SOURCE_EXTENSIONS.has(path.extname(relative).toLowerCase())) {
+    const support = languageForFile(relative);
+    if (!support) {
       unsupportedFiles++;
       if (unsupportedSamples.length < 12) unsupportedSamples.push(relative);
       continue;
@@ -144,11 +144,11 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
     try { content = fs.readFileSync(absolute, "utf8"); } catch { truncated = true; reason = `could not read ${relative}`; continue; }
     if (content.includes("\0")) continue;
     scannedFiles++;
+    const tally = languageCounts.get(support.id) ?? { files: 0, checks: support.checks };
+    tally.files++;
+    languageCounts.set(support.id, tally);
     const rawLines = splitLines(content);
-    const extension = path.extname(relative).toLowerCase();
-    const codeLines = extension === ".py" ? codeOnly(rawLines, "python") :
-      extension === ".php" ? codeOnly(rawLines, "php") :
-        MASK_EXTENSIONS.has(extension) ? codeOnly(rawLines, "brace") : rawLines;
+    const codeLines = support.mask === "none" ? rawLines : codeOnly(rawLines, support.mask);
     for (const [index, line] of rawLines.entries()) {
       if (scannedLines >= settings.maxLinesScanned) {
         truncated = true;
@@ -185,6 +185,8 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   candidates.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) ||
     a.file.localeCompare(b.file) || a.line - b.line || (a.capability ?? "").localeCompare(b.capability ?? ""));
   return { candidates, scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
+    languageCoverage: [...languageCounts].sort(([left], [right]) => left.localeCompare(right))
+      .map(([language, tally]) => ({ language, files: tally.files, checks: tally.checks })),
     excludedFiles, excludedSamples,
     excludedDirectories: walked.excludedDirectories.length,
     excludedDirectorySamples: walked.excludedDirectories.slice(0, 12), skippedOversized,

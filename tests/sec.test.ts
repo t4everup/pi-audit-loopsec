@@ -6668,6 +6668,19 @@ test("PHP candidate scan ignores translation strings and comments but keeps real
   assert.equal(scan.candidates.filter((item) => item.kind === "entry" && item.file === "routes/web.php").length, 1);
 });
 
+test("goal report and readiness expose candidate-only languages instead of claiming full verification", () => {
+  const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "Worker.kt"), "class Worker { fun run(input: String) {} }\n");
+  fs.writeFileSync(path.join(cwd, "worker.go"), "package main\nfunc work(input string) {}\n");
+  goalRun(cwd);
+  recordGoal(cwd, { text: "核对公开入口到危险操作的完整链", impact: "rce-arbitrary", publicReach: true });
+  const snapshot = loadSec(cwd).snapshot;
+  assert.match(goalAuditReadiness(snapshot, cwd).gaps.join(" "), /语言逐跳核验未覆盖：kotlin 1 文件/);
+  const report = renderSecReport(snapshot, snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /语言核验覆盖：.*kotlin 1 文件（仅候选扫描）/);
+  assert.match(report, /go 1 文件（有限逐跳核验）/);
+});
+
 
 // =================================================================
 // THE CLASS LEDGER — a place is not handled because one of its angles was

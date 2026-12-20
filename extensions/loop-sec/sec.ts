@@ -1423,7 +1423,10 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
       if (index === f.path!.length - 2) terminalReceived = verified?.received;
     }
   }
-  if (projectRoot && terminalReceived && f.impact) {
+  // A terminal API rule exists only for these impacts. Other outcomes still rely on
+  // the located, independently checked path; do not invent an API verdict for them.
+  if (projectRoot && terminalReceived && f.impact &&
+      (f.impact === "ssrf" || f.impact === "rce" || f.impact.startsWith("rce-"))) {
     const last = f.path!.at(-1)!;
     const terminal = verifyTerminalImpact(projectRoot, { file: last.file!, line: last.line! }, f.impact, terminalReceived);
     if (terminal.status !== "supported") gaps.push(`终点能力未证实：${terminal.reason}`);
@@ -2219,6 +2222,8 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
     const inventory = goalSourceInventory(snapshot, projectRoot);
     if (inventory.scannedFiles === 0) gaps.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
     if (inventory.truncated) gaps.push(`源码候选点扫描未完成：${inventory.reason || "达到扫描预算"}`);
+    const withoutVerifier = inventory.languageCoverage.filter((item) => item.checks.length === 0);
+    if (withoutVerifier.length > 0) gaps.push(`语言逐跳核验未覆盖：${withoutVerifier.map((item) => `${item.language} ${item.files} 文件`).join("、")}`);
     if (inventory.pending.length > 0) {
       const examples = inventory.pending.slice(0, 4).map((item) =>
         `${item.kind}${item.capability ? `(${item.capability})` : ""} ${item.file}:${item.line}`).join("、");
@@ -2863,6 +2868,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
         }
       }
       lines.push(`  扫描范围：源码文件 ${source.scannedFiles}、代码行 ${source.scannedLines}；非支持格式 ${source.unsupportedFiles}、排除的文件 ${source.excludedFiles}、排除的目录 ${source.excludedDirectories}、过大源码文件 ${source.skippedOversized.length}、不可读目录 ${source.unreadableDirectories.length}。`);
+      if (source.languageCoverage.length > 0) lines.push(`  语言核验覆盖：${source.languageCoverage.map((item) => `${item.language} ${item.files} 文件（${item.checks.length ? "有限逐跳核验" : "仅候选扫描"}）`).join("、")}。`);
       if (source.unsupportedSamples.length > 0) lines.push(`  非支持格式样例：${source.unsupportedSamples.slice(0, 4).join("、")}。`);
       if (source.excludedSamples.length > 0 || source.excludedDirectorySamples.length > 0) {
         lines.push(`  排除路径样例：${[...source.excludedSamples, ...source.excludedDirectorySamples].slice(0, 4).join("、")}。`);
@@ -6168,6 +6174,9 @@ export function renderSecReport(
         lines.push(lang === "zh"
           ? `扫描记录：${source.scannedFiles} 个源码文件、${source.scannedLines} 行；非支持格式 ${source.unsupportedFiles} 个文件、排除 ${source.excludedFiles} 个文件和 ${source.excludedDirectories} 个目录、过大源码文件 ${source.skippedOversized.length} 个、不可读目录 ${source.unreadableDirectories.length} 个。`
           : `Scan manifest: ${source.scannedFiles} source files, ${source.scannedLines} lines; ${source.unsupportedFiles} unsupported files, ${source.excludedFiles} excluded files, ${source.excludedDirectories} excluded directories, ${source.skippedOversized.length} oversized source files, ${source.unreadableDirectories.length} unreadable directories.`);
+        if (source.languageCoverage.length > 0) lines.push(lang === "zh"
+          ? `语言核验覆盖：${source.languageCoverage.map((item) => `${item.language} ${item.files} 文件（${item.checks.length ? "有限逐跳核验" : "仅候选扫描"}）`).join("、")}。`
+          : `Language verification: ${source.languageCoverage.map((item) => `${item.language} ${item.files} files (${item.checks.length ? "limited hop checks" : "candidate scan only"})`).join(", ")}.`);
         if (source.exploratory.length > 0) lines.push(lang === "zh"
           ? `探索性跨类别线索 ${source.exploratory.length} 个；未作为必须逐点结案的源码候选点。`
           : `${source.exploratory.length} exploratory cross-category leads were not counted as mandatory source candidates.`);
