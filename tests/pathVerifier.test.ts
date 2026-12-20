@@ -4,7 +4,32 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { verifyDirectCallHop } from "../extensions/loop-sec/pathVerifier.ts";
+import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
+
+test("same-function flow only accepts an uninterrupted assignment and terminal use", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-flow-"));
+  const file = path.join(root, "handler.js");
+  fs.writeFileSync(file, "function handler(input) {\n const cmd = input;\n exec(cmd);\n}\n");
+  const from = { file: "handler.js", line: 2 };
+  const to = { file: "handler.js", line: 3 };
+  assert.equal(verifyLocalFlowHop(root, from, to, "cmd").status, "supported");
+  assert.equal(verifyTerminalImpact(root, to, "rce-arbitrary", "cmd").status, "supported");
+  fs.writeFileSync(file, "function handler(input) {\n exec(input);\n}\n");
+  assert.equal(verifyLocalFlowHop(root, { file: "handler.js", line: 1 }, { file: "handler.js", line: 2 }, "input").status, "supported");
+  fs.writeFileSync(file, "function handler(input) {\n const cmd = input;\n if (authorized) return;\n exec(cmd);\n}\n");
+  assert.equal(verifyLocalFlowHop(root, from, { file: "handler.js", line: 4 }, "cmd").status, "unknown");
+  fs.writeFileSync(file, "function handler(input) {\n let cmd = input;\n cmd = fixed;\n exec(cmd);\n}\n");
+  assert.equal(verifyLocalFlowHop(root, from, { file: "handler.js", line: 4 }, "cmd").status, "unknown");
+});
+
+test("static public entry must be anchored in a route registration", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-route-"));
+  fs.writeFileSync(path.join(root, "routes.ts"), "router.get('/x', async (req) => {\n const path = req.path;\n handle(path);\n});\nfunction unrelated(req) { handle(req.path); }\n");
+  assert.equal(verifyStaticPublicEntry(root, { file: "routes.ts", line: 3 }).status, "supported");
+  assert.equal(verifyStaticPublicEntry(root, { file: "routes.ts", line: 5 }).status, "unknown");
+  fs.writeFileSync(path.join(root, "routes.py"), "@app.route('/x')\ndef route(value):\n    handle(value)\n");
+  assert.equal(verifyStaticPublicEntry(root, { file: "routes.py", line: 3 }).status, "supported");
+});
 
 test("direct call verifier distinguishes a data handoff from two unrelated code locations", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-hop-"));

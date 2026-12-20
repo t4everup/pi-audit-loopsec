@@ -81,6 +81,39 @@ function readSource(projectRoot: string, point: PathPoint): SourceFile | undefin
   } catch { return undefined; }
 }
 
+/** Public-exposure premises still need a source route, even when no live host is supplied. */
+export function verifyStaticPublicEntry(projectRoot: string, point: PathPoint): HopVerification {
+  const source = readSource(projectRoot, point);
+  if (!source) return { status: "unknown", reason: "入口源码不可读或语言不支持" };
+  const index = point.line - 1;
+  const route = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route)\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(/i;
+  const line = source.codeLines[index]!;
+  if (route.test(line)) return { status: "supported", reason: "入口位于路由注册语句" };
+  if (source.language === "python") {
+    const preceding = source.codeLines.slice(Math.max(0, index - 3), index + 1).join("\n");
+    if (/@\s*(?:app|router|blueprint)\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/i.test(preceding) &&
+        enclosingDefinition(source, index)) return { status: "supported", reason: "入口位于路由装饰器处理函数" };
+    return { status: "unknown", reason: "未找到与入口处理函数相连的路由装饰器或注册语句" };
+  }
+  const nextApi = /(?:^|\/)pages\/api\//.test(point.file) && source.codeLines.some((item) => /\bexport\s+default\b/.test(item));
+  if (nextApi) return { status: "supported", reason: "Next API 路由文件导出处理函数" };
+  for (let cursor = index - 1; cursor >= Math.max(0, index - 40); cursor--) {
+    const candidate = source.codeLines[cursor]!;
+    if (!route.test(candidate) || !/\{/.test(candidate)) continue;
+    let depth = 0;
+    for (let lineIndex = cursor; lineIndex <= index; lineIndex++) {
+      const code = source.codeLines[lineIndex]!;
+      for (const char of code) {
+        if (char === "{") depth++;
+        else if (char === "}") depth--;
+      }
+      if (depth <= 0 && lineIndex < index) break;
+    }
+    if (depth > 0) return { status: "supported", reason: "入口位于路由注册的内联处理函数" };
+  }
+  return { status: "unknown", reason: "入口附近未找到包裹该语句的路由注册" };
+}
+
 function splitArguments(value: string): string[] {
   const result: string[] = [];
   let depth = 0;
@@ -290,11 +323,40 @@ export function verifyDirectCallHop(projectRoot: string, from: PathPoint, to: Pa
   return { status: "supported", reason: `直接调用 ${destination.name}，${exactCarrier} 传入参数 ${received} 并在接收方使用`, received };
 }
 
+/** A narrow same-function assignment/use check. It deliberately rejects intervening guards or rewrites. */
+export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: PathPoint, carrier: string): HopVerification {
+  if (from.file !== to.file || from.line >= to.line || !IDENTIFIER.test(carrier) || carrier.includes(".")) {
+    return { status: "unknown", reason: "同函数数据流要求同文件、顺序行号和单一变量名" };
+  }
+  const source = readSource(projectRoot, from);
+  const target = readSource(projectRoot, to);
+  if (!source || !target) return { status: "unknown", reason: "源码不可读或语言不支持" };
+  const origin = enclosingDefinition(source, from.line - 1);
+  const destination = enclosingDefinition(source, to.line - 1);
+  if (!origin || !destination || origin.startLine !== destination.startLine) {
+    return { status: "unknown", reason: "两端不在同一个可识别函数体内" };
+  }
+  const name = exactName(carrier);
+  const assignment = new RegExp(`(?:^|[;\\s])(?:const|let|var)?\\s*${name}\\s*=(?!=)`);
+  const first = source.codeLines[from.line - 1]!;
+  const last = source.codeLines[to.line - 1]!;
+  const parameterOrigin = definitionAt(source, from.line - 1)?.params.includes(carrier) === true;
+  if ((!assignment.test(first) && !parameterOrigin) || !new RegExp(name).test(last)) {
+    return { status: "unknown", reason: "起点未接收或赋值给传递变量，或终点未使用同一变量" };
+  }
+  const between = source.codeLines.slice(from.line, to.line - 1).join("\n");
+  if (assignment.test(between) || GUARD.test(between)) {
+    return { status: "unknown", reason: "两端之间存在变量重写或未核实的分支守卫" };
+  }
+  return { status: "supported", reason: `同函数内 ${carrier} 从${parameterOrigin ? "参数" : "赋值点"}传到使用点`, received: carrier };
+}
+
 /** Check known terminal capabilities against the actual callee body and received parameter. */
 export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impact: string, received: string): HopVerification {
   const source = readSource(projectRoot, point);
   const definition = source && definitionAt(source, point.line - 1);
-  if (!definition || !definition.params.includes(received)) {
+  const enclosing = source && (definition ?? enclosingDefinition(source, point.line - 1));
+  if (!source || !enclosing || (definition && !definition.params.includes(received))) {
     return { status: "unknown", reason: "终点函数或接收参数不可识别" };
   }
   const rce = "(?:(?<![\\w.])(?:system|popen|exec|eval|spawn|execFile|shell_exec|passthru|proc_open|ProcessBuilder|runInNewContext)|(?:os\\.system|child_process\\.(?:exec|spawn|execFile)|subprocess\\.(?:run|Popen|call)|vm\\.runInNewContext))";
@@ -302,11 +364,14 @@ export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impa
   const pattern = impact === "ssrf" ? ssrf : impact === "rce" || impact.startsWith("rce-") ? rce : undefined;
   if (!pattern) return { status: "supported", reason: "该目标类型暂无终点 API 规则；保留逐跳源码核验" };
   const sink = new RegExp(`\\b${pattern}\\s*\\([^)]*${exactName(received)}[^)]*\\)`, "i");
-  if (!sink.test(definition.body)) {
+  const body = definition?.body ?? source.codeLines[point.line - 1]!;
+  if (!sink.test(body)) {
     return { status: "unknown", reason: `终点未显示 ${received} 进入 ${impact} 类操作` };
   }
-  const at = sink.exec(definition.body)!.index;
-  if (hasGuardBefore(definition.body, at) || hasConditionalSuffix(definition.body, at)) {
+  const at = sink.exec(body)!.index;
+  const prefix = definition?.body ?? source.codeLines.slice(enclosing.startLine, point.line - 1).join("\n");
+  if (hasGuardBefore(prefix, definition ? at : prefix.length) ||
+      (!definition && hasGuardBefore(body, at)) || hasConditionalSuffix(body, at)) {
     return { status: "unknown", reason: "目标操作前存在未核实的分支或认证守卫" };
   }
   return { status: "supported", reason: `${received} 进入 ${impact} 类操作` };

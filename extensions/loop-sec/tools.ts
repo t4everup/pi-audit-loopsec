@@ -95,7 +95,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "`preAuth` is tri-state: true (reachable without authentication), false (needs one), or omitted. Omitting it means NOT ASSESSED, which the report prints as such and does NOT count as pre-auth.",
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
         "Use sec_update to correct a finding you already recorded rather than recording a second one.",
-        "Give the CALL CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: status=supported, carrier as the exact caller-side argument expression, an explanation, and independent observation or component-finding IDs located at both ends. Source verification currently recognizes simple direct calls and two-argument JS/TS route registrations; unresolved or guarded hops remain leads.",
+        "Give the CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: kind=call|flow|storage|trigger, status=supported, an exact carrier, an explanation, and independent observation or component-finding IDs located at both ends. Source verification recognizes direct calls, simple JS/TS route registrations and narrow same-function flows. Storage and later-event hops need separate proof and remain leads until then.",
         "ASK THE COMBINATION QUESTION EVERY TIME: does what you just found, together with something ALREADY recorded, reach somewhere neither reaches alone? If so, record the chain as its own finding with chainOf=[...] — it is usually the heaviest finding the run produces, and the report cannot state it unless you record it.",
       ],
       parameters: Type.Object({
@@ -131,6 +131,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
               file: Type.Optional(Type.String({ description: "Project-relative path, when the step is a code location." })),
               line: Type.Optional(Type.Number({ description: "1-based line, with `file`." })),
               toNext: Type.Optional(Type.Object({
+                kind: Type.Optional(Type.Union([Type.Literal("call"), Type.Literal("flow"), Type.Literal("storage"), Type.Literal("trigger")], { description: "call: direct function call; flow: same-function assignment/use; storage: data written then read; trigger: a later request or event. Omit only for legacy direct calls." })),
                 status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
                 carrier: Type.String({ description: "The exact caller-side argument expression for a direct call (e.g. input or request.url), or the handler request parameter for a direct JS/TS route registration. Prose labels cannot be source-verified." }),
                 evidenceIds: Type.Array(Type.String(), { description: "Observation or earlier finding IDs anchored at both ends of this transition." }),
@@ -139,7 +140,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
             }),
             {
               description:
-                "The CALL CHAIN, one step per hop, from entrypoint to result. /goalsec requires each adjacent transition to cite independent evidence IDs anchored at both ends and pass source-based call/parameter checks; use sec_observe to record those facts. A path with only locations or an unrecognized transition remains a lead.",
+                "The CHAIN, one step per hop, from entrypoint to result. Each transition needs independent evidence IDs at both ends. Direct calls and simple same-function flows can be source-checked; storage or later-event edges remain unverified without producer, persisted artifact, consumer and trigger proof.",
             },
           ),
         ),
@@ -540,6 +541,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         path: Type.Optional(Type.Array(Type.Object({
           detail: Type.String(), file: Type.Optional(Type.String()), line: Type.Optional(Type.Number()),
           toNext: Type.Optional(Type.Object({
+            kind: Type.Optional(Type.Union([Type.Literal("call"), Type.Literal("flow"), Type.Literal("storage"), Type.Literal("trigger")])),
             status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
             carrier: Type.String({ description: "Exact caller-side argument expression, or request parameter for a simple JS/TS route registration." }),
             evidenceIds: Type.Array(Type.String()), note: Type.String(),
@@ -952,7 +954,7 @@ pi.registerTool(
     promptGuidelines: [
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
       "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
-      "For /goalsec, maintain `coverage` for entry/auth/flow/sink, plus deployment and baseline when public reachability matters. For an irrelevant auth boundary, record it as excluded with evidence. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
+      "For /goalsec, maintain `coverage` for entry/auth/flow/sink; deployment and baseline are required only for exposureMode=verified. For a static public premise, establish source route registration instead of asking for a live host. For an irrelevant auth boundary, record it as excluded with evidence. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
       "Maintain `threads` as candidate chains: evidence IDs, missing hops, next step, and a closure or parking reason. Set `activeThread` to the open line you are pursuing.",
       "STAYING ON A LINE: keep `direction` unchanged and update `next`/`open`. An attempt that came back inconclusive refutes ONE hypothesis, not the line.",
       "LEAVING A LINE: change `direction` AND pass `closedThread` saying why it is finished. Only three things finish a line — it holds, it is refuted at the last hop, or it needs something only the operator can give.",
@@ -1118,6 +1120,7 @@ pi.registerTool(
             Type.Boolean({ description: "Must the finding be reachable without authentication? Omit to accept either." }),
           ),
           publicReach: Type.Optional(Type.Boolean({ description: "Require a located, externally reachable entry. The objective also supplies this automatically when it says 公网可达." })),
+          exposureMode: Type.Optional(Type.Union([Type.Literal("assumed"), Type.Literal("verified")], { description: "assumed: audit a public-exposure premise from source without requiring a live host; verified: require deployment and version evidence. Defaults to assumed unless the objective explicitly asks for a real deployment." })),
           authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass"), Type.Literal("either")], { description: "Direct unauthenticated path, bypass chain, or either. Inferred from the operator objective when stated." })),
           via: Type.Optional(Type.Array(Type.String(), { description: "Intermediate finding impact slugs that must be linked in the same combined finding via chainOf and a located path, e.g. [\"ssrf\"] for SSRF to RCE." })),
           count: Type.Optional(Type.Number({ description: "How many findings must match. Default 1." })),
@@ -1131,7 +1134,7 @@ pi.registerTool(
           block: Type.Optional(
             Type.String({
               description:
-                "The goal id to BLOCK, e.g. G-0001 — it cannot advance without something only the operator can provide (a live instance, a credential, a decision). Not a failure: the run pauses and names what is needed, and resume unblocks it.",
+                "The goal id to BLOCK only after actionable source work is exhausted and an operator-owned input is essential. A static public-exposure premise does not require a live host; park a gated path as a research thread while other source work remains.",
             }),
           ),
           reason: Type.Optional(
@@ -1180,6 +1183,7 @@ pi.registerTool(
             impact: params.impact ?? "",
             ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
             ...(typeof params.publicReach === "boolean" ? { publicReach: params.publicReach } : {}),
+            ...(params.exposureMode ? { exposureMode: params.exposureMode } : {}),
             ...(params.authPath ? { authPath: params.authPath } : {}),
             ...(params.via ? { via: params.via } : {}),
             ...(typeof params.count === "number" ? { count: params.count } : {}),
@@ -1196,7 +1200,7 @@ pi.registerTool(
               `Declared ${g.id}: ${g.text}`,
               `  达成条件：impact=${g.impact}` +
                 (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
-                (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
+                (g.publicReach ? (g.exposureMode === "verified" ? "、公网入口逐跳路径及部署/版本证据" : "、静态公网前提下的入口逐跳路径") : "") +
                 (g.authPath ? `、认证路径=${g.authPath}` : "") +
                 (g.via?.length ? `、经由=${g.via.join(",")}` : "") +
                 "、无 assumptions、无 blockers" +

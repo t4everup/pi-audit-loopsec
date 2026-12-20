@@ -1219,6 +1219,8 @@ export interface SecGoal {
   preAuth?: boolean;
   /** The objective requires an externally reachable entry, supported by a located path. */
   publicReach?: boolean;
+  /** Whether public exposure is a source-audit premise or must be confirmed on a live deployment. */
+  exposureMode?: "assumed" | "verified";
   /** How an unauthenticated attacker reaches the result. */
   authPath?: "direct" | "bypass" | "either";
   /** Required intermediate finding impacts in a connected chain, e.g. SSRF before RCE. */
@@ -2248,6 +2250,8 @@ export interface SecFindingStep {
   line?: number;
   /** Evidence that this step's output is consumed by the following step. */
   toNext?: {
+    /** How control or data crosses this edge; omitted legacy edges are direct calls. */
+    kind?: "call" | "flow" | "storage" | "trigger";
     status: "supported" | "missing" | "refuted";
     carrier: string;
     evidenceIds: string[];

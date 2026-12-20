@@ -214,7 +214,7 @@ sec_goal text="认证前拿到管理员权限"                     impact="auth-
 sec_goal abandon=G-0002 reason="这个应用没有管理员角色，权限模型只有 user 一种"
 ```
 
-For an objective such as `公网可达下，挖掘认证前/认证绕过 RCE 链子`, the RCE goal retains the public-entry requirement and accepts either a direct pre-auth path or a recorded bypass leading to the sink. A bypass finding alone cannot replace the RCE outcome. Public reachability remains unknown until the finding supplies a located entry-to-sink path plus recorded deployment and version-baseline evidence.
+For an objective such as `公网可达下，挖掘认证前/认证绕过 RCE 链子`, the RCE goal retains the public-entry requirement and accepts either a direct pre-auth path or a recorded bypass leading to the sink. A bypass finding alone cannot replace the RCE outcome. `公网可达下` is a **static audit premise** by default: source evidence must establish the route, authentication boundary and complete chain, but a live host and deployment baseline are not prerequisites. This does not claim that a real deployment is exploitable. Use `sec_goal exposureMode="verified"` or explicitly ask for a real deployment to require deployment and version evidence.
 
 ### The check is computed, not claimed
 
@@ -226,7 +226,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
-| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact caller-side argument expression, and evidence IDs anchored at both ends; a source verifier must also confirm the call and parameter handoff |
+| independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and evidence IDs anchored at both ends; the source verifier checks direct calls and narrow same-function assignment/use flows. Storage and later-event edges remain unverified until independently established |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
@@ -239,20 +239,20 @@ It is **recomputed**, so withdrawing a finding un-settles its goal; only `abando
 because giving up is a decision the record cannot contradict. Goal acceptance checks source coordinates and
 transition evidence. Missing or refuted transitions leave the goal open; earlier records with only two located
 lines remain leads until updated. The source verifier currently recognizes simple direct calls in C-family,
-Python and JS/TS source, plus direct two-argument JS/TS route registrations. It checks a caller parameter,
+Python and JS/TS source, plus direct two-argument JS/TS route registrations and narrow same-function assignment/use flows. It checks a caller parameter,
 the call target and argument, the callee parameter's use, and known RCE/SSRF terminal operations. It masks
 comments and strings, checks cross-file imports or declarations, and leaves unproven guards unresolved.
-Callbacks, cross-service transitions, indirect calls, returned values and other forms remain unverified and
+Callbacks, storage-to-consumer transitions, later requests, cross-service transitions, indirect calls, returned values and other forms remain unverified and
 do not satisfy the goal automatically. Live goal evaluation requires the audited project root; without it the
-goal remains open. All goal scopes recheck cited project files and line numbers; public objectives
+goal remains open. All goal scopes recheck cited project files and line numbers; goals with `exposureMode="verified"`
 also check deployment and baseline references. This is an auditable evidence trail, not automatic proof that
 the described value really flows between functions.
 
-A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; irrelevant authentication boundaries may be excluded with evidence, and a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps.
+A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; irrelevant authentication boundaries may be excluded with evidence, and only a verified-exposure goal adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. A blocked goal does not pause the run while source candidates, open surfaces, threads or high-value leads remain.
 
 For goal runs, a bounded source scan independently lists likely entry registrations and sinks relevant to the declared impacts and required intermediate capabilities. It recognizes common route and sink forms in several languages and records how many source files and lines it scanned, plus unsupported files, excluded paths, oversized source files, and unreadable directories. A file or line budget hit, oversized source file, or unreadable directory prevents automatic scope completion. The brief shows each pending candidate's coordinate and matching line. A candidate closes only after `sec_observe` records its exact `file`, `line`, `candidateKind=entry|sink`, `candidateDisposition=reachable|guarded|irrelevant`, and a reason in `text`; `unknown` remains open. `guarded` and `irrelevant` additionally require `candidateBasis` pointing to the decisive guard, configuration, or scope line. The candidate file and every cited basis file are fingerprinted; any change reopens review, including changes around the original line. A generic observation, surface, or finding at the same line no longer closes it.
 
-These matches are review prompts, not vulnerability findings. The scan excludes tests, fixtures, examples and shipped code-fix snippets, and counts the excluded paths in its scope report. It can still miss unfamiliar frameworks, generated routes, other languages, configuration-driven entrypoints, indirect calls, and deployment differences. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
+These matches are review prompts, not vulnerability findings. The scan excludes tests, fixtures, examples and shipped code-fix snippets, and counts the excluded paths in its scope report. Browser request calls are not treated as server-side SSRF candidates; migration SQL calls are not considered RCE bridge obligations. Distant capability-graph ancestors and requests in likely browser code remain optional exploratory leads rather than mandatory per-line review. It can still miss unfamiliar frameworks, generated routes, other languages, configuration-driven entrypoints, indirect calls, and deployment differences. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
 
 For RCE and other goals, a bounded capability graph also proposes intermediate review candidates such as SSRF, file write, authentication bypass, deserialization and template interpretation. Each possible conversion states the condition that must be checked; it never proves an edge or satisfies a goal by itself. Pending bridge candidates carry their capability slug and appear in the goal brief with priority based on distance to the target and already recorded findings. A pinned, source-only comparison against Juice Shop and Express is in [`benchmarks/README.md`](benchmarks/README.md); it records labeled misses, candidate noise, unrelated-chain checks and scan time separately from full model audit time.
 

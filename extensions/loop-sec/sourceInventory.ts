@@ -17,6 +17,8 @@ export interface SourceCandidate {
   capability?: string;
   priority?: number;
   relation?: string;
+  /** Exploratory graph ancestors are leads, not mandatory scope obligations. */
+  mandatory?: boolean;
 }
 
 export interface SourceInventory {
@@ -95,7 +97,9 @@ export function sourceFileFingerprint(projectRoot: string, file: string): string
 export function sourceCandidateInventory(projectRoot: string, impacts: readonly string[], observed: readonly string[] = []): SourceInventory {
   const settings = loadSettings(projectRoot).settings;
   const walked = walkProject(projectRoot, undefined, settings);
+  const hasServerTree = walked.files.some((file) => path.relative(path.resolve(projectRoot), file).split(path.sep)[0] === "server");
   const targets = new Set(impacts.map((impact) => impact.toLowerCase()));
+  const known = new Set(observed.map((impact) => impact.toLowerCase()));
   const sinks: RegExp[] = [];
   if ([...targets].some((impact) => impact === "rce" || impact.startsWith("rce-") || impact === "fixed-command")) sinks.push(RCE);
   if (targets.has("ssrf")) sinks.push(SSRF);
@@ -154,18 +158,24 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       const signal = line.trim().slice(0, 120);
       const stamp = fingerprint(line);
       const code = codeLines[index]!;
+      const browserOnly = /^(?:public|static)\//i.test(relative);
+      const browserLikely = hasServerTree && /^src\/(?:components|pages(?!\/api(?:\/|$))|utils|hooks|contexts?)\//i.test(relative);
+      const migration = /(?:^|\/)(?:migration|migrations)\//i.test(relative);
       if (ENTRY.test(code) || (relative.endsWith(".py") && /\b(?:path|re_path|url)\s*\(/.test(code) &&
           /\b(?:path|re_path|url)\s*\(\s*["']\//.test(line)) ||
           (relative.endsWith(".rb") && /\b(?:get|post|put|delete)\s+["']\//.test(line) && code.trim() !== "")) {
         candidates.push({ kind: "entry", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 0 });
       }
-      if (sinks.some((pattern) => pattern.test(code))) {
+      if (!browserOnly && sinks.some((pattern) => pattern.test(code))) {
         candidates.push({ kind: "sink", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 1 });
       }
       for (const bridge of bridges) {
+        if ((browserOnly && bridge.capability === "ssrf") || (migration && bridge.capability === "sqli")) continue;
         if (!bridge.pattern.test(code)) continue;
         candidates.push({ kind: "bridge", file: relative, line: index + 1, signal, fingerprint: stamp,
           capability: bridge.capability, priority: 2 + bridge.priority,
+          mandatory: !(bridge.capability === "ssrf" && browserLikely) &&
+            (targets.has(bridge.capability) || known.has(bridge.capability)),
           relation: `${bridge.capability} → ${bridge.next}: ${bridge.requires}` });
       }
     }

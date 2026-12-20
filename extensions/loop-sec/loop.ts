@@ -147,6 +147,7 @@ import {
   allGoalsBlockedOrSettled,
   allGoalsSettled,
   goalAuditReadiness,
+  goalHasActionableSourceWork,
   goalDeclarationNeeded,
   blockedNeeds,
   goalStates,
@@ -2248,7 +2249,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   // advance, so the run stops and asks instead of burning rounds.
   if (Array.isArray(current.goals) && current.goals.length > 0) {
     const states = goalStates(snapshot, current.goals, projectRoot);
-    if (!allGoalsSettled(states) && allGoalsBlockedOrSettled(states)) {
+    if (!allGoalsSettled(states) && allGoalsBlockedOrSettled(states) && !goalHasActionableSourceWork(snapshot, projectRoot)) {
       const needs = blockedNeeds(states);
       const pausedReason =
         `有目标在等操作者，其余都已了结 —— 暂停而不是继续烧轮次。` +

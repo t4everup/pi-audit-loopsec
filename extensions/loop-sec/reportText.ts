@@ -412,7 +412,7 @@ const SEC_ZH: SecStrings = {
   verifyConfirmed: "已复现 —— 下面的命令真的运行过，结果符合跑之前声明的预期",
   verifyNotConfirmed: "**未复现** —— 跑过了，但结果**不符合**跑之前声明的预期：要么发现是错的，要么预期是错的",
   noFindings:
-    "**没有记录任何发现。** 这是合法结果——一轮为了看起来有产出而编造发现，比空手而归更糟——但它**不是**项目干净的证据。见下面的「未读」。",
+    "**没有记录任何发现。** 这是合法结果，但它**不是**项目干净的证据。见下面未被发现引用的目录。",
   // No 「未读」 in a deep report, so the pointer to it would dangle. The honest version states the
   // limit WITHOUT pointing at a section that does not exist: one finding was the target.
   noFindingsDeep:
@@ -427,8 +427,8 @@ const SEC_ZH: SecStrings = {
   coverageNoGap:
     "每个够大的目录都至少有一条发现引用过它。这不等于查干净了，只等于没有整块空白。",
   coverageGapNote:
-    "> **一个目录里没有发现，不是「干净」，是「未读」。** 这些是侦察笔记没有覆盖到的部分，它们限制了这次运行到底看了项目的多少。",
-  coverageGapLine: (dir, files) => `- \`${dir}\` — ${files} 个文件，没有记录到任何东西`,
+    "> **目录没有发现引用，不等于未读或已审完。** 观察记录可能涉及这些文件；这里仅统计发现的引用。",
+  coverageGapLine: (dir, files) => `- \`${dir}\` — ${files} 个文件，未被发现引用`,
 
   surfaceTitle: "## 攻击面",
   questionTitle: "## 子问题",
@@ -484,8 +484,8 @@ const SEC_ZH: SecStrings = {
   findingsTitle: (n) => `## 发现（${n}）`,
   noneRecorded: "_没有记录。_",
 
-  notReadTitle: "## 未读",
-  notReadNote: "这些子树从未被任何发现引用过。它们不是干净的，是没人看过。",
+  notReadTitle: "## 未被发现引用的目录",
+  notReadNote: "这些子树未被发现引用；不能据此判断是否已读取或是否安全。",
 
   authPre: "**认证前可达**",
   authPost: "认证后",
@@ -624,7 +624,7 @@ const SEC_EN: SecStrings = {
   verifyConfirmed: "REPRODUCED — the command below was actually run and matched the expectation stated before it",
   verifyNotConfirmed: "**NOT REPRODUCED** — it was run and did NOT match the pre-stated expectation: either the finding is wrong or the expectation was",
   noFindings:
-    "**No findings were recorded.** That is a legitimate outcome — a run that invents findings to look productive is worse than one that comes back empty — but it is not evidence that the project is clean. See the unread list below.",
+    "**No findings were recorded.** This is a legitimate outcome, but it does not establish that the project is clean. See the directories not cited by findings below.",
   // No unread list in a deep report, so the pointer to it would dangle. The honest version states the
   // limit WITHOUT pointing at a section that does not exist.
   noFindingsDeep:
@@ -639,8 +639,8 @@ const SEC_EN: SecStrings = {
   coverageNoGap:
     "Every directory of any size is cited by at least one finding. That is not the same as having been cleared — it only means there is no whole block left blank.",
   coverageGapNote:
-    "> **A directory with no finding is not \"clean\", it is UNREAD.** These are the parts the recon note did not reach, and they bound how much of the project this run actually saw.",
-  coverageGapLine: (dir, files) => `- \`${dir}\` — ${files} file(s), nothing recorded from it`,
+    "> **No finding citation does not mean unread or reviewed.** Observations may cover these files; this count tracks findings only.",
+  coverageGapLine: (dir, files) => `- \`${dir}\` — ${files} file(s) not cited by a finding`,
 
   surfaceTitle: "## Attack surface",
   questionTitle: "## Sub-questions",
@@ -694,8 +694,8 @@ const SEC_EN: SecStrings = {
   findingsTitle: (n) => `## Findings (${n})`,
   noneRecorded: "_None recorded._",
 
-  notReadTitle: "## Not read",
-  notReadNote: "These subtrees were never cited by a finding. They are not clean; nobody looked.",
+  notReadTitle: "## Directories not cited by findings",
+  notReadNote: "These subtrees were not cited by findings. That does not show whether they were read or are safe.",
 
   authPre: "**reachable WITHOUT authentication**",
   authPost: "needs authentication",

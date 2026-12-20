@@ -95,6 +95,7 @@ import {
   goalStates,
   goalAuditReadiness,
   goalSourceInventory,
+  goalHasActionableSourceWork,
   goalDeclarationNeeded,
   objectiveRequirements,
   goalTally,
@@ -5901,6 +5902,13 @@ test("a goal stays open when two real evidenced locations have no call or data h
   assert.match(closestToGoal(disconnected, goal.value, cwd)!.gaps.join("; "), /源码关系未证实/);
   fs.writeFileSync(path.join(cwd, "entry.c"), "void run_cmd(char *); void route(char *input) { run_cmd(input); }\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  const connected = loadSec(cwd).snapshot.findings.find((item) => item.id === finding.value.id)!.path!;
+  assert.equal(updateFinding(cwd, finding.value.id, { path: [{ ...connected[0]!, toNext: {
+    ...connected[0]!.toNext!, kind: "storage" } }, connected[1]!] }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+    "a cross-request storage assertion needs independent producer and consumer proof");
+  assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /写入到读取/);
+  assert.equal(updateFinding(cwd, finding.value.id, { path: connected }).ok, true);
   fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { log(cmd); }\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
     "a matching impact label cannot replace a terminal execution operation");
@@ -6353,7 +6361,7 @@ test("a goal run gets a LONGER plateau than a sweep, because a goal is still ope
 // failure the operator never caused.
 
 test("a BLOCKED goal pauses the run when nothing else can advance, and names what is needed", () => {
-  const cwd = seeded();
+  const cwd = tmpProject();
   goalRun(cwd);
   tickLoop(cwd, loadSec(cwd).snapshot); // declaration
   recordGoal(cwd, { text: "验证分享链接在认证前可达", impact: "rce-arbitrary", preAuth: true });
@@ -6381,6 +6389,31 @@ test("a BLOCKED goal pauses the run when nothing else can advance, and names wha
   assert.equal(loadSec(cwd).snapshot.loop?.status, "paused");
 });
 
+test("a blocked goal does not pause a static audit with unresolved source work", () => {
+  const cwd = seeded();
+  goalRun(cwd, "公网可达下，查找认证前 RCE 链");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "找到一条认证前命令执行链", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  assert.equal(goal.value.exposureMode, "assumed");
+  const blocked = blockGoal(cwd, goal.value.id, "需要真实部署主机与版本才能确认线上入口是否可达");
+  assert.equal(blocked.ok, false, "source work must not be parked for a missing live host");
+  if (!blocked.ok) assert.match(blocked.errors.join("; "), /live host is not required/);
+  assert.equal(goalHasActionableSourceWork(loadSec(cwd).snapshot, cwd), true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+});
+
+test("an either-auth RCE objective does not turn every authentication guard into a mandatory sink", () => {
+  const cwd = seeded();
+  goalRun(cwd, "公网可达下，挖掘认证前或认证绕过 RCE 链");
+  const goal = recordGoal(cwd, { text: "找到一条认证前命令执行链", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  const inventory = goalSourceInventory(loadSec(cwd).snapshot, cwd);
+  assert.equal(inventory.pending.some((item) => item.kind === "sink" && /check_auth/.test(item.signal)), false);
+  assert.equal(inventory.exploratory.some((item) => item.capability === "auth-bypass"), true);
+});
+
 test("a blocked goal is NOT settled — the run must not complete on it", () => {
   const cwd = seeded();
   goalRun(cwd);
@@ -6393,7 +6426,7 @@ test("a blocked goal is NOT settled — the run must not complete on it", () => 
 });
 
 test("RESUME unblocks — the operator starting the run again IS the answer", () => {
-  const cwd = seeded();
+  const cwd = tmpProject();
   goalRun(cwd);
   tickLoop(cwd, loadSec(cwd).snapshot);
   recordGoal(cwd, { text: "验证分享链接在认证前可达", impact: "rce-arbitrary", preAuth: true });
@@ -8203,7 +8236,7 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   const cwd = seeded();
   const objective = "公网可达下，挖掘认证前/认证绕过 RCE 链子";
   assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective, goals: [] }).ok, true);
-  const goal = recordGoal(cwd, { text: "找到一条代码执行链", impact: "rce-arbitrary", preAuth: true });
+  const goal = recordGoal(cwd, { text: "找到一条代码执行链", impact: "rce-arbitrary", preAuth: true, exposureMode: "verified" });
   if (!goal.ok) return assert.fail(goal.errors.join("; "));
   assert.equal(goal.value.publicReach, true);
   assert.equal(goal.value.authPath, "either");
@@ -8266,6 +8299,56 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
 });
 
+test("public exposure as a static premise does not require a live host or deployment baseline", () => {
+  const cwd = seeded();
+  const objective = "公网可达下，挖掘认证前 RCE 链";
+  goalRun(cwd, objective);
+  const goal = recordGoal(cwd, { text: "找到一条认证前命令执行链", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  assert.equal(goal.value.exposureMode, "assumed");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from sink import sink\n@app.route('/run')\ndef route(value): sink(value)\n");
+  fs.writeFileSync(path.join(cwd, "sink.py"), "def sink(value): exec(value)\n");
+  const pathSteps = supportedGoalPath(cwd, [
+    { file: "routes.py", line: 3, detail: "request handler calls sink" },
+    { file: "sink.py", line: 1, detail: "sink executes input" },
+  ], "value");
+  const finding = recordFinding(cwd, {
+    title: "Located source path", category: "rce", file: "sink.py", line: 1,
+    impact: "rce-arbitrary", preAuth: true, publicReach: true, authPath: "direct", path: pathSteps,
+  });
+  assert.equal(finding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /deployment|baseline/);
+  const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /静态假设/);
+  assert.match(report, /不代表线上可利用/);
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from sink import sink\n# route not registered\ndef route(value): sink(value)\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+  assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /静态公网入口未证实/);
+});
+
+test("a public route, handler call and same-function flow can form a source-checked goal path", () => {
+  const cwd = seeded();
+  goalRun(cwd, "公网可达下，查找认证前 RCE 链");
+  const goal = recordGoal(cwd, { text: "找到一条认证前命令执行链", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  fs.writeFileSync(path.join(cwd, "routes.ts"), 'import { handler } from "./handler";\nrouter.get("/run", handler);\n');
+  fs.writeFileSync(path.join(cwd, "handler.ts"), "export function handler(req) {\n exec(req);\n}\n");
+  const steps = supportedGoalPath(cwd, [
+    { file: "routes.ts", line: 2, detail: "public route registration" },
+    { file: "handler.ts", line: 1, detail: "handler receives request" },
+    { file: "handler.ts", line: 2, detail: "handler reaches execution operation" },
+  ], "req");
+  steps[1]!.toNext!.kind = "flow";
+  const finding = recordFinding(cwd, { title: "Source-supported request to execution path", category: "rce",
+    file: "handler.ts", line: 2, impact: "rce-arbitrary", publicReach: true, preAuth: true,
+    authPath: "direct", path: steps });
+  assert.equal(finding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+});
+
 test("a matched goal keeps pursuing and combining queued leads before completion", () => {
   const cwd = seeded();
   goalRun(cwd, "认证前代码执行审计");
@@ -8317,7 +8400,7 @@ test("a bypass RCE chain needs a recorded pre-auth bypass and located entry-to-s
   assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
     kind: "sec", objective: "公网可达下，挖掘认证绕过 RCE", goals: [],
   }).ok, true);
-  const goal = recordGoal(cwd, { text: "找到认证绕过到代码执行链", impact: "rce-arbitrary" });
+  const goal = recordGoal(cwd, { text: "找到认证绕过到代码执行链", impact: "rce-arbitrary", exposureMode: "verified" });
   if (!goal.ok) return assert.fail(goal.errors.join("; "));
   const bypass = recordFinding(cwd, { title: "auth bypass", category: "auth-bypass", file: "auth.py", line: 4, impact: "auth-bypass", preAuth: true });
   const sink = recordFinding(cwd, { title: "restricted template consumer", category: "template-consumer", file: "executor.py", line: 9, impact: "other", preAuth: false });

@@ -55,7 +55,7 @@ import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, res
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
-import { verifyDirectCallHop, verifyTerminalImpact } from "./pathVerifier.js";
+import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "./pathVerifier.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import {
@@ -1413,10 +1413,14 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
     }
     if (!fromSeen || !toSeen || invalidEvidence) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少两端可定位的独立证据`);
     if (projectRoot && from.file && from.line && to.file && to.line) {
-      const verified = verifyDirectCallHop(projectRoot,
-        { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier);
-      if (verified.status !== "supported") gaps.push(`第 ${index + 1}→${index + 2} 跳源码关系未证实：${verified.reason}`);
-      if (index === f.path!.length - 2) terminalReceived = verified.received;
+      const kind = link.kind ?? "call";
+      const verified = kind === "call" ? verifyDirectCallHop(projectRoot,
+        { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) :
+        kind === "flow" ? verifyLocalFlowHop(projectRoot,
+          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) : undefined;
+      if (!verified) gaps.push(`第 ${index + 1}→${index + 2} 跳 ${kind === "storage" ? "写入到读取" : "后续事件触发"} 缺少可独立核验的生产、持久化、消费及触发关系`);
+      else if (verified.status !== "supported") gaps.push(`第 ${index + 1}→${index + 2} 跳源码关系未证实：${verified.reason}`);
+      if (index === f.path!.length - 2) terminalReceived = verified?.received;
     }
   }
   if (projectRoot && terminalReceived && f.impact) {
@@ -1492,14 +1496,18 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   }
   if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
   if (goal.publicReach) {
-    const deployment = snapshot?.loop?.research?.coverage?.find((item) => item.axis === "deployment");
-    const baseline = snapshot?.loop?.research?.coverage?.find((item) => item.axis === "baseline");
-    if (f.publicReach !== true || !locatedChain(f) || !snapshot || deployment?.status !== "assessed" ||
-        checkedCoverage(snapshot, [deployment]).length > 0 || baseline?.status !== "assessed" ||
-        checkedCoverage(snapshot, [baseline]).length > 0) return false;
-    if (projectRoot && (deployment.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id)) ||
-        baseline.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id)) ||
-        f.path!.some((step) => !step.file || !step.line || !sourceCoordinateExists(projectRoot, step.file, step.line)) ||
+    if (f.publicReach !== true || !locatedChain(f) || !snapshot) return false;
+    if (goalExposureMode(goal, snapshot) === "assumed" && projectRoot &&
+        verifyStaticPublicEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! }).status !== "supported") return false;
+    if (goalExposureMode(goal, snapshot) === "verified") {
+      const deployment = snapshot.loop?.research?.coverage?.find((item) => item.axis === "deployment");
+      const baseline = snapshot.loop?.research?.coverage?.find((item) => item.axis === "baseline");
+      if (deployment?.status !== "assessed" || checkedCoverage(snapshot, [deployment]).length > 0 ||
+          baseline?.status !== "assessed" || checkedCoverage(snapshot, [baseline]).length > 0) return false;
+      if (projectRoot && (deployment.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id)) ||
+          baseline.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id)))) return false;
+    }
+    if (projectRoot && (f.path!.some((step) => !step.file || !step.line || !sourceCoordinateExists(projectRoot, step.file, step.line)) ||
         (f.location && !sourceCoordinateExists(projectRoot, f.location.file, f.location.line)))) return false;
   }
   if (goal.authPath === "direct" && f.preAuth !== true) return false;
@@ -1913,15 +1921,19 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
       );
     }
     if (goal.publicReach && (f.publicReach !== true || !locatedChain(f))) gaps.push("公网入口或逐跳位置未证实");
+    if (goal.publicReach && goalExposureMode(goal, snapshot) === "assumed" && projectRoot && locatedChain(f)) {
+      const entry = verifyStaticPublicEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! });
+      if (entry.status !== "supported") gaps.push(`静态公网入口未证实：${entry.reason}`);
+    }
     if (snapshot.loop?.goals?.some((item) => item.id === goal.id)) {
       if (!projectRoot) gaps.push("未提供项目根目录，源码链无法独立核验");
       gaps.push(...goalPathGaps(f, snapshot, projectRoot));
     }
-    if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
+    if (goal.publicReach && goalExposureMode(goal, snapshot) === "verified" && !snapshot.loop?.research?.coverage?.some((item) =>
       item.axis === "deployment" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
       gaps.push("部署可达性缺少可定位证据");
     }
-    if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
+    if (goal.publicReach && goalExposureMode(goal, snapshot) === "verified" && !snapshot.loop?.research?.coverage?.some((item) =>
       item.axis === "baseline" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
       gaps.push("版本基线缺少可定位证据");
     }
@@ -2122,10 +2134,9 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
 const goalInventoryMemo = new WeakMap<TreeSnapshot, { key: string; inventory: SourceInventory }>();
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
-export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[] } {
+export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
   const goals = snapshot.loop?.goals ?? [];
-  const impacts = [...new Set(goals.flatMap((goal) => [goal.impact, ...goalRequiredVia(goal, snapshot),
-    ...(goal.authPath === "bypass" || goal.authPath === "either" ? ["auth-bypass"] : [])]))];
+  const impacts = [...new Set(goals.flatMap((goal) => [goal.impact, ...goalRequiredVia(goal, snapshot)]))];
   const observed = snapshot.findings.filter((finding) => !finding.pursuitClosed)
     .flatMap((finding) => [finding.impact, finding.category].filter((value): value is string => Boolean(value)));
   const key = `${projectRoot}\n${impacts.join(",")}\n${observed.join(",")}`;
@@ -2144,7 +2155,7 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string)
     const key = coordinateKey(item.location.file, item.location.line);
     if (key) dispositions.set(`${item.candidateKind}\0${item.candidateCapability ?? ""}\0${key}`, item);
   }
-  return { ...inventory, pending: inventory.candidates.filter((candidate) => {
+  const unresolved = inventory.candidates.filter((candidate) => {
     const disposition = dispositions.get(`${candidate.kind}\0${candidate.capability ?? ""}\0${candidate.file}\0${candidate.line}`);
     if (!disposition || disposition.candidateDisposition === "unknown" ||
         disposition.candidateFingerprint !== candidate.fingerprint) return true;
@@ -2157,7 +2168,11 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string)
     if (!contexts.some((item) => path.resolve(root, item.file) === path.resolve(root, candidate.file))) return true;
     if (basis.some((item) => !contexts.some((context) => path.resolve(root, context.file) === path.resolve(root, item.file)))) return true;
     return contexts.some((item) => sourceFileFingerprint(projectRoot, item.file) !== item.fingerprint);
-  }) };
+  });
+  return { ...inventory,
+    pending: unresolved.filter((candidate) => candidate.kind !== "bridge" || candidate.mandatory),
+    exploratory: unresolved.filter((candidate) => candidate.kind === "bridge" && !candidate.mandatory),
+  };
 }
 
 /** A reached finding is a milestone; the audit is complete only when its declared scope is accounted for. */
@@ -2165,7 +2180,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
   const loop = snapshot.loop;
   if (!loop || !Array.isArray(loop.goals)) return { complete: true, gaps: [] };
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
-  if (objectiveRequirements(loop.objective).publicReach) required.push("deployment", "baseline");
+  if (loop.goals.some((goal) => goal.publicReach && goalExposureMode(goal, snapshot) === "verified")) required.push("deployment", "baseline");
   const coverage = loop.research?.coverage ?? [];
   const gaps: string[] = [];
   for (const axis of required) {
@@ -2227,6 +2242,15 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
     }
   }
   return { complete: gaps.length === 0, gaps };
+}
+
+/** A blocked outcome must not park the whole run while source work can still advance. */
+export function goalHasActionableSourceWork(snapshot: TreeSnapshot, projectRoot?: string): boolean {
+  if (snapshot.surfaces.some((item) => item.status === "open" || item.status === "digging")) return true;
+  if (snapshot.loop?.research?.threads?.some((item) => item.status !== "closed")) return true;
+  if (snapshot.findings.some((item) => item.severity && severityRank(item.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
+      !item.pursuitClosed && depthReasons(item, false, authGateRelevant(snapshot)).length > 0)) return true;
+  return Boolean(projectRoot && snapshot.loop?.goals?.length && goalSourceInventory(snapshot, projectRoot).pending.length > 0);
 }
 
 function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
@@ -2308,6 +2332,7 @@ export interface GoalInput {
   via?: string[];
   preAuth?: boolean;
   publicReach?: boolean;
+  exposureMode?: "assumed" | "verified";
   authPath?: "direct" | "bypass" | "either";
   count?: number;
   /** Mentioning 复现 / PoC / 可复现 in the goal makes proof a requirement. */
@@ -2315,8 +2340,9 @@ export interface GoalInput {
 }
 
 /** Keep the operator's reachability requirements when a broad objective becomes findings-based goals. */
-export function objectiveRequirements(objective: string): { publicReach: boolean; authPath?: "direct" | "bypass" | "either"; needsRce: boolean; via: string[] } {
+export function objectiveRequirements(objective: string): { publicReach: boolean; exposureMode: "assumed" | "verified"; authPath?: "direct" | "bypass" | "either"; needsRce: boolean; via: string[] } {
   const publicReach = /公网|互联网可达|internet-facing|(?:exposed|reachable) (?:to|from) (?:the )?internet|publicly (?:reachable|accessible)|public-facing|public endpoint|external(?:ly)? reachable/i.test(objective);
+  const exposureMode = /真实环境|实际部署|线上实例|生产环境|live (?:instance|deployment)|deployed (?:host|instance)|production host/i.test(objective) ? "verified" : "assumed";
   const direct = /认证前|无认证|未认证|无需认证|pre.auth|unauthenticated|unauth/i.test(objective);
   const bypass = /认证绕过|绕过认证|auth(?:entication)?[ -]?bypass/i.test(objective);
   const rceMentioned = /\bRCE\b|代码执行|命令执行|code execution|remote command execution/i.test(objective);
@@ -2329,7 +2355,11 @@ export function objectiveRequirements(objective: string): { publicReach: boolean
   ];
   const translated: Record<string, string> = { "文件读取": "file-read", "文件写入": "file-write", "文件读": "file-read", "文件写": "file-write", "认证绕过": "auth-bypass", "代码执行": "rce", "命令执行": "rce" };
   const via = [...new Set(viaTerms.map((match) => translated[match[1]!] ?? match[1]!.toLowerCase()))];
-  return { publicReach, ...(direct || bypass ? { authPath: direct && bypass ? "either" : bypass ? "bypass" : "direct" } : {}), needsRce, via };
+  return { publicReach, exposureMode, ...(direct || bypass ? { authPath: direct && bypass ? "either" : bypass ? "bypass" : "direct" } : {}), needsRce, via };
+}
+
+function goalExposureMode(goal: SecGoal, snapshot?: TreeSnapshot): "assumed" | "verified" {
+  return goal.exposureMode ?? objectiveRequirements(snapshot?.loop?.objective ?? "").exposureMode;
 }
 
 export function goalDeclarationNeeded(snapshot: TreeSnapshot): boolean {
@@ -2370,6 +2400,7 @@ export function validateGoalInput(input: GoalInput, id: string): Result<GoalInpu
     errors.push("via must contain at most 8 lowercase impact slugs");
   }
   if (input?.publicReach !== undefined && typeof input.publicReach !== "boolean") errors.push("publicReach must be boolean when supplied");
+  if (input?.exposureMode !== undefined && input.exposureMode !== "assumed" && input.exposureMode !== "verified") errors.push("exposureMode must be assumed or verified");
   if (input?.authPath !== undefined && input.authPath !== "direct" && input.authPath !== "bypass" && input.authPath !== "either") {
     errors.push("authPath must be direct, bypass or either");
   }
@@ -2465,6 +2496,7 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
       : authPath === "either" || authPath === "bypass" ? {}
         : typeof input.preAuth === "boolean" ? { preAuth: input.preAuth } : {}),
     ...(publicReach ? { publicReach: true } : {}),
+    ...(publicReach ? { exposureMode: input.exposureMode ?? requirements.exposureMode } : {}),
     ...(authPath ? { authPath } : {}),
     ...(via.length > 0 ? { via } : {}),
     count: typeof input.count === "number" && Number.isFinite(input.count) ? Math.max(1, Math.floor(input.count)) : 1,
@@ -2552,6 +2584,12 @@ export function blockGoal(projectRoot: string, id: string, reason: string, at = 
           `If the evidence does not hold, fix the finding instead (sec_update), do not block.`,
       ],
     };
+  }
+  if (goal.publicReach && goalExposureMode(goal, snapshot) === "assumed" &&
+      goalHasActionableSourceWork(snapshot, projectRoot)) {
+    return { ok: false, errors: [
+      `${key} uses a static public-exposure premise and source work remains. Continue reviewing open surfaces, source candidates and chain hops; park a single gated path in sec_research instead of blocking the entire goal. A live host is not required for this goal.`,
+    ] };
   }
   const next: SecGoal = { ...goal, state: "blocked", blockedReason: text };
   if (!appendSecEvent(projectRoot, { type: "goal_updated", at, id: key, goal: next })) {
@@ -2654,7 +2692,7 @@ export function renderSecGoalBrief(
   lines.push("  - `preAuth` —— 从不认证的位置算起吗");
   lines.push("  - `via` —— 明确指定的中间能力必须出现在同一条有证据的组合链里");
   lines.push("  - 没有 `assumptions`（[假设] 的跳不算）、没有 `blockers`（被门挡住的不算达成）");
-  lines.push("  - 若目标要求公网可达，需有可定位的入口到终点路径、部署可达性的观察记录和版本基线");
+  lines.push("  - 若目标设定公网可达，需有源码中可定位的路由与入口到终点路径；仅实际部署验证模式还需部署可达性和版本基线");
   lines.push("  - 若目标允许认证绕过，需把认证前绕过发现与后续终点连接成一条链");
   lines.push("");
   lines.push("目标要写成**本次要求的结果**，然后给出同口径的 impact。下面只是字段格式示例，不要把示例当成额外目标：");
@@ -2688,7 +2726,7 @@ export function renderSecGoalBrief(
   lines.push("```");
   lines.push("");
   lines.push("约束会进入**每一轮简报的顶部**，并且印在报告里 —— 声明的边界要能压过「再看一个入口」的冲动。");
-  lines.push("下一轮登记与目标有关的入口、能力起点、控制条件、数据流和终点；仅在目标涉及时追认证边界，公网目标还需部署可达性和版本基线证据。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
+  lines.push("下一轮登记与目标有关的入口、能力起点、控制条件、数据流和终点；仅在目标涉及时追认证边界。公网可达作为静态前提时，核对源码中的路由注册与认证门槛；仅在目标明确要求真实部署验证时，才要求实际部署与版本证据。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
   lines.push("");
   if (declared.length > 0 || constraints.length > 0) {
     lines.push("--- 已声明 ---");
@@ -2709,6 +2747,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
   if (!Array.isArray(goals)) return "";
   const constraints = snapshot.loop?.constraints ?? [];
   const states = goalStates(snapshot, goals, projectRoot);
+  const actionableSourceWork = goalHasActionableSourceWork(snapshot, projectRoot);
   const lines: string[] = [];
   lines.push(`--- 目标（${goalTally(states)}）---`);
   if (states.length === 0) {
@@ -2717,7 +2756,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
   for (const st of states) {
     const g = st.goal;
     const via = goalRequiredVia(g, snapshot);
-    const tag = st.met ? "✅ met" : g.state === "abandoned" ? "⊘ abandoned" : "open";
+    const tag = st.met ? "✅ met" : g.state === "abandoned" ? "⊘ abandoned" : g.state === "blocked" ? "⏸ blocked" : "open";
     const where =
       st.met && st.matched.length > 0
         ? ` —— 由 ${st.matched.join(", ")} 达成`
@@ -2726,14 +2765,15 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           : st.shortBy > 0 && g.count > 1
             ? ` —— 还差 ${st.shortBy} 条`
             : "";
-    lines.push(`  ${g.id} [${tag}]  ${g.impact}${via.length ? ` · 经由 ${via.join("、")}` : ""}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.publicReach ? " · 公网入口" : ""}${g.authPath ? ` · 路径 ${g.authPath}` : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
+    lines.push(`  ${g.id} [${tag}]  ${g.impact}${via.length ? ` · 经由 ${via.join("、")}` : ""}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.publicReach ? ` · 公网入口（${goalExposureMode(g, snapshot) === "verified" ? "实际部署" : "静态前提"}）` : ""}${g.authPath ? ` · 路径 ${g.authPath}` : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
     lines.push(`      ${clip(g.text, 110)}`);
+    if (g.state === "blocked" && actionableSourceWork) lines.push("      已记录的阻塞仍留在历史中，但源码工作未穷尽；继续核查入口、候选点和链路，静态前提不要求真实公网实例。");
     // What would satisfy it, said at the point of use rather than in a rule the model read in round 1.
-    if (!st.met && g.state === "open") {
+    if (!st.met && (g.state === "open" || (g.state === "blocked" && actionableSourceWork))) {
       lines.push(
         `      达成条件：一条 finding 满足 impact=${g.impact}` +
           (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
-          (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
+          (g.publicReach ? (goalExposureMode(g, snapshot) === "verified" ? "、公网入口逐跳路径及部署/版本证据" : "、静态公网前提下的入口逐跳路径") : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
           (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
           "、入口到结果的可定位 path，且每一跳有两端证据、精确传递变量及源码独立核验" +
@@ -2756,7 +2796,8 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
       // no route left through the goal's own class — not "you have not found it yet".
       const approaches = snapshot.findings.filter((f) => f.impact === g.impact);
       const stillOpen = approaches.filter((f) => !f.pursuitClosed);
-      if (approaches.length > 0 && stillOpen.length === 0) {
+      if (approaches.length > 0 && stillOpen.length === 0 &&
+          !(g.publicReach && goalExposureMode(g, snapshot) === "assumed" && actionableSourceWork)) {
         const best = closestToGoal(snapshot, g, projectRoot);
         lines.push("");
         lines.push(`      ⚠ **这条路已经被你自己关上了。** 命中 impact=${g.impact} 的发现全都结束了追索：`);
@@ -2770,7 +2811,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           "      继续扫清单\*\*不会改变这个结论\*\*。现在做一个决定，而不是再消耗一轮：",
         );
         lines.push(
-          `        · 这件事需要别人给（实例、凭据、内网位置、动态验证）→ \`sec_goal block=${g.id} reason="需要什么"\`，` +
+          `        · 源码路径已查完且确实需要操作者提供材料 → \`sec_goal block=${g.id} reason="需要什么"\`，` +
             "运行会暂停并把话说给操作者",
         );
         lines.push(
@@ -2810,6 +2851,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
         lines.push(`  排除路径样例：${[...source.excludedSamples, ...source.excludedDirectorySamples].slice(0, 4).join("、")}。`);
       }
       if (source.truncated) lines.push(`  扫描未完成：${source.reason}；过大文件：${source.skippedOversized.slice(0, 4).join("、") || "无"}。`);
+      if (source.exploratory.length > 0) lines.push(`  探索性跨类别线索 ${source.exploratory.length} 个；这些图谱祖先仅供择优追查，不计入必须逐点结案的范围。`);
       if (source.pending.length > 0) {
         lines.push("  源码扫描提示的待核查候选点（规则匹配不是漏洞结论）：");
         const review = [
@@ -3014,7 +3056,7 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
   lines.push("  1. **谁能驱动谁** —— A 的产物是 B 的输入吗？（A 写下的文件，正是 B 解析的那个？）");
   lines.push("  2. **中间有没有断点** —— A 到 B 之间还缺什么？缺的就写进 `assumptions`，标 `[假设]`。");
   if (goalMode) {
-    lines.push("  3. **目标条件成立吗** —— 按本次目标检查入口、认证位置、部署可达性及要求的中间能力；未要求的条件不作为终点门槛。");
+    lines.push("  3. **目标条件成立吗** —— 检查入口、认证位置及要求的中间能力；仅实际部署验证模式要求部署和版本证据。");
   } else {
     lines.push("  3. **起点还成立吗** —— 把整条链放到【起点】下看：攻击者一开始什么都没有，仍然走得通吗？");
     lines.push("     （链中途需要凭据可以，但**拿凭据那一步也必须无认证可完成**。）");
@@ -3027,9 +3069,9 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
     lines.push('sec_finding title="<组合后实际得到的结果>" category="<实际类别>"');
     lines.push(`            chainOf=["F-0001", "F-0007"] impact="${goal?.impact ?? "<目标 impact>"}"` +
       (goal?.preAuth === true ? " preAuth=true" : ""));
-    lines.push('            path=[{file:"…",line:1,detail:"调用下一跳",toNext:{status:"supported",carrier:"input",evidenceIds:["O-0001","O-0002"],note:"把 input 作为实参传入"}},{file:"…",line:9,detail:"接收并使用参数"}]');
+    lines.push('            path=[{file:"…",line:1,detail:"调用下一跳",toNext:{kind:"call",status:"supported",carrier:"input",evidenceIds:["O-0001","O-0002"],note:"把 input 作为实参传入"}},{file:"…",line:9,detail:"接收并使用参数"}]');
     lines.push("仅在证据支持时填写该 impact；链尚未到终点就记录当前能力与未证跳，不要照抄示例。");
-    lines.push("源码核验可识别简单直接调用和双参数 JS/TS 路由注册；跨服务、回调、返回值传递或未解守卫保持未证实，不算目标达成。");
+    lines.push("源码核验可识别简单直接调用、双参数 JS/TS 路由注册和同函数赋值/使用；存储后消费、后续请求触发、跨服务、回调、返回值传递或未解守卫保持未证实，不算目标达成。");
   } else {
     lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
     lines.push('            chainOf=["F-0001", "F-0007"] impact="rce-arbitrary" preAuth=true');
@@ -4365,7 +4407,7 @@ export function renderDeepSeedNote(f: SecFinding, parentDir: string, directive?:
     out.push("");
     f.path.forEach((step, i) => {
       out.push(`${i + 1}. ${step.file ? `${step.file}${step.line ? `:${step.line}` : ""} — ` : ""}${step.detail}`);
-      if (step.toNext) out.push(`   → ${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]`);
+      if (step.toNext) out.push(`   → ${step.toNext.kind ?? "call"}/${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]`);
     });
     out.push("");
     out.push("**每一步都要重新对一眼源码。** 一份父运行写的调用链是结论，不是证据。");
@@ -5257,7 +5299,7 @@ export function renderResearchBrief(
       lines.push("**先建立入口清单**：查路由注册、服务监听与外部调用入口，把能定位的入口记为 `sec_surface`。无法证明的部署条件保持未知。");
     }
     lines.push(`**尚未交代的审计范围**：${audit.gaps.join("；")}`);
-    lines.push("用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。公网目标还要对齐版本基线。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
+    lines.push("用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。静态公网前提核对源码路由，只有实际部署验证模式要求版本与部署证据。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
     lines.push("");
   }
 
@@ -6034,12 +6076,19 @@ export function renderSecReport(
       lines.push("");
       for (const st of states) {
         const g = st.goal;
+        if (g.publicReach) lines.push(lang === "zh"
+          ? `  公网前提：${goalExposureMode(g, snapshot) === "verified" ? "要求真实部署与版本证据" : "静态假设；结论仅针对源码中的路由与认证路径，不代表线上可利用"}`
+          : `  Public exposure: ${goalExposureMode(g, snapshot) === "verified" ? "live deployment and version evidence required" : "source-audit premise; route and authentication path only, not a claim about a live deployment"}`);
         if (st.met) {
           lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
         } else if (g.state === "abandoned") {
           lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? t.goalNoReason));
         } else if (g.state === "blocked") {
           lines.push(t.goalBlockedLine(g.id, g.text, g.blockedReason ?? t.goalNoReason));
+          if (g.publicReach && goalExposureMode(g, snapshot) === "assumed" &&
+              goalHasActionableSourceWork(snapshot, projectRoot)) lines.push(lang === "zh"
+                ? "  这份旧记录仍有可推进的源码审计工作；恢复运行后应继续核查，不需要先提供真实公网实例。"
+                : "  This older record still has actionable source work; resume the audit without requiring a live public host first.");
         } else {
           lines.push(
             t.goalOpenLine(
@@ -6057,6 +6106,18 @@ export function renderSecReport(
         if (via.length > 0) lines.push(lang === "zh"
           ? `  要求链路经由：${via.join("、")}（同一 chainOf 与逐跳 path）`
           : `  Required chain via: ${via.join(", ")} (same chainOf and located path)`);
+        if (!st.met) {
+          const nearest = closestToGoal(snapshot, g, projectRoot);
+          if (nearest) {
+            lines.push(lang === "zh"
+              ? `  最近线索 ${nearest.finding.id}：尚未证明目标链成立；${nearest.gaps.length} 项待核实。`
+              : `  Nearest lead ${nearest.finding.id}: the goal chain is unproven; ${nearest.gaps.length} gaps remain.`);
+            for (const gap of nearest.gaps.slice(0, 8)) lines.push(`    - ${gap}`);
+            if (nearest.gaps.length > 8) lines.push(lang === "zh"
+              ? `    - 另有 ${nearest.gaps.length - 8} 项，需在记录中逐跳核查。`
+              : `    - ${nearest.gaps.length - 8} more gaps require hop-by-hop review.`);
+          }
+        }
       }
       lines.push("");
       const audit = goalAuditReadiness(snapshot, projectRoot);
@@ -6069,6 +6130,9 @@ export function renderSecReport(
         lines.push(lang === "zh"
           ? `扫描记录：${source.scannedFiles} 个源码文件、${source.scannedLines} 行；非支持格式 ${source.unsupportedFiles} 个文件、排除 ${source.excludedFiles} 个文件和 ${source.excludedDirectories} 个目录、过大源码文件 ${source.skippedOversized.length} 个、不可读目录 ${source.unreadableDirectories.length} 个。`
           : `Scan manifest: ${source.scannedFiles} source files, ${source.scannedLines} lines; ${source.unsupportedFiles} unsupported files, ${source.excludedFiles} excluded files, ${source.excludedDirectories} excluded directories, ${source.skippedOversized.length} oversized source files, ${source.unreadableDirectories.length} unreadable directories.`);
+        if (source.exploratory.length > 0) lines.push(lang === "zh"
+          ? `探索性跨类别线索 ${source.exploratory.length} 个；未作为必须逐点结案的源码候选点。`
+          : `${source.exploratory.length} exploratory cross-category leads were not counted as mandatory source candidates.`);
       }
       lines.push(lang === "zh"
         ? "该状态只覆盖已登记的攻击面与证据；未列入的代码和部署差异仍需单独说明。"
@@ -6566,7 +6630,7 @@ function renderSecFinding(
     const body = f.path
       .map((step, i) =>
         step.file
-          ? `${i + 1}. ${step.file}${step.line ? `:${step.line}` : ""}\n   ${step.detail}${step.toNext ? `\n   → ${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]` : ""}`
+          ? `${i + 1}. ${step.file}${step.line ? `:${step.line}` : ""}\n   ${step.detail}${step.toNext ? `\n   → ${step.toNext.kind ?? "call"}/${step.toNext.status}: ${step.toNext.carrier} — ${step.toNext.note} [${step.toNext.evidenceIds.join(", ")}]` : ""}`
           : `${i + 1}. ${step.detail}`,
       )
       .join("\n");
