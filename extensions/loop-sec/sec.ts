@@ -54,6 +54,7 @@ import * as path from "node:path";
 import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
+import { sourceCandidateInventory, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { splitLines } from "./executor.js";
 import {
   allowDestructiveProbesOf,
@@ -1335,6 +1336,10 @@ function goalRequiredVia(goal: SecGoal, snapshot?: TreeSnapshot): string[] {
 export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot, projectRoot?: string): boolean {
   if (f.impact !== goal.impact) return false;
   if (f.pursuitClosed) return false;
+  // A live goal run needs a source-to-result trace. A matching label and an isolated sink line are leads.
+  const liveGoal = snapshot?.loop?.goals?.some((item) => item.id === goal.id) === true;
+  if (liveGoal && (!locatedChain(f) || (projectRoot && f.path!.some((step) =>
+    !sourceCoordinateExists(projectRoot, step.file!, step.line!))))) return false;
   const via = goalRequiredVia(goal, snapshot);
   if (via.length > 0) {
     if (!snapshot || !locatedChain(f) || (f.chainOf?.length ?? 0) < 2) return false;
@@ -1784,6 +1789,9 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
       );
     }
     if (goal.publicReach && (f.publicReach !== true || !locatedChain(f))) gaps.push("公网入口或逐跳位置未证实");
+    if (snapshot.loop?.goals?.some((item) => item.id === goal.id) && !locatedChain(f)) {
+      gaps.push("缺少从入口到结果的可定位完整路径");
+    }
     if (goal.publicReach && !snapshot.loop?.research?.coverage?.some((item) =>
       item.axis === "deployment" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
       gaps.push("部署可达性缺少可定位证据");
@@ -1828,7 +1836,7 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal): GoalApproa
  * ("目标距离停滞") reads as "nothing happened" even when the run established three findings and refuted four
  * routes. Compact on purpose: rounds, what it produced, what it ruled out, and how far it got.
  */
-export function renderStopSummary(snapshot: TreeSnapshot): string[] {
+export function renderStopSummary(snapshot: TreeSnapshot, projectRoot?: string): string[] {
   const findings = snapshot.findings;
   const progress = surfaceProgress(snapshot);
   const rounds = secRunRounds(snapshot).length;
@@ -1841,7 +1849,7 @@ export function renderStopSummary(snapshot: TreeSnapshot): string[] {
     `${rounds} 轮 · 发现 ${findings.length} 条${sevCounts ? `（${sevCounts}）` : ""} · 判定有守卫 ${progress.cleared} 处 · 观察 ${snapshot.observations.length} 条`,
   );
   const goals = Array.isArray(snapshot.loop?.goals) ? snapshot.loop!.goals! : [];
-  for (const st of goalStates(snapshot, goals)) {
+  for (const st of goalStates(snapshot, goals, projectRoot)) {
     const g = st.goal;
     // A SETTLED-BY-DECISION GOAL IS NOT "NOT REACHED".
     //
@@ -1986,6 +1994,42 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
   return Boolean(surface?.location && sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
 }
 
+const goalInventoryMemo = new WeakMap<TreeSnapshot, { key: string; inventory: SourceInventory }>();
+
+/** Source-derived review candidates, independent of the places the model chose to register. */
+export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[] } {
+  const goals = snapshot.loop?.goals ?? [];
+  const impacts = [...new Set(goals.flatMap((goal) => [goal.impact, ...goalRequiredVia(goal, snapshot),
+    ...(goal.authPath === "bypass" || goal.authPath === "either" ? ["auth-bypass"] : [])]))];
+  const key = `${projectRoot}\n${impacts.join(",")}`;
+  const cached = goalInventoryMemo.get(snapshot);
+  const inventory = cached?.key === key ? cached.inventory : sourceCandidateInventory(projectRoot, impacts);
+  if (cached?.key !== key) goalInventoryMemo.set(snapshot, { key, inventory });
+  const reviewed = new Set<string>();
+  const root = path.resolve(projectRoot);
+  const coordinateKey = (file: string, line: number): string | undefined => {
+    const relative = path.relative(root, path.resolve(root, file));
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+    return `${relative.split(path.sep).join("/")}\0${line}`;
+  };
+  const add = (location?: { file?: string; line?: number }): void => {
+    if (location?.file && location.line) {
+      const key = coordinateKey(location.file, location.line);
+      if (key) reviewed.add(key);
+    }
+  };
+  for (const item of snapshot.observations) add(item.location);
+  for (const item of snapshot.findings) {
+    add(item.location);
+    for (const step of item.path ?? []) add(step);
+  }
+  for (const item of snapshot.surfaces) {
+    if (item.status === "examined" || item.status === "cleared") add(item.location);
+  }
+  return { ...inventory, pending: inventory.candidates.filter((candidate) =>
+    !reviewed.has(`${candidate.file}\0${candidate.line}`)) };
+}
+
 /** A reached finding is a milestone; the audit is complete only when its declared scope is accounted for. */
 export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string): { complete: boolean; gaps: string[] } {
   const loop = snapshot.loop;
@@ -2022,6 +2066,16 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
     finding.severity && severityRank(finding.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
     !finding.pursuitClosed && depthReasons(finding, false, authGateRelevant(snapshot)).length > 0);
   if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
+  if (projectRoot && loop.goals.length > 0) {
+    const inventory = goalSourceInventory(snapshot, projectRoot);
+    if (inventory.scannedFiles === 0) gaps.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
+    if (inventory.truncated) gaps.push(`源码候选点扫描未完成：${inventory.reason || "达到扫描预算"}`);
+    if (inventory.pending.length > 0) {
+      const examples = inventory.pending.slice(0, 4).map((item) =>
+        `${item.kind} ${item.file}:${item.line}`).join("、");
+      gaps.push(`${inventory.pending.length} 个源码候选点未交代：${examples}${inventory.pending.length > 4 ? " 等" : ""}`);
+    }
+  }
   if (projectRoot && objectiveRequirements(loop.objective).publicReach && gaps.length === 0) {
     for (const axis of required) {
       const item = coverage.find((entry) => entry.axis === axis);
@@ -2358,7 +2412,7 @@ export function blockGoal(projectRoot: string, id: string, reason: string, at = 
   if (goal.state === "abandoned") return { ok: false, errors: [`${key} is abandoned — nothing is blocked`] };
   // `met` is COMPUTED from the findings, not stored on the goal, so the stored state above cannot see it —
   // without this a model could block a goal it had already satisfied and pause the run for nothing.
-  const satisfaction = goalStates(snapshot, [goal])[0];
+  const satisfaction = goalStates(snapshot, [goal], projectRoot)[0];
   if (satisfaction?.met) {
     return {
       ok: false,
@@ -2551,6 +2605,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
           (g.publicReach ? "、公网入口逐跳路径及部署/版本证据" : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
           (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
+          "、入口到结果的可定位 path" +
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
@@ -2600,8 +2655,18 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
     }
   }
   if (states.length > 0) {
-    const audit = goalAuditReadiness(snapshot);
+    const audit = goalAuditReadiness(snapshot, projectRoot);
     lines.push(`  审计范围：${audit.complete ? "已交代" : `待补 ${audit.gaps.join("；")}`}`);
+    if (projectRoot) {
+      const source = goalSourceInventory(snapshot, projectRoot);
+      if (source.pending.length > 0) {
+        lines.push("  源码扫描提示的待核查候选点（规则匹配不是漏洞结论）：");
+        for (const item of source.pending.slice(0, 8)) {
+          lines.push(`    ${item.kind} ${item.file}:${item.line} — source=${JSON.stringify(clip(item.signal, 100))}`);
+        }
+        lines.push("  逐点读取上下文并交代结果：用带精确 file/line 的 `sec_observe` 记录事实，或用已评估的 `sec_surface` / 有逐跳 path 的 `sec_finding` 覆盖；无关点也需说明原因。");
+      }
+    }
     lines.push("  目标命中是里程碑；已评估范围、未解线索和部署未知项仍须在报告中交代。");
   }
   if (constraints.length > 0) {
@@ -2691,12 +2756,12 @@ export function shouldCombine(snapshot: TreeSnapshot): boolean {
 export function capabilityOf(f: { category: string; impact?: string }): string {
   // Coerced: this is called on whatever the record holds, and a hand-edited log can put a number here.
   const impact = asText(f?.impact);
-  if (impact.startsWith("rce")) return "执行（任意命令）—— 终点，不是中间能力";
+  if (impact.startsWith("rce")) return "执行能力（能否作为本次终点取决于目标）";
   if (impact === "file-write") return "写文件";
   if (impact === "file-read") return "读文件";
   if (impact === "auth-bypass") return "跨过认证（拿到一个位置）";
   if (impact === "db-superuser") return "数据库高权限";
-  if (impact === "blind-injection") return "只能盲注 —— 契约不算终点";
+  if (impact === "blind-injection") return "盲注反馈能力";
   if (impact === "info-disclosure") return "泄露信息";
   switch (asText(f?.category)) {
     case "path-traversal":
@@ -2715,7 +2780,7 @@ export function capabilityOf(f: { category: string; impact?: string }): string {
     case "ssti":
     case "deserialization":
     case "rce":
-      return "执行代码 —— 终点，不是中间能力";
+      return "执行代码的能力";
     case "auth-bypass":
     case "privilege-escalation":
     case "idor":
@@ -2743,13 +2808,21 @@ export function capabilityOf(f: { category: string; impact?: string }): string {
  */
 export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string, round: number): string {
   const lines: string[] = [];
+  const goals = snapshot.loop?.goals;
+  const goalMode = Array.isArray(goals);
   lines.push(`[SEC ROUND ${round} — COMBINE]`);
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
   lines.push("这一轮**不分析新地方**。这一轮只做一件事：看已记录的东西能不能拼起来。");
   lines.push("");
-  lines.push("--- 验收标准里的【组合】（原文）---");
+  lines.push(goalMode ? "--- 本次目标与组合判据 ---" : "--- 验收标准里的【组合】（原文）---");
+  if (goalMode) {
+    for (const goal of goals) {
+      lines.push(`  ${goal.id}：impact=${goal.impact}${goal.via?.length ? `，经由 ${goal.via.join(" → ")}` : ""}` +
+        `${goal.preAuth === true ? "，认证前" : ""}${goal.publicReach ? "，公网入口" : ""}${goal.authPath ? `，认证路径=${goal.authPath}` : ""} — ${goal.text}`);
+    }
+  }
   lines.push(
     "链的每一跳必须由**上一跳的产物驱动**（A 写 → B 读 → B 的 sink）。各自独立成立的漏洞**并列不算一条链**。",
   );
@@ -2778,14 +2851,27 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
   lines.push("对每一对，问三个问题，三个都要答得上才是链：");
   lines.push("  1. **谁能驱动谁** —— A 的产物是 B 的输入吗？（A 写下的文件，正是 B 解析的那个？）");
   lines.push("  2. **中间有没有断点** —— A 到 B 之间还缺什么？缺的就写进 `assumptions`，标 `[假设]`。");
-  lines.push("  3. **起点还成立吗** —— 把整条链放到【起点】下看：攻击者一开始什么都没有，仍然走得通吗？");
-  lines.push("     （链中途需要凭据可以，但**拿凭据那一步也必须无认证可完成**。）");
+  if (goalMode) {
+    lines.push("  3. **目标条件成立吗** —— 按本次目标检查入口、认证位置、部署可达性及要求的中间能力；未要求的条件不作为终点门槛。");
+  } else {
+    lines.push("  3. **起点还成立吗** —— 把整条链放到【起点】下看：攻击者一开始什么都没有，仍然走得通吗？");
+    lines.push("     （链中途需要凭据可以，但**拿凭据那一步也必须无认证可完成**。）");
+  }
   lines.push("");
   lines.push("--- 记下来 ---");
   lines.push("```");
-  lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
-  lines.push('            chainOf=["F-0001", "F-0007"] impact="rce-arbitrary" preAuth=true');
-  lines.push('            path=[{file:"…",line:1,detail:"A 写下这个"},{file:"…",line:9,detail:"B 读它并执行"}]');
+  if (goalMode) {
+    const goal = goals.find((item) => item.state === "open") ?? goals[0];
+    lines.push('sec_finding title="<组合后实际得到的结果>" category="<实际类别>"');
+    lines.push(`            chainOf=["F-0001", "F-0007"] impact="${goal?.impact ?? "<目标 impact>"}"` +
+      (goal?.preAuth === true ? " preAuth=true" : ""));
+    lines.push('            path=[{file:"…",line:1,detail:"上一跳产出什么"},{file:"…",line:9,detail:"下一跳如何消费并到达结果"}]');
+    lines.push("仅在证据支持时填写该 impact；链尚未到终点就记录当前能力与未证跳，不要照抄示例。");
+  } else {
+    lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
+    lines.push('            chainOf=["F-0001", "F-0007"] impact="rce-arbitrary" preAuth=true');
+    lines.push('            path=[{file:"…",line:1,detail:"A 写下这个"},{file:"…",line:9,detail:"B 读它并执行"}]');
+  }
   lines.push("```");
   lines.push("");
   lines.push("**链不需要自己的物证** —— 它的物证就是它的部件，每条部件都已带物证。");

@@ -94,6 +94,7 @@ import {
   goalSatisfiedBy,
   goalStates,
   goalAuditReadiness,
+  goalSourceInventory,
   goalDeclarationNeeded,
   goalTally,
   abandonGoal,
@@ -106,6 +107,8 @@ import {
   deepWrapUp,
   escalateItem,
   capabilityOf,
+  renderGoalBlock,
+  renderSecCombineBrief,
   submitDeepSeed,
   hasAnswered,
   isBlocked,
@@ -5805,10 +5808,60 @@ test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contrac
   assert.match(continued, /只按已声明目标判定终点/);
   assert.doesNotMatch(continued, /1\. 从目标抽取/, "later rounds carry a short reminder");
   const found = recordFinding(cwd, { title: "受控 URL 触达内网", category: "ssrf", impact: "ssrf",
-    file: "src/http/server.c", line: 1, evidence: "url passed to internal client" });
+    file: "src/http/server.c", line: 1, evidence: "url passed to internal client",
+    path: [
+      { file: "src/http/router.c", line: 1, detail: "external request selects route" },
+      { file: "src/http/server.c", line: 1, detail: "request reaches internal client" },
+    ] });
   assert.equal(found.ok, true, found.ok ? "" : found.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
   assert.doesNotMatch(renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop), /达到【终点】:/);
+  const combine = renderSecCombineBrief(loadSec(cwd).snapshot, "确认外部输入是否可控地访问内部服务", 3);
+  assert.match(combine, /impact=ssrf/);
+  assert.doesNotMatch(combine, /无认证|preAuth=true|rce-arbitrary/, "combination follows this goal, not the legacy RCE bar");
+});
+
+test("a matching impact without a located source-to-result path remains a lead", () => {
+  const cwd = seeded();
+  goalRun(cwd, "确认可控请求触达内部服务");
+  const goal = recordGoal(cwd, { text: "确认可控请求触达内部服务", impact: "ssrf" });
+  assert.equal(goal.ok, true);
+  const label = recordFinding(cwd, { title: "SSRF label only", category: "ssrf", impact: "ssrf",
+    file: "src/http/server.c", line: 1 });
+  assert.equal(label.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+  assert.match(renderGoalBlock(loadSec(cwd).snapshot, cwd), /入口到结果的可定位 path/);
+  const pathFinding = updateFinding(cwd, label.value.id, { path: [
+      { file: "src/http/router.c", line: 1, detail: "request enters" },
+      { file: "missing.c", line: 1, detail: "client request is sent" },
+    ] });
+  assert.equal(pathFinding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "missing source is not proof");
+  fs.writeFileSync(path.join(cwd, "missing.c"), "client_request(url);\n");
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+});
+
+test("goal scope uses source-derived entry and sink candidates beyond registered surfaces", () => {
+  const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "src/api.ts"), 'app.get("/fetch", handler);\nfetch(url);\n');
+  fs.mkdirSync(path.join(cwd, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "tests", "fixture.ts"), 'app.get("/decoy", handler);\nfetch(url);\n');
+  goalRun(cwd, "确认可控请求触达内部服务");
+  assert.equal(recordGoal(cwd, { text: "确认可控请求触达内部服务", impact: "ssrf" }).ok, true);
+  const initial = goalSourceInventory(loadSec(cwd).snapshot, cwd);
+  assert.deepEqual(initial.pending.map((item) => `${item.kind} ${item.file}:${item.line}`),
+    ["entry src/api.ts:1", "sink src/api.ts:2"]);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /2 个源码候选点未交代/);
+  assert.match(renderGoalBlock(loadSec(cwd).snapshot, cwd), /src\/api\.ts:2/);
+  for (const [line, text] of [[1, "Route registration inspected; public exposure remains unknown"],
+    [2, "Outbound fetch inspected; URL control is still unproven"]] as const) {
+    assert.equal(recordObservation(cwd, { text, location: { file: "src/api.ts", line } }).ok, true);
+  }
+  assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 0);
+  assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点未交代/);
+  saveSettings(cwd, { maxFilesScanned: 1 });
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /源码候选点扫描未完成/,
+    "a scan stopped by its budget must not certify scope completion");
 });
 
 test("an SSRF-to-RCE goal needs a recorded, ordered and located combination", () => {
@@ -5924,10 +5977,13 @@ test("the run is NOT complete while a goal is still open, and IS complete when e
 
   submitSecRecon(cwd, NOTE);
   tickLoop(cwd, loadSec(cwd).snapshot);
-  recordSurface(cwd, { title: "S1", kind: "sink", file: "a.py", line: 1 });
+  recordSurface(cwd, { title: "S1", kind: "sink", file: "src/util/shell.c", line: 1 });
   recordFinding(cwd, {
-    title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 42, evidence: "exec(x)",
-    preAuth: true, impact: "rce-arbitrary",
+    title: "认证前 RCE", category: "rce", severity: "critical", file: "src/util/shell.c", line: 1, evidence: "system(c)",
+    preAuth: true, impact: "rce-arbitrary", path: [
+      { file: "src/http/router.c", line: 1, detail: "public route" },
+      { file: "src/util/shell.c", line: 1, detail: "user input reaches system" },
+    ],
   });
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", "one goal met is not the finish");
   assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
@@ -6221,10 +6277,13 @@ test("blocking needs a REASON that says what is needed, and cannot block a met o
   assert.match(vague.ok ? "" : vague.errors.join(" "), /WHAT YOU NEED/);
 
   // recordSurface directly: withSurface() would try to START a second run on this project.
-  recordSurface(cwd, { title: "POST /expr/parse", kind: "entrypoint", file: "a.py", line: 1, categories: ["rce"] });
+  recordSurface(cwd, { title: "POST /expr/parse", kind: "entrypoint", file: "src/http/router.c", line: 1, categories: ["rce"] });
   recordFinding(cwd, {
-    title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e",
-    preAuth: true, impact: "rce-arbitrary",
+    title: "认证前 RCE", category: "rce", severity: "critical", file: "src/util/shell.c", line: 1, evidence: "e",
+    preAuth: true, impact: "rce-arbitrary", path: [
+      { file: "src/http/router.c", line: 1, detail: "public route" },
+      { file: "src/util/shell.c", line: 1, detail: "input reaches system" },
+    ],
   });
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!)[0]!.met, true);
   const onMet = blockGoal(cwd, "G-0001", "其实我需要一个实例才能确认这一条目标真的成立");
@@ -6363,8 +6422,11 @@ test("MEETING one goal never turns the remaining ones into a round-count stop", 
   }
   // One of the two goals lands. The tally is tracked (it is what `goalTally` reports).
   recordFinding(cwd, {
-    title: "认证前 RCE", category: "rce", severity: "critical", file: "a.py", line: 1, evidence: "e",
-    preAuth: true, impact: "rce-arbitrary",
+    title: "认证前 RCE", category: "rce", severity: "critical", file: "src/util/shell.c", line: 1, evidence: "e",
+    preAuth: true, impact: "rce-arbitrary", path: [
+      { file: "src/http/router.c", line: 1, detail: "public route" },
+      { file: "src/util/shell.c", line: 1, detail: "input reaches system" },
+    ],
   });
   modelActed();
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
@@ -8054,7 +8116,10 @@ test("a matched goal keeps pursuing and combining queued leads before completion
   assert.equal(goal.ok, true);
   const hit = recordFinding(cwd, {
     title: "direct execution", category: "rce", file: "src/util/shell.c", line: 1,
-    impact: "rce-arbitrary", preAuth: true, authPath: "direct",
+    impact: "rce-arbitrary", preAuth: true, authPath: "direct", path: [
+      { file: "src/http/router.c", line: 1, detail: "public entry" },
+      { file: "src/util/shell.c", line: 1, detail: "executes request input" },
+    ],
   });
   const lead = recordFinding(cwd, {
     title: "file read primitive", category: "file-read", file: "src/handlers/upload.c", line: 1,

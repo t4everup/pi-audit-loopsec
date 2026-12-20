@@ -226,6 +226,7 @@ fields on every tick:
 | clause | why |
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
+| located source-to-result `path` | every goal finding needs at least two located steps; a matching impact label or isolated sink is only a lead |
 | `via` chain matches | an SSRF-to-RCE goal needs an SSRF component and a later sink in the same `chainOf`, connected by located `path` steps |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs a recorded pre-auth bypass component |
@@ -239,7 +240,9 @@ because giving up is a decision the record cannot contradict. For public objecti
 reopens cited project files and checks that source and deployment references stay inside the project and
 their line numbers exist. This checks the coordinates, not the semantic validity of each call-flow hop.
 
-A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; irrelevant authentication boundaries may be excluded with evidence, and a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps. The report distinguishes a reached goal from the registered scope assessed; it does not claim that unregistered code was exhaustively audited.
+A matching finding is a milestone. Completion also requires the goal audit's entry, authentication, data-flow and sink coverage to be accounted for with locatable records; irrelevant authentication boundaries may be excluded with evidence, and a public objective adds deployment and version-baseline coverage. Open surface items and candidate chains remain visible as gaps.
+
+For goal runs, a bounded source scan independently lists likely entry registrations and sinks relevant to the declared impacts and required intermediate capabilities. The scan covers recognized source extensions, excludes tests and fixtures, and reports when its file or line budget is exhausted. Each candidate must be accounted for with a source-located observation, an assessed surface, or a finding path before the run can complete. The brief shows the pending coordinates and matching line so the auditor can inspect the surrounding code and record why a candidate matters or does not. These matches are review prompts, not vulnerability findings; unfamiliar frameworks, generated routes, oversized files, excluded directories, and deployment differences can still be missed. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
 
 ### Constraints — extracted first, injected above everything
 

@@ -514,10 +514,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             const title = goalMode ? [`/goalsec${actedOn()}`] : [];
             const scope = goalMode && Array.isArray(snapshot.loop?.goals)
               ? (() => {
-                  const audit = goalAuditReadiness(snapshot);
+                  const audit = goalAuditReadiness(snapshot, cwd);
                   return [
-                    `Goals: ${goalTally(goalStates(snapshot, snapshot.loop.goals))}`,
-                    `Scope: ${audit.complete ? "registered scope assessed" : audit.gaps.join("; ")}`,
+                    `Goals: ${goalTally(goalStates(snapshot, snapshot.loop.goals, cwd))}`,
+                    `Scope: ${audit.complete ? "source candidates reviewed" : audit.gaps.join("; ")}`,
                     `Verification: ${loadSettings(cwd, goalDir).settings.goalVerificationMode}`,
                   ];
                 })()
@@ -1300,7 +1300,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
           });
           ctx.ui.notify([
             `/goalsec ${settled.run} · ${after.loop.status} · ${settled.reason}`,
-            ...renderStopSummary(after),
+            ...renderStopSummary(after, ctx.cwd),
             report.ok ? `Report: ${report.value}` : `Report could not be written: ${report.errors.join("; ")}`,
           ].join("\n"), report.ok ? "info" : "error");
           goalSettlementReported = true;
@@ -1362,7 +1362,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
         // THE RUN'S OWN SUMMARY, in the notification and not only in the file. A bare reason line reads as
         // "nothing happened" even when the run produced three findings and refuted four routes — measured on a
         // real goal run that stopped with "0/1 目标达成" and had nothing else said about it.
-        const summary = renderStopSummary(after);
+        const summary = renderStopSummary(after, ctx.cwd);
         ctx.ui.notify(
           [
             `Audit ${result.action.toUpperCase()}: ${result.reason}`,
