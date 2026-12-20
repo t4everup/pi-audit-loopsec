@@ -9,7 +9,7 @@ export interface VerificationAdapter {
   call(projectRoot: string, source: SourceFile, target: SourceFile,
     from: PathPoint, to: PathPoint, carrier: string): HopVerification;
   flow(source: SourceFile, from: PathPoint, to: PathPoint, carrier: string): HopVerification;
-  terminal(source: SourceFile, point: PathPoint, impact: string, received: string): HopVerification;
+  terminal(source: SourceFile, point: PathPoint, impact: string, received: string, projectRoot?: string): HopVerification;
 }
 
 interface Definition { name: string; params: string[]; start: number; end: number; body: string }

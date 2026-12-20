@@ -241,17 +241,16 @@ their matches cannot silently complete an entry-to-sink path.
 | Go | Direct `net/http` handler registration, same-package direct calls, local flow, and executed `exec.Command(...).Run/Start/Output/CombinedOutput` or `http.Get` |
 | Java | Controller mapping, typed direct calls, local flow, and fully qualified `java.lang.Runtime.exec` or connected `java.net.URL` I/O |
 | C# | Direct Minimal API routes with `AllowAnonymous`, same-file calls, local flow, and fully qualified `System.Diagnostics.Process.Start` or `System.Net.Http.HttpClient.GetAsync` |
-| Kotlin | Spring controller mapping, same-file direct calls, local flow, and executed Java process or URL connection operations |
-| Ruby | Simple Sinatra route blocks, same-file direct calls, local flow, `Kernel.system`, and `Net::HTTP.get(URI.parse(...))` |
-| Rust | Direct axum route registration, same-file direct calls, local flow, started `std::process::Command`, and awaited `reqwest::get` |
+| Kotlin | Spring controller mapping and direct calls; parsed http4k route closures, request-field flow, local calls, `Runtime.exec`, `File.writeText`, and JDBC `Statement.execute` in checked forms |
+| Ruby | Simple Sinatra routes; parsed Rails route-to-controller binding, class-method calls with a request-controlled condition, `Marshal.load`, actual file writes, and shell calls inside a yielding local wrapper |
+| Rust | Direct and local-module axum routes, local flow, parsed multi-line `Command::new("sh").arg("-c").arg(format!(...)).output()` chains, and awaited `reqwest::get` |
 | Scala, Vue | Candidate scanning; path hops remain unverified |
 
-These are deliberately bounded source checks, not full language parsers or framework-wide authorization
-models. For example, a Go `exec.Command` object without execution and a Java `URL.openConnection()`
+These are deliberately bounded source checks. Kotlin, Ruby and Rust use a shared Tree-sitter syntax layer for the listed forms; syntax parsing does not provide complete symbol binding or framework-wide authorization models. For example, a Go `exec.Command` object without execution and a Java `URL.openConnection()`
 without I/O remain unverified. Built-in terminal API rules recognize narrow RCE, SSRF, file-write,
 deserialization and raw SQL execution forms. A constructor or query builder alone is not treated as an
 effect, and even an executed SQL call does not establish injection without data-flow evidence. Ruby filters,
-Rust layers, ambiguous bindings and guards remain unknown. Other impacts rely on the located path and cited evidence without an API-specific terminal
+Rust layers, ambiguous bindings and guards remain unknown. Parsed Rails route edges also need a separate authentication check before a pre-auth goal can close. Other impacts rely on the located path and cited evidence without an API-specific terminal
 verdict; the report does not claim such a check. Add a language by declaring its extensions and checks in the registry
 and implementing the `VerificationAdapter` interface in `structuredAdapters.ts`; the central path
 evaluator and report then use it without changing the goal contract. Unsupported constructs remain

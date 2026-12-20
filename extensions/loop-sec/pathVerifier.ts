@@ -522,7 +522,7 @@ export function verifyDeferredCallHop(projectRoot: string, from: PathPoint, to: 
 export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impact: string, received: string): HopVerification {
   const source = readSource(projectRoot, point);
   const adapter = source && adapterFor(source.language);
-  if (source && adapter) return adapter.terminal(source, point, impact, received);
+  if (source && adapter) return adapter.terminal(source, point, impact, received, projectRoot);
   const definition = source && definitionAt(source, point.line - 1);
   const enclosing = source && (definition ?? enclosingDefinition(source, point.line - 1));
   if (!source || !enclosing || (definition && !definition.params.includes(received))) {

@@ -23,7 +23,9 @@ if (!Number.isInteger(repeats) || repeats < 1 || repeats > 20) {
   throw new Error("LOOPSEC_BENCH_REPEATS must be an integer from 1 to 20");
 }
 const overrides = new Map<string, string>();
+const check = process.argv.includes("--check");
 for (const argument of process.argv.slice(2)) {
+  if (argument === "--check") continue;
   const [id, root] = argument.split("=", 2);
   if (!id || !root) throw new Error(`Expected project-id=/absolute/project/path, got ${argument}`);
   overrides.set(id, root);
@@ -92,7 +94,23 @@ const results = manifest.projects.map((project) => {
 });
 
 process.stdout.write(JSON.stringify({
-  kind: "source-check-benchmark", benchmarkRevision: 2,
+  kind: "source-check-benchmark", benchmarkRevision: 3,
   note: "Candidate review noise is not a reported vulnerability false-positive rate. scanMs and verificationMs exclude model reasoning and full audit time.",
   results,
 }, null, 2) + "\n");
+
+if (check) {
+  const protectedProjects = new Set([
+    "kotlin-http4k-webgoat", "kotlin-spring-guide", "ruby-railsgoat", "ruby-sinatra",
+    "rust-axum-vuln-lab", "rust-web-example",
+  ]);
+  const missing = [...protectedProjects].filter((id) => !results.some((item) => item.project === id));
+  const regressions = results.filter((result) => protectedProjects.has(result.project) && (
+    result.candidateRecall.found !== result.candidateRecall.total ||
+    result.chainMisses.missed > 0 || result.chainMisconnections.wrong > 0 ||
+    result.terminalMisses.missed > 0 || result.terminalOverclaims.wrong > 0));
+  if (missing.length > 0 || regressions.length > 0) {
+    process.stderr.write(`Language benchmark regression: ${[...missing, ...regressions.map((item) => item.project)].join(", ")}\n`);
+    process.exitCode = 1;
+  }
+}

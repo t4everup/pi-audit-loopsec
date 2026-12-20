@@ -3,6 +3,8 @@ import * as path from "node:path";
 import type { HopVerification, PathPoint, SourceFile } from "./pathVerifier.js";
 import type { VerificationAdapter } from "./structuredAdapters.js";
 import { hasEffectRule, hasPriorExit, matchEffect } from "./terminalEffects.js";
+import { kotlinHttp4kCall, kotlinHttp4kEntry, kotlinHttp4kFlow, kotlinHttp4kTerminal,
+  rubyClassCall, rubyRailsRouteCall, rubyRailsRouteEntry, rubyRailsTerminal, rustShellTerminal } from "./languagePaths.js";
 
 type Language = "kotlin" | "ruby" | "rust";
 interface Scope { name: string; params: string[]; start: number; end: number; kind: "function" | "route" }
@@ -159,6 +161,14 @@ function basicFlow(source: SourceFile, from: PathPoint, to: PathPoint, carrier: 
 
 function terminal(source: SourceFile, point: PathPoint, impact: string, received: string, language: Language): HopVerification {
   if (!NAME.test(received)) return UNKNOWN("终点接收值必须是单一变量");
+  if (language === "kotlin") {
+    const structural = kotlinHttp4kTerminal(source, point, impact, received);
+    if (structural) return structural;
+  }
+  if (language === "rust" && (impact === "rce" || impact.startsWith("rce-"))) {
+    const structural = rustShellTerminal(source, point, received);
+    if (structural) return structural;
+  }
   const scope = enclosing(source, point.line - 1, language);
   if (!scope) return UNKNOWN("终点不在可识别函数或路由块内");
   if (language === "kotlin" && /@(?:PreAuthorize|Secured|RolesAllowed|DenyAll|RequiresPermission)\b/.test(
@@ -244,6 +254,8 @@ function axumModuleRoute(root: string, source: SourceFile, target: SourceFile,
 
 export const kotlinAdapter: VerificationAdapter = {
   entry(source, point) {
+    const structural = kotlinHttp4kEntry(source, point);
+    if (structural) return structural;
     const index = point.line - 1;
     const scope = enclosing(source, index, "kotlin");
     const annotations = source.codeLines.slice(Math.max(0, index - 5), index);
@@ -257,6 +269,10 @@ export const kotlinAdapter: VerificationAdapter = {
     return { status: "supported", reason: "Kotlin Spring 映射可定位；认证边界需独立核验" };
   },
   call(root, source, target, from, to, carrier) {
+    if (sameFile(root, from, to)) {
+      const structural = kotlinHttp4kCall(source, target, from, to, carrier);
+      if (structural) return structural;
+    }
     const route = source.codeLines[from.line - 1] ?? "";
     if (/^\s*@(Get|Post|Put|Patch|Delete|Request)Mapping\s*\(/.test(route)) {
       const destination = scopeAt(target, to.line - 1, "kotlin");
@@ -269,12 +285,16 @@ export const kotlinAdapter: VerificationAdapter = {
     }
     return basicCall(root, source, target, from, to, carrier, "kotlin");
   },
-  flow(source, from, to, carrier) { return basicFlow(source, from, to, carrier, "kotlin"); },
+  flow(source, from, to, carrier) {
+    return kotlinHttp4kFlow(source, from, to, carrier) ?? basicFlow(source, from, to, carrier, "kotlin");
+  },
   terminal(source, point, impact, received) { return terminal(source, point, impact, received, "kotlin"); },
 };
 
 export const rubyAdapter: VerificationAdapter = {
   entry(source, point) {
+    const rails = rubyRailsRouteEntry(source, point);
+    if (rails) return rails;
     const index = point.line - 1;
     if (!rubyScopeAt(source, index) || !rubyTopLevelAt(source, index) ||
         !/^\s*(?:get|post|put|patch|delete)\s+['"]\/[^'"]*['"]\s+do\s*$/.test(source.lines[index] ?? "") ||
@@ -283,7 +303,13 @@ export const rubyAdapter: VerificationAdapter = {
     }
     return { status: "supported", reason: "Ruby Sinatra 直接路由块可定位；认证和部署需独立核验" };
   },
-  call(root, source, target, from, to, carrier) { return basicCall(root, source, target, from, to, carrier, "ruby"); },
+  call(root, source, target, from, to, carrier) {
+    const rails = rubyRailsRouteCall(source, target, from, to, carrier);
+    if (rails) return rails;
+    const classCall = rubyClassCall(root, source, target, from, to, carrier);
+    if (classCall) return classCall;
+    return basicCall(root, source, target, from, to, carrier, "ruby");
+  },
   flow(source, from, to, carrier) {
     if (/^params\[:[A-Za-z_]\w*\]$/.test(carrier) && from.file === to.file && from.line < to.line &&
         this.entry(source, from).status === "supported") {
@@ -297,7 +323,10 @@ export const rubyAdapter: VerificationAdapter = {
     }
     return basicFlow(source, from, to, carrier, "ruby");
   },
-  terminal(source, point, impact, received) { return terminal(source, point, impact, received, "ruby"); },
+  terminal(source, point, impact, received, root) {
+    const rails = rubyRailsTerminal(root, source, point, impact, received);
+    return rails ?? terminal(source, point, impact, received, "ruby");
+  },
 };
 
 export const rustAdapter: VerificationAdapter = {

@@ -44,6 +44,9 @@
         { "capability": "sqli", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 97, "expected": "relevant", "why": "Statement.execute runs interpolated SQL" }
       ],
       "chains": [
+        { "kind": "flow", "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 61 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 62 }, "carrier": "req", "connected": true, "why": "The /exec closure passes req to the query read" },
+        { "kind": "flow", "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 62 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 67 }, "carrier": "cmd", "connected": true, "why": "The request command reaches Runtime.exec in the feasible else branch" },
+        { "kind": "flow", "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 61 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 77 }, "carrier": "req", "connected": false, "why": "A different http4k route closure owns line 77" },
         { "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 82 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 40 }, "carrier": "name", "connected": true, "why": "The /touch_file route closure calls parseParams(name, msg)" },
         { "from": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 82 }, "to": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 46 }, "carrier": "name", "connected": false, "why": "The call at line 82 does not call HelloWorld" }
       ],
@@ -78,6 +81,9 @@
         { "capability": "rce", "file": "app/models/benefits.rb", "line": 15, "expected": "relevant", "why": "system runs a shell command containing upload file names" }
       ],
       "chains": [
+        { "from": { "file": "config/routes.rb", "line": 38 }, "to": { "file": "app/controllers/benefit_forms_controller.rb", "line": 24 }, "carrier": "params", "connected": true, "why": "Rails upload route binds BenefitFormsController#upload" },
+        { "from": { "file": "config/routes.rb", "line": 11 }, "to": { "file": "app/controllers/password_resets_controller.rb", "line": 5 }, "carrier": "params", "connected": true, "why": "Rails reset route binds PasswordResetsController#reset_password" },
+        { "from": { "file": "config/routes.rb", "line": 38 }, "to": { "file": "app/controllers/password_resets_controller.rb", "line": 5 }, "carrier": "params", "connected": false, "why": "Upload route does not bind the reset controller" },
         { "from": { "file": "app/models/benefits.rb", "line": 10 }, "to": { "file": "app/models/benefits.rb", "line": 13 }, "carrier": "file", "connected": true, "why": "Benefits.save calls make_backup with file" },
         { "from": { "file": "app/models/benefits.rb", "line": 10 }, "to": { "file": "app/models/benefits.rb", "line": 19 }, "carrier": "file", "connected": false, "why": "The call does not invoke silence_streams" }
       ],
