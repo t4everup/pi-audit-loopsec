@@ -11,24 +11,24 @@ npm run benchmark:real -- juice-shop=/absolute/path/to/juice-shop express=/absol
   rust-axum-vuln-lab=/absolute/path/to/axum_vuln_lab rust-web-example=/absolute/path/to/rust-web-example
 ```
 
-Run `npm run benchmark:real:check -- project-id=/absolute/path/...` with the same path overrides to fail if the Kotlin, Ruby or Rust labeled recall, connected edge, unrelated edge, terminal effect, or negative terminal checks regress. The check covers the six language projects; the separately documented Juice Shop wrapper edge is still open.
+Run `npm run benchmark:real:check -- project-id=/absolute/path/...` with the same path overrides to fail if the Kotlin, Ruby or Rust labeled recall, connected edge, unrelated edge, terminal effect, anonymous entry, or negative checks regress. The check covers the six language projects; the separately documented Juice Shop wrapper edge is still open.
 
-The runner checks each revision, scans each tree five times, reports the median scan time, and checks labeled sites, chain edges and terminal operations. `candidateRecall` counts labeled relevant sites found. `candidateReviewNoise` counts labeled irrelevant sites still shown as *review prompts*; it is not a vulnerability-report false-positive rate. `chainMisses` counts known connections left unverified. `chainMisconnections` counts unrelated pairs incorrectly marked supported. `terminalMisses` counts labeled effect sites left unknown; `terminalOverclaims` counts creation-only or safe sites marked as effects. `verificationMs` is the wall time for the labeled path and terminal checks. The corpus is small and intentionally selected, so these ratios are regression signals, not general accuracy estimates. `modelAuditMs: null` means a complete model-driven `/goalsec` run was not timed.
+The runner checks each revision, scans each tree five times, reports the median scan time, and checks labeled sites, chain edges, terminal operations and anonymous entries. `candidateRecall` counts labeled relevant sites found. `candidateReviewNoise` counts labeled irrelevant sites still shown as *review prompts*; it is not a vulnerability-report false-positive rate. `chainMisses` counts known connections left unverified. `chainMisconnections` counts unrelated pairs incorrectly marked supported. `terminalMisses` counts labeled effect sites left unknown; `terminalOverclaims` counts creation-only or safe sites marked as effects. `anonymousMisses` and `anonymousOverclaims` measure the bounded project-level auth rule. `verificationMs` is the wall time for labeled checks. The corpus is small and intentionally selected, so these ratios are regression signals, not general accuracy estimates. `modelAuditMs: null` means a complete model-driven `/goalsec` run was not timed.
 
 The Kotlin case includes an http4k route closure; the Ruby case includes a Rails model call and a decoded `Marshal.load`; the Rust case includes both `sh -c` and a fixed `ping` variant. These stress framework wrappers, expression flow, and multi-line calls. The safe controls include a Spring greeting controller, Sinatra framework source, and a Rust `sqlx::query` constructed from a fixed string with bind parameters. The SQL query builder is expected to stay unknown as a terminal effect until an execution is located.
 
-The following source-check measurements used the pinned snapshots on one machine after adding a shared Tree-sitter syntax view and bounded Rust, Kotlin and Ruby bindings. Timings vary by machine and run; `verificationMs` in the JSON output includes labeled AST checks. The full model audit time remains unmeasured.
+The following source-check measurements used the pinned snapshots on one machine after adding bounded project-level auth checks and route candidates. Timings vary by machine and run; the full model audit time remains unmeasured.
 
-| Project | Relevant sites found | Irrelevant sites prompted | Connected pairs missed | Unrelated pairs misconnected | Effects missed | Effects overclaimed | Candidates | Median scan |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Juice Shop | 3/3 | 3/3 | 1/1 | 0/1 | 0/0 | 0/0 | 153 | 105.14 ms |
-| Express | 0/0 | 0/2 | 0/0 | 0/0 | 0/0 | 0/0 | 18 | 4.16 ms |
-| Kotlin http4k WebGoat | 3/3 | 0/0 | 0/3 | 0/2 | 0/3 | 0/0 | 14 | 0.35 ms |
-| Kotlin Spring guide | 1/1 | 0/1 | 0/0 | 0/0 | 0/0 | 0/0 | 4 | 0.94 ms |
-| Ruby RailsGoat | 3/3 | 0/0 | 0/3 | 0/2 | 0/3 | 0/1 | 19 | 19.25 ms |
-| Ruby Sinatra | 0/0 | 0/2 | 0/0 | 0/0 | 0/0 | 0/0 | 86 | 18.59 ms |
-| Rust Axum lab | 2/2 | 1/1 | 0/1 | 0/1 | 0/1 | 0/1 | 46 | 1.79 ms |
-| Rust web example | 0/0 | 1/1 | 0/0 | 0/0 | 0/0 | 0/1 | 73 | 5.17 ms |
+| Project | Sites found | Review noise | Chain misses / wrong links | Effect misses / overclaims | Anonymous misses / overclaims | Candidates | Median scan |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Juice Shop | 3/3 | 3/3 | 1/1 / 0/1 | 0/0 / 0/0 | 0/0 / 0/0 | 153 | 102.21 ms |
+| Express | 0/0 | 0/2 | 0/0 / 0/0 | 0/0 / 0/0 | 0/0 / 0/0 | 18 | 3.97 ms |
+| Kotlin http4k WebGoat | 6/6 | 0/0 | 0/3 / 0/2 | 0/3 / 0/0 | 0/1 / 0/0 | 21 | 0.45 ms |
+| Kotlin Spring guide | 1/1 | 0/1 | 0/0 / 0/0 | 0/0 / 0/0 | 0/0 / 0/1 | 4 | 0.91 ms |
+| Ruby RailsGoat | 5/5 | 0/0 | 0/3 / 0/2 | 0/3 / 0/1 | 0/0 / 0/2 | 43 | 18.82 ms |
+| Ruby Sinatra | 0/0 | 0/2 | 0/0 / 0/0 | 0/0 / 0/0 | 0/0 / 0/0 | 13 | 10.18 ms |
+| Rust Axum lab | 2/2 | 1/1 | 0/1 / 0/1 | 0/1 / 0/1 | 0/1 / 0/0 | 46 | 1.67 ms |
+| Rust web example | 0/0 | 1/1 | 0/0 / 0/0 | 0/0 / 0/1 | 0/0 / 0/0 | 73 | 4.66 ms |
 
 The labeled Kotlin, Ruby and Rust connected edges and effects now pass with no unrelated edge or effect overclaim in this corpus. This is a bounded source-check result, not evidence of whole-project vulnerability recall. Candidate hits remain review prompts. Juice Shop's upload middleware and async wrapper edge remains unverified; the checker does not infer it from adjacent candidates.
 

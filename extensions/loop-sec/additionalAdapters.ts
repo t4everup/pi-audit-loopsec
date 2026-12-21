@@ -334,6 +334,16 @@ export const rustAdapter: VerificationAdapter = {
     const raw = source.lines[point.line - 1] ?? "";
     const code = source.codeLines[point.line - 1] ?? "";
     const scope = enclosing(source, point.line - 1, "rust");
+    if (/^\s*\.route\s*\(/.test(code)) {
+      const route = /^\s*\.route\s*\(\s*"\/[^"\n]*"\s*,\s*(?:get|post|put|patch|delete)\s*\(\s*(?:[A-Za-z_]\w*::)?[A-Za-z_]\w*\s*\)\s*\)\s*[,;]?\s*$/.test(raw);
+      const prior = source.codeLines.slice(Math.max(0, point.line - 46), point.line - 1);
+      const router = prior.findLastIndex((line) => /\blet\s+[A-Za-z_]\w*\s*=\s*(?:axum::)?Router::new\s*\(\s*\)/.test(line));
+      if (route && scope && router >= 0 && !source.codeLines.some((line) => /#\s*\[\s*cfg\b/.test(line)) &&
+          prior.slice(router + 1).every((line) => !line.trim() || /^\s*\.route\s*\(/.test(line))) {
+        return { status: "supported", reason: "Axum Router::new 的直接 .route 注册链可定位；layer 与认证仍需独立核验" };
+      }
+      return UNKNOWN("Rust Axum 链式路由注册无法唯一绑定到 Router::new");
+    }
     if (!/\baxum::Router::new\(\)\.route\s*\(/.test(code) ||
         !/\baxum::Router::new\(\)\.route\s*\(\s*"\/[^\"]*"\s*,\s*axum::routing::(?:get|post|put|patch|delete)\([A-Za-z_]\w*\)\s*\)/.test(raw) ||
         !scope || source.codeLines.some((line) => /#\s*\[\s*cfg\b/.test(line)) ||

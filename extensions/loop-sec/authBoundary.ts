@@ -6,8 +6,8 @@ import { loadSettings } from "./settings.js";
 import { codeOnly, verifyStaticPublicEntry, type HopVerification, type PathPoint } from "./pathVerifier.js";
 import { languageForFile } from "./languageRegistry.js";
 
-type CheckedLanguage = "java" | "kotlin" | "ruby" | "rust";
-const CHECKED = new Set<CheckedLanguage>(["java", "kotlin", "ruby", "rust"]);
+type CheckedLanguage = "java" | "kotlin" | "ruby" | "rust" | "brace" | "python";
+const CHECKED = new Set<CheckedLanguage>(["java", "kotlin", "ruby", "rust", "brace", "python"]);
 const UNKNOWN = (reason: string): HopVerification => ({ status: "unknown", reason });
 
 /** Only these adapters currently have an independently checked project-level anonymous-entry rule. */
@@ -107,6 +107,114 @@ function springAnonymous(projectRoot: string, point: PathPoint, language: "java"
   return { status: "supported", reason: `Spring 请求级规则明确放行 ${route}，且未发现其他安全过滤链或自定义过滤器` };
 }
 
+function http4kAnonymous(projectRoot: string, point: PathPoint): HopVerification {
+  const sources = languageSources(projectRoot, "kotlin");
+  if (!sources) return UNKNOWN("http4k 项目级装配扫描未完成");
+  const production = sources.filter((source) => !/(?:^|\/)(?:test|tests|spec)\//.test(source.file));
+  if (production.length !== 1 || path.resolve(projectRoot, production[0]!.file) !== path.resolve(projectRoot, point.file)) {
+    return UNKNOWN("http4k 路由可能受其他源码文件的过滤器或服务器装配影响");
+  }
+  const source = production[0]!;
+  const raw = source.lines.join("\n");
+  const code = source.code.join("\n");
+  const line = source.lines[point.line - 1] ?? "";
+  const routeFunction = /^\s*fun\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*:\s*HttpHandler\s*\{/.exec(
+    source.lines.slice(0, point.line - 1).findLast((item) => /^\s*fun\s+\w+\s*\([^)]*\)\s*:\s*HttpHandler\s*\{/.test(item)) ?? "");
+  if (!/^\s*["'][^"']+["']\s+bind\s+(?:GET|POST|PUT|PATCH|DELETE)\s+to\s*\{/.test(line) ||
+      !/^\s*import\s+org\.http4k\.routing\.(?:bind|routes)\s*$/m.test(raw) || !routeFunction ||
+      !new RegExp(`\\b${routeFunction[1]}\\s*\\([^)]*\\)\\s*\\.asServer\\s*\\(`).test(code) ||
+      /\b(?:Filter|ServerFilters|RequestContext|SecurityFilter|Middleware)\b|\.then\s*\(/.test(code)) {
+    return UNKNOWN("http4k 直接路由到服务器的无过滤器装配无法唯一确认");
+  }
+  let depth = 0;
+  let closed = false;
+  const body: string[] = [];
+  for (let index = point.line - 1; index < source.code.length; index++) {
+    const part = source.code[index]!;
+    body.push(part);
+    for (const char of part.slice(index === point.line - 1 ? part.indexOf("{") : 0)) {
+      if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) { closed = true; break; }
+    }
+    if (closed) break;
+  }
+  if (!closed || /\b(?:auth|authenticate|authorize|session|token|password|credential|currentUser|admin)\b/i.test(body.join("\n"))) {
+    return UNKNOWN("http4k 路由闭包存在未核验的认证逻辑或结构不完整");
+  }
+  return { status: "supported", reason: "单文件 http4k routes 直接交给 asServer，路由闭包无识别到的认证检查或全局过滤器" };
+}
+
+function axumProjectAnonymous(projectRoot: string, point: PathPoint): HopVerification {
+  const sources = languageSources(projectRoot, "rust");
+  if (!sources) return UNKNOWN("Axum 项目级 layer 扫描未完成");
+  const main = sources.find((source) => path.resolve(projectRoot, source.file) === path.resolve(projectRoot, point.file));
+  if (!main || !/(?:^|\/)src\/main\.rs$/.test(main.file) ||
+      !/^\s*\.route\s*\(\s*["']\/[^"']+["']/.test(main.lines[point.line - 1] ?? "")) {
+    return UNKNOWN("Axum 路由不在可静态绑定的 main.rs 注册链中");
+  }
+  const code = main.code.join("\n");
+  const created = /\blet\s+app\s*=\s*(?:axum::)?Router::new\s*\(\s*\)/g;
+  const served = /\baxum::serve\s*\(\s*[A-Za-z_]\w*\s*,\s*app\s*\)/g;
+  const mainDeclaration = /\b(?:async\s+)?fn\s+main\s*\([^)]*\)\s*\{/g;
+  const mainStart = mainDeclaration.exec(code);
+  let mainEnd = -1;
+  if (mainStart) {
+    let depth = 0;
+    for (let index = mainStart.index + mainStart[0].length - 1; index < code.length; index++) {
+      if (code[index] === "{") depth++;
+      else if (code[index] === "}" && --depth === 0) { mainEnd = index; break; }
+    }
+  }
+  const first = created.exec(code);
+  const use = served.exec(code);
+  const at = main.code.slice(0, point.line - 1).join("\n").length;
+  if (!mainStart || mainDeclaration.exec(code) || mainEnd < 0 || !first || created.exec(code) ||
+      !use || served.exec(code) || first.index <= mainStart.index || use.index >= mainEnd ||
+      first.index >= at || use.index <= at ||
+      sources.some((source) => source.code.some((line) =>
+        /\.\s*(?:layer|route_layer|nest|merge)\s*\(|\b(?:middleware::from_fn|ServiceBuilder)\b|#\s*\[\s*cfg\b/.test(line)))) {
+    return UNKNOWN("Axum 存在未核验的 layer、嵌套路由或动态装配");
+  }
+  return { status: "supported", reason: "main.rs 的单一 Router::new 路由链直接交给 axum::serve，未发现 layer 或嵌套装配" };
+}
+
+function railsAnonymous(projectRoot: string, point: PathPoint): HopVerification {
+  const sources = languageSources(projectRoot, "ruby");
+  if (!sources) return UNKNOWN("Rails 项目级 callback 扫描未完成");
+  const routes = sources.find((source) => source.file === "config/routes.rb");
+  const mapping = /^\s*(?:get|post|put|patch|delete)\s+["'][^"']+["']\s*=>\s*["']([a-z_]+)#([a-z_]+)["']\s*$/.exec(
+    routes?.lines[point.line - 1] ?? "");
+  if (!routes || !mapping || /\b(?:authenticate|constraints|scope)\b/.test(routes.code.join("\n"))) {
+    return UNKNOWN("Rails 路由映射或路由级认证包装无法唯一确认");
+  }
+  const controller = sources.find((source) => source.file === `app/controllers/${mapping[1]}_controller.rb`);
+  const application = sources.find((source) => source.file === "app/controllers/application_controller.rb");
+  const expectedClass = mapping[1]!.split("_").map((part) => part[0]?.toUpperCase() + part.slice(1)).join("") + "Controller";
+  if (!controller || !application ||
+      !new RegExp(`\\bclass\\s+${expectedClass}\\s*<\\s*ApplicationController\\b`).test(controller.code.join("\n")) ||
+      !/\bclass\s+ApplicationController\s*<\s*ActionController::Base\b/.test(application.code.join("\n")) ||
+      !new RegExp(`\\bdef\\s+${mapping[2]}\\b`).test(controller.code.join("\n")) ||
+      sources.some((source) => source.code.some((line) => /\bconfig\.middleware\.|\bRack::Auth\b/.test(line)))) {
+    return UNKNOWN("Rails 控制器继承、动作或 Rack 中间件无法独立确认");
+  }
+  const callbackLines = [application, controller].flatMap((source) => source.lines.flatMap((line, index) =>
+    /\b(?:before_action|around_action|prepend_before_action|before_filter|around_filter)\b/.test(source.code[index] ?? "")
+      ? [line] : []));
+  const callbackNames = callbackLines.map((line) => [...line.matchAll(/:([A-Za-z_]\w*)/g)].map((match) => match[1]!));
+  const callbacks = callbackNames.flat();
+  const skipped = new Set(controller.lines.flatMap((line, index) =>
+    /^\s*skip_before_action\b/.test(controller.code[index] ?? "") && !/\b(?:only|except|if|unless)\s*:/.test(line)
+      ? [...line.matchAll(/:([A-Za-z_]\w*)/g)].map((match) => match[1]!) : []));
+  const remaining = callbacks.filter((name) => !skipped.has(name));
+  if ([application, controller].some((source) => source.code.some((line) => /\b(?:around_action|around_filter)\b/.test(line))) ||
+      callbackNames.some((names) => names.length === 0) || remaining.length > 0 ||
+      [application, controller].some((source) => source.code.some((line) =>
+    /^\s*(?:include|extend|prepend|rescue_from)\b/.test(line)))) {
+    return UNKNOWN(`Rails 路由仍有未核验的回调或模块：${remaining.join(", ") || "动态包装"}`);
+  }
+  return { status: "supported", reason: "Rails 路由绑定的控制器动作已定位，继承回调全部明确跳过且无识别到的 Rack 包装" };
+}
+
 function singleFileAnonymous(projectRoot: string, point: PathPoint, language: "ruby" | "rust"): HopVerification {
   const sources = languageSources(projectRoot, language);
   if (!sources) return UNKNOWN(`${language} 项目级过滤器扫描未完成`);
@@ -123,13 +231,66 @@ function singleFileAnonymous(projectRoot: string, point: PathPoint, language: "r
   return { status: "supported", reason: `${language} 单文件直接路由未发现项目级认证包装；仅支持这一静态装配形式` };
 }
 
+function singleFileExpressAnonymous(projectRoot: string, point: PathPoint): HopVerification {
+  const sources = languageSources(projectRoot, "brace");
+  if (!sources) return UNKNOWN("JavaScript/TypeScript 项目级中间件扫描未完成");
+  const scripts = sources.filter((source) => /\.[cm]?[jt]sx?$/.test(source.file));
+  if (scripts.length !== 1 || path.resolve(projectRoot, scripts[0]!.file) !== path.resolve(projectRoot, point.file)) {
+    return UNKNOWN("JavaScript/TypeScript 路由可能受其他源码文件的中间件或路由装配影响");
+  }
+  const source = scripts[0]!;
+  const line = source.lines[point.line - 1] ?? "";
+  const code = source.code.join("\n");
+  const raw = source.lines.join("\n");
+  if (!/(?:^|\n)\s*(?:import\s+express\s+from\s*["']express["']|const\s+express\s*=\s*require\s*\(\s*["']express["']\s*\))/m.test(raw) ||
+      !/(?:^|\n)\s*const\s+app\s*=\s*express\s*\(\s*\)/.test(code)) {
+    return UNKNOWN("Express app 实例无法在单文件中绑定");
+  }
+  const registration = /^\s*app\.(?:get|post|put|patch|delete)\s*\(\s*["']\/[^"']*["']\s*,\s*([A-Za-z_$][\w$]*)\s*\)\s*;?\s*$/.exec(line);
+  if (!registration || !new RegExp(`(?:^|\\n)\\s*(?:async\\s+)?function\\s+${registration[1]}\\s*\\(`).test(code)) {
+    return UNKNOWN("Express 路由不是可唯一绑定的单处理函数注册");
+  }
+  if (/\b(?:app|router)\s*\.\s*(?:use|all|route)\s*\(|\bapp\s*\.\s*(?:get|post|put|patch|delete)\s*=|\b(?:requireAuth|authenticate|authorize|passport|middleware|beforeEach|express\.Router|session|jwt|token|authorization)\b|\breq\s*\.\s*(?:user|isAuthenticated)\b/i.test(code)) {
+    return UNKNOWN("Express 项目存在未核验的认证中间件或路由装配");
+  }
+  return { status: "supported", reason: "单文件 Express app 路由无中间件注册且仅有一个处理函数" };
+}
+
+function pythonAnonymous(projectRoot: string, point: PathPoint): HopVerification {
+  const sources = languageSources(projectRoot, "python");
+  if (!sources) return UNKNOWN("Python 项目级认证包装扫描未完成");
+  const route = sources.find((source) => path.resolve(projectRoot, source.file) === path.resolve(projectRoot, point.file));
+  if (!route || !/^\s*(?:async\s+)?def\s+\w+\s*\(/.test(route.code[point.line - 1] ?? "")) {
+    return UNKNOWN("Python 路由处理函数无法唯一定位");
+  }
+  const preceding = route.lines.slice(Math.max(0, point.line - 5), point.line - 1)
+    .filter((line) => line.trim() && !/^\s*#/.test(line));
+  const decorators = preceding.filter((line) => /^\s*@/.test(line));
+  if (decorators.length !== 1 || preceding.at(-1) !== decorators[0] ||
+      !/^\s*@\s*(?:app|router|blueprint)\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/.test(decorators[0]!)) {
+    return UNKNOWN("Python 路由存在额外装饰器或没有直接路由装饰器");
+  }
+  if (sources.some((source) => source.code.some((line) =>
+    /\b(?:before_request|middleware|add_middleware|wsgi_app|login_required|permission_required|authentication_classes|permission_classes|LoginRequiredMixin|AuthenticationMiddleware)\b/i.test(line)))) {
+    return UNKNOWN("Python 项目存在未核验的全局或路由级认证机制");
+  }
+  return { status: "supported", reason: "Python 直接路由装饰器无其他包装，项目源码未发现认证中间件" };
+}
+
 /** A supported route alone is not evidence that an unauthenticated request can reach it. */
 export function verifyStaticAnonymousEntry(projectRoot: string, point: PathPoint): HopVerification {
   const language = languageForFile(point.file)?.verifier;
   if (!hasAnonymousEntryCheck(point.file)) return UNKNOWN("该语言尚无独立的项目级认证边界规则");
   const entry = verifyStaticPublicEntry(projectRoot, point);
   if (entry.status !== "supported") return entry;
-  if (language === "java" || language === "kotlin") return springAnonymous(projectRoot, point, language);
-  if (language === "ruby" || language === "rust") return singleFileAnonymous(projectRoot, point, language);
+  if (language === "java") return springAnonymous(projectRoot, point, language);
+  if (language === "kotlin") return routePath(projectRoot, point)
+    ? springAnonymous(projectRoot, point, language) : http4kAnonymous(projectRoot, point);
+  if (language === "rust") return /(?:^|\/)src\/main\.rs$/.test(point.file)
+    ? axumProjectAnonymous(projectRoot, point) : singleFileAnonymous(projectRoot, point, language);
+  if (language === "ruby") return /(?:^|\/)config\/routes\.rb$/.test(point.file)
+    ? railsAnonymous(projectRoot, point) : singleFileAnonymous(projectRoot, point, language);
+  if (language === "brace" && /\.[cm]?[jt]sx?$/.test(point.file)) return singleFileExpressAnonymous(projectRoot, point);
+  if (language === "python") return pythonAnonymous(projectRoot, point);
   return UNKNOWN("无法定位语言专项认证规则");
 }

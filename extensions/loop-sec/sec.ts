@@ -56,8 +56,8 @@ import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry,
-  verifyStoredFileHop, verifyTerminalImpact } from "./pathVerifier.js";
-import { hasAnonymousEntryCheck, verifyStaticAnonymousEntry } from "./authBoundary.js";
+  verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
+import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import {
@@ -1382,6 +1382,19 @@ function locatedChain(f: SecFinding): boolean {
     typeof step.line === "number" && Number.isInteger(step.line) && step.line > 0);
 }
 
+function verifyPathEdge(projectRoot: string, from: SecFindingStep, to: SecFindingStep): HopVerification {
+  const link = from.toNext;
+  if (!link || !from.file || !from.line || !to.file || !to.line) {
+    return { status: "unknown", reason: "缺少可定位的路径边" };
+  }
+  const source = { file: from.file, line: from.line };
+  const target = { file: to.file, line: to.line };
+  return link.kind === "flow" ? verifyLocalFlowHop(projectRoot, source, target, link.carrier)
+    : link.kind === "storage" ? verifyStoredFileHop(projectRoot, source, target, link.carrier, link.transfer)
+      : link.kind === "trigger" ? verifyDeferredCallHop(projectRoot, source, target, link.carrier, link.transfer)
+        : verifyDirectCallHop(projectRoot, source, target, link.carrier);
+}
+
 /** Every adjacent transition needs independent, located evidence at both ends. */
 function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: string): string[] {
   if (!locatedChain(f)) return ["缺少从入口到结果的可定位完整路径"];
@@ -1431,24 +1444,15 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
     })) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少独立的触发点证据`);
     if (projectRoot && from.file && from.line && to.file && to.line) {
       const kind = link.kind ?? "call";
-      const verified = kind === "call" ? verifyDirectCallHop(projectRoot,
-        { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) :
-        kind === "flow" ? verifyLocalFlowHop(projectRoot,
-          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier) :
-        kind === "storage" ? verifyStoredFileHop(projectRoot,
-          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier, link.transfer) :
-        verifyDeferredCallHop(projectRoot,
-          { file: from.file, line: from.line }, { file: to.file, line: to.line }, link.carrier, link.transfer);
+      const verified = verifyPathEdge(projectRoot, from, to);
       if (verified.status !== "supported") gaps.push(`第 ${index + 1}→${index + 2} 跳${kind === "storage" ? "写入到读取" : kind === "trigger" ? "后续事件触发" : ""}源码关系未证实：${verified.reason}`);
       previousReceived = verified.status === "supported" ? verified.received : undefined;
       if (index === f.path!.length - 2) terminalReceived = verified?.received;
     }
   }
-  // A terminal API rule exists only for these impacts. Other outcomes still rely on
-  // the located, independently checked path; do not invent an API verdict for them.
-  if (projectRoot && terminalReceived && f.impact &&
-      (f.impact === "ssrf" || f.impact === "rce" || f.impact.startsWith("rce-") ||
-        f.impact === "file-write" || f.impact === "deserialization" || f.impact === "sqli")) {
+  // Every outcome needs a checked effect. An unsupported impact stays open.
+  if (projectRoot && f.impact && !terminalReceived) gaps.push("终点缺少上一跳传入的载体");
+  if (projectRoot && terminalReceived && f.impact) {
     const last = f.path!.at(-1)!;
     const terminal = verifyTerminalImpact(projectRoot, { file: last.file!, line: last.line! }, f.impact, terminalReceived);
     if (terminal.status !== "supported") gaps.push(`终点能力未证实：${terminal.reason}`);
@@ -1465,8 +1469,8 @@ function pathTransitionText(step: SecFindingStep): string {
   return `→ ${link.kind ?? "call"}/${link.status}: ${link.carrier} — ${link.note}${transfer} [${link.evidenceIds.join(", ")}]`;
 }
 
-function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
-  if (f.authPath !== "bypass" || !locatedChain(f) || !snapshot || (f.chainOf?.length ?? 0) < 2) return false;
+function bypassChain(f: SecFinding, snapshot?: TreeSnapshot, projectRoot?: string): boolean {
+  if (f.authPath !== "bypass" || !locatedChain(f) || !snapshot || !projectRoot || (f.chainOf?.length ?? 0) < 2) return false;
   const parts = f.chainOf!.map((id) => snapshot.findings.find((item) => item.id === id));
   const anchoredAt = (part?: SecFinding): number[] => {
     if (!part) return [];
@@ -1478,7 +1482,11 @@ function bypassChain(f: SecFinding, snapshot?: TreeSnapshot): boolean {
     if (!part || part.impact !== "auth-bypass" || part.preAuth !== true || part.pursuitClosed ||
         (part.assumptions ?? []).length > 0 || (part.blockers ?? []).length > 0) return false;
     const bypassAt = anchoredAt(part)[0];
-    if (bypassAt === undefined) return false;
+    if (bypassAt === undefined || bypassAt === 0) return false;
+    const incoming = verifyPathEdge(projectRoot, f.path![bypassAt - 1]!, f.path![bypassAt]!);
+    if (incoming.status !== "supported" || !incoming.received ||
+        verifyTerminalImpact(projectRoot, { file: f.path![bypassAt]!.file!, line: f.path![bypassAt]!.line! },
+          "auth-bypass", incoming.received).status !== "supported") return false;
     // The terminal component need not independently have RCE impact. For example, a file write plus a
     // consumer may only become RCE in the combined finding; it still needs an anchored final step.
     return parts.some((sink) => sink && sink.id !== part.id &&
@@ -1527,7 +1535,21 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
         (part.impact === impact || (impact === "rce" && reachesTheBar(part.impact))) && !used.has(part.id)
         ? positions(part).filter((index) => index > previous && index < f.path!.length - 1)
           .map((index) => ({ part, index })) : [])[0];
-      if (!match) return false;
+      if (!match || match.index === 0) return false;
+      if (projectRoot) {
+        const incoming = verifyPathEdge(projectRoot, f.path![match.index - 1]!, f.path![match.index]!);
+        if (incoming.status !== "supported" || !incoming.received ||
+            verifyTerminalImpact(projectRoot,
+              { file: f.path![match.index]!.file!, line: f.path![match.index]!.line! }, impact,
+              incoming.received).status !== "supported") return false;
+        // Only file writes currently have a verifier that binds the intermediate effect to a
+        // named artifact consumed by the next hop. An SSRF call on the same line as a file write
+        // does not prove that the SSRF response supplied the written bytes.
+        if (impact !== "file-write") return false;
+        const bridge = f.path![match.index]!.toNext;
+        if (!bridge || bridge.kind !== "storage" || !bridge.transfer ||
+            verifyPathEdge(projectRoot, f.path![match.index]!, f.path![match.index + 1]!).status !== "supported") return false;
+      }
       previous = match.index;
       used.add(match.part.id);
     }
@@ -1536,7 +1558,6 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   }
   if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) return false;
   if (liveGoal && projectRoot && needsDirectAnonymousEntry(goal, f) &&
-      hasAnonymousEntryCheck(f.path![0]!.file!) &&
       verifyStaticAnonymousEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! }).status !== "supported") return false;
   if (goal.publicReach) {
     if (f.publicReach !== true || !locatedChain(f) || !snapshot) return false;
@@ -1554,8 +1575,8 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
         (f.location && !sourceCoordinateExists(projectRoot, f.location.file, f.location.line)))) return false;
   }
   if (goal.authPath === "direct" && f.preAuth !== true) return false;
-  if (goal.authPath === "bypass" && !bypassChain(f, snapshot)) return false;
-  if (goal.authPath === "either" && !((f.preAuth === true && f.authPath !== "bypass") || bypassChain(f, snapshot))) return false;
+  if (goal.authPath === "bypass" && !bypassChain(f, snapshot, projectRoot)) return false;
+  if (goal.authPath === "either" && !((f.preAuth === true && f.authPath !== "bypass") || bypassChain(f, snapshot, projectRoot))) return false;
   if ((f.assumptions ?? []).length > 0) return false;
   if ((f.blockers ?? []).length > 0) return false;
   if (requireReproduced && f.verification?.verdict !== "reproduced") return false;
@@ -1968,7 +1989,7 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
       const entry = verifyStaticPublicEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! });
       if (entry.status !== "supported") gaps.push(`静态公网入口未证实：${entry.reason}`);
     }
-    if (projectRoot && locatedChain(f) && needsDirectAnonymousEntry(goal, f) && hasAnonymousEntryCheck(f.path![0]!.file!)) {
+    if (projectRoot && locatedChain(f) && needsDirectAnonymousEntry(goal, f)) {
       const anonymous = verifyStaticAnonymousEntry(projectRoot, { file: f.path![0]!.file!, line: f.path![0]!.line! });
       if (anonymous.status !== "supported") gaps.push(`认证前入口未证实：${anonymous.reason}`);
     }
@@ -1984,12 +2005,14 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
       item.axis === "baseline" && item.status === "assessed" && checkedCoverage(snapshot, [item]).length === 0)) {
       gaps.push("版本基线缺少可定位证据");
     }
-    if (goal.authPath === "bypass" && !bypassChain(f, snapshot)) gaps.push("未连接认证绕过到终点");
-    if (goal.authPath === "either" && !(f.preAuth === true && f.authPath !== "bypass") && !bypassChain(f, snapshot)) gaps.push("认证前或绕过路径未成立");
+    if (goal.authPath === "bypass" && !bypassChain(f, snapshot, projectRoot)) gaps.push("未连接认证绕过到终点");
+    if (goal.authPath === "either" && !(f.preAuth === true && f.authPath !== "bypass") && !bypassChain(f, snapshot, projectRoot)) gaps.push("认证前或绕过路径未成立");
     const via = goalRequiredVia(goal, snapshot);
     if (via.length > 0 && !goalSatisfiedBy({ ...goal, publicReach: false, authPath: undefined,
-      preAuth: undefined, requireReproduced: false }, f, false, snapshot)) {
-      gaps.push(`未连接中间能力 ${via.join("、")} 到终点`);
+      preAuth: undefined, requireReproduced: false }, f, false, snapshot, projectRoot)) {
+      gaps.push(via.some((impact) => impact !== "file-write")
+        ? `中间能力 ${via.join("、")} 的产物到下一跳缺少独立核验`
+        : `未连接中间能力 ${via.join("、")} 到终点`);
     }
     if (blockers > 0) gaps.push(`${blockers} 个门未开`);
     if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
@@ -2182,18 +2205,15 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
   return Boolean(surface?.location && sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
 }
 
-const goalInventoryMemo = new WeakMap<TreeSnapshot, { key: string; inventory: SourceInventory }>();
-
 /** Source-derived review candidates, independent of the places the model chose to register. */
 export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
   const goals = snapshot.loop?.goals ?? [];
   const impacts = [...new Set(goals.flatMap((goal) => [goal.impact, ...goalRequiredVia(goal, snapshot)]))];
   const observed = snapshot.findings.filter((finding) => !finding.pursuitClosed)
     .flatMap((finding) => [finding.impact, finding.category].filter((value): value is string => Boolean(value)));
-  const key = `${projectRoot}\n${impacts.join(",")}\n${observed.join(",")}`;
-  const cached = goalInventoryMemo.get(snapshot);
-  const inventory = cached?.key === key ? cached.inventory : sourceCandidateInventory(projectRoot, impacts, observed);
-  if (cached?.key !== key) goalInventoryMemo.set(snapshot, { key, inventory });
+  // Source files may change while a snapshot remains in memory. Rebuild the inventory so a new sink
+  // cannot disappear behind a snapshot-keyed cache (and a removed sink cannot remain as a candidate).
+  const inventory = sourceCandidateInventory(projectRoot, impacts, observed);
   const dispositions = new Map<string, SecObservation>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {

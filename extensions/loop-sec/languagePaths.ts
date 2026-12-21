@@ -99,8 +99,9 @@ function kotlinFeasibleBranch(route: KotlinRoute, target: Node, received: string
     if (!condition || bodies.length !== 2 || !containsRange(bodies[1]!, target)) return false;
     const exclusion = new RegExp(`^\\s*${exact(received)}\\s*==\\s*"[^"\\n]+"\\s*$`).test(condition.text) &&
       kotlinRequestValue(route, received, target.startPosition.row + 1);
-    const present = /^\s*[A-Za-z_]\w*\s*==\s*null\s*\|\|\s*[A-Za-z_]\w*\s*==\s*null\s*$/.test(condition.text) &&
-      ["name", "msg"].every((name) => kotlinRequestValue(route, name, target.startPosition.row + 1));
+    const nullChecks = /^\s*([A-Za-z_]\w*)\s*==\s*null\s*\|\|\s*([A-Za-z_]\w*)\s*==\s*null\s*$/.exec(condition.text);
+    const present = Boolean(nullChecks && nullChecks[1] !== nullChecks[2] &&
+      [nullChecks[1]!, nullChecks[2]!].every((name) => kotlinRequestValue(route, name, target.startPosition.row + 1)));
     return exclusion || present;
   });
 }
@@ -234,7 +235,8 @@ function rubyControllerPassesBackup(projectRoot: string, className: string): boo
     const root = syntaxRoot(source, "ruby");
     const routeName = file.replace(/_controller\.rb$/, "");
     return Boolean(root?.descendantsOfType("call").some((node) => {
-      if (node === null || !new RegExp(`^${exact(className)}\\.save\\s*\\(\\s*file\\s*,\\s*params\\[`).test(node.text)) return false;
+      const saved = node && new RegExp("^" + exact(className) + "\\.save\\s*\\(\\s*([A-Za-z_]\\w*)\\s*,\\s*params\\[").exec(node.text);
+      if (!saved || !node) return false;
       const method = enclosingNode(root, ["method"], node.startPosition.row + 1);
       const methodName = method?.namedChildren.find((child) => child?.type === "identifier")?.text;
       const controller = enclosingNode(root, ["class"], node.startPosition.row + 1);
@@ -243,7 +245,7 @@ function rubyControllerPassesBackup(projectRoot: string, className: string): boo
           !new RegExp(`=>\\s*"${exact(routeName)}#${exact(methodName)}"`).test(routes)) return false;
       return method.descendantsOfType("assignment").some((assignment) => assignment !== null &&
         assignment.startIndex < node.startIndex &&
-        /^file\s*=\s*params\[:[a-z_]+\]\[:[a-z_]+\]$/.test(assignment.text));
+        new RegExp("^" + exact(saved[1]!) + "\\s*=\\s*params\\[:[a-z_]+\\]\\[:[a-z_]+\\]$").test(assignment.text));
     }));
   });
 }
@@ -369,14 +371,21 @@ export function rubyRailsTerminal(projectRoot: string | undefined, source: Sourc
       .filter((node): node is Node => node !== null).map((node) => node.text);
     const methodParams = directChild(method, "method_parameters")?.namedChildren
       .filter((node): node is Node => node !== null).map((node) => node.text);
+    const pathParam = methodParams?.[2];
+    const writeCall = writer?.descendantsOfType("call").find((node): node is Node => node !== null &&
+      new RegExp("^[A-Za-z_]\\w*\\.write\\s+" + exact(received) + "\\.read$").test(node.text));
     if (system && new RegExp(`#\\{${exact(received)}\\.original_filename\\}`).test(system.text) &&
-        guard && /^if\s+File\.exist\?\(full_file_name\)/.test(guard.text) && writer && callLine !== undefined &&
-        backupArgs?.[2] === "full_file_name" && methodParams?.[2] === "full_file_name" &&
+        pathParam && /^[A-Za-z_]\w*$/.test(pathParam) &&
+        guard && new RegExp("^if\\s+File\\.exist\\?\\(" + exact(pathParam) + "\\)").test(guard.text) &&
+        writer && callLine !== undefined && backupArgs?.[2] === pathParam &&
         classNode && rubyBlockRuns(classNode, method, system) &&
         !classNode.descendantsOfType("singleton_method").some((node) => node !== null &&
           node.namedChildren.some((child) => child?.type === "identifier" && child.text === "system")) &&
-        writer.descendantsOfType("call").some((node) => node !== null && /^File\.open\(full_file_name, "wb\+"\)$/.test(node.text)) &&
-        writer.descendantsOfType("call").some((node) => node !== null && /^f\.write\s+file\.read$/.test(node.text)) &&
+        writer.descendantsOfType("call").some((node) => node !== null &&
+          new RegExp("^File\\.open\\(" + exact(pathParam) + ', "wb\\+"\\)$').test(node.text)) &&
+        writeCall && backupCall && writeCall.startIndex < backupCall.startIndex &&
+        rubyRailsTerminal(projectRoot, source, { file: point.file, line: writeCall.startPosition.row + 1 },
+          "file-write", received)?.status === "supported" &&
         rubyClassCall(projectRoot, source, source, { file: point.file, line: callLine + 1 },
           { file: point.file, line: method.startPosition.row + 1 }, received)?.status === "supported") {
       return { status: "supported", reason: `已写入文件满足存在性检查，${received}.original_filename 插值进入 system；执行受 backup=true 条件约束` };

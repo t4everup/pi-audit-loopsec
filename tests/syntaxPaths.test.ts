@@ -90,6 +90,12 @@ fun app(db: Database) = routes(
   assert.equal(verifyDirectCallHop(root, point(file, "val parsed ="), point(file, "fun parseParams"), "name").status, "supported");
   assert.equal(verifyTerminalImpact(root, point(file, "writeText"), "file-write", "finalMsg").status, "supported");
   assert.equal(verifyTerminalImpact(root, point(file, "stmt.execute"), "sqli", "sql").status, "supported");
+  const renamedKotlin = code.replace(/\bname\b/g, "path").replace(/\bmsg\b/g, "content");
+  write(file, renamedKotlin);
+  assert.equal(verifyDirectCallHop(root, point(file, "val parsed ="), point(file, "fun parseParams"), "path").status, "supported");
+  assert.equal(verifyTerminalImpact(root, point(file, "writeText"), "file-write", "finalMsg").status, "supported",
+    "request field names are not fixed to the benchmark sample");
+  write(file, code);
   write(file, code.replace("Runtime.getRuntime().exec(cmd)", 'Runtime.getRuntime().exec("fixed")'));
   assert.equal(verifyTerminalImpact(root, point(file, "Runtime.getRuntime().exec"), "rce-arbitrary", "cmd").status, "unknown");
   write(file, code.replace("stmt.execute(sql)", "stmt.executeQuery(sql)"));
@@ -152,6 +158,21 @@ end
   assert.equal(verifyTerminalImpact(root, point("app/models/benefits.rb", "f.write"), "file-write", "file").status, "supported");
   const rubySystem = verifyTerminalImpact(root, system, "rce-arbitrary", "file");
   assert.equal(rubySystem.status, "supported", rubySystem.reason);
+  const renamedModel = model.replace(/\bfile\b/g, "upload").replace(/\bfull_file_name\b/g, "target_path").replace(/\bf\b/g, "writer");
+  const renamedController = controller.replace(/\bfile\b/g, "upload");
+  write("app/models/benefits.rb", renamedModel);
+  write("app/controllers/benefit_forms_controller.rb", renamedController);
+  assert.equal(verifyDirectCallHop(root, point("app/models/benefits.rb", "make_backup(upload"),
+    point("app/models/benefits.rb", "def self.make_backup"), "upload").status, "supported");
+  assert.equal(verifyTerminalImpact(root, point("app/models/benefits.rb", "writer.write"), "file-write", "upload").status, "supported");
+  assert.equal(verifyTerminalImpact(root, system, "rce-arbitrary", "upload").status, "supported",
+    "request and path variable names are not fixed to the benchmark sample");
+  write("app/models/benefits.rb", model);
+  write("app/controllers/benefit_forms_controller.rb", controller);
+  write("app/models/benefits.rb", model.replace("f.write file.read", "other.write file.read"));
+  assert.equal(verifyTerminalImpact(root, system, "rce-arbitrary", "file").status, "unknown",
+    "a write through an unrelated handle cannot establish the file-to-execution chain");
+  write("app/models/benefits.rb", model);
   assert.equal(verifyTerminalImpact(root, point("app/controllers/password_resets_controller.rb", "Marshal.load"),
     "deserialization", "params").status, "supported");
   write("app/models/benefits.rb", model.replace("  yield", "  nil"));

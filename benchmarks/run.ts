@@ -6,15 +6,17 @@ import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 
 import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.js";
+import { verifyStaticAnonymousEntry } from "../extensions/loop-sec/authBoundary.js";
 import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStoredFileHop,
-  verifyTerminalImpact, type PathPoint, type TransferDescriptor } from "../extensions/loop-sec/pathVerifier.js";
+  verifyStaticPublicEntry, verifyTerminalImpact, type PathPoint, type TransferDescriptor } from "../extensions/loop-sec/pathVerifier.js";
 
 interface Site { capability: string; file: string; line: number; expected: "relevant" | "irrelevant"; why: string }
 interface Chain { from: PathPoint; to: PathPoint; carrier: string; connected: boolean; why: string;
   kind?: "call" | "flow" | "storage" | "trigger"; transfer?: TransferDescriptor }
 interface Terminal { point: PathPoint; impact: string; received: string; expected: "supported" | "unknown"; why: string }
+interface AnonymousEntry { point: PathPoint; expected: "supported" | "unknown"; why: string }
 interface Project { id: string; repository: string; revision: string; defaultRoot: string; impacts: string[];
-  sites: Site[]; chains: Chain[]; terminals?: Terminal[]; negativeScope?: string }
+  sites: Site[]; chains: Chain[]; terminals?: Terminal[]; anonymousEntries?: AnonymousEntry[]; negativeScope?: string }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(here, "real-projects.json"), "utf8")) as { projects: Project[] };
@@ -70,6 +72,11 @@ const results = manifest.projects.map((project) => {
     const result = verifyTerminalImpact(root, terminal.point, terminal.impact, terminal.received);
     return { ...terminal, verdict: result.status, reason: result.reason };
   });
+  const anonymousResults = (project.anonymousEntries ?? []).map((entry) => {
+    const registration = verifyStaticPublicEntry(root, entry.point);
+    const result = verifyStaticAnonymousEntry(root, entry.point);
+    return { ...entry, registration: registration.status, verdict: result.status, reason: result.reason };
+  });
   const verificationMs = Math.round((performance.now() - verificationStart) * 100) / 100;
   const relevant = siteResults.filter((site) => site.expected === "relevant");
   const irrelevant = siteResults.filter((site) => site.expected === "irrelevant");
@@ -89,12 +96,17 @@ const results = manifest.projects.map((project) => {
       total: terminalResults.filter((terminal) => terminal.expected === "supported").length },
     terminalOverclaims: { wrong: terminalResults.filter((terminal) => terminal.expected === "unknown" && terminal.verdict === "supported").length,
       total: terminalResults.filter((terminal) => terminal.expected === "unknown").length },
-    siteResults, chainResults, terminalResults, ...(project.negativeScope ? { negativeScope: project.negativeScope } : {}),
+    anonymousMisses: { missed: anonymousResults.filter((entry) => entry.expected === "supported" && entry.verdict !== "supported").length,
+      total: anonymousResults.filter((entry) => entry.expected === "supported").length },
+    anonymousOverclaims: { wrong: anonymousResults.filter((entry) => entry.expected === "unknown" && entry.verdict === "supported").length,
+      total: anonymousResults.filter((entry) => entry.expected === "unknown").length },
+    siteResults, chainResults, terminalResults, anonymousResults,
+    ...(project.negativeScope ? { negativeScope: project.negativeScope } : {}),
   };
 });
 
 process.stdout.write(JSON.stringify({
-  kind: "source-check-benchmark", benchmarkRevision: 3,
+  kind: "source-check-benchmark", benchmarkRevision: 4,
   note: "Candidate review noise is not a reported vulnerability false-positive rate. scanMs and verificationMs exclude model reasoning and full audit time.",
   results,
 }, null, 2) + "\n");
@@ -108,7 +120,8 @@ if (check) {
   const regressions = results.filter((result) => protectedProjects.has(result.project) && (
     result.candidateRecall.found !== result.candidateRecall.total ||
     result.chainMisses.missed > 0 || result.chainMisconnections.wrong > 0 ||
-    result.terminalMisses.missed > 0 || result.terminalOverclaims.wrong > 0));
+    result.terminalMisses.missed > 0 || result.terminalOverclaims.wrong > 0 ||
+    result.anonymousMisses.missed > 0 || result.anonymousOverclaims.wrong > 0));
   if (missing.length > 0 || regressions.length > 0) {
     process.stderr.write(`Language benchmark regression: ${[...missing, ...regressions.map((item) => item.project)].join(", ")}\n`);
     process.exitCode = 1;

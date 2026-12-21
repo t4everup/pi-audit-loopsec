@@ -136,7 +136,7 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       if (unsupportedSamples.length < 12) unsupportedSamples.push(relative);
       continue;
     }
-    if (/(?:^|\/)(?:test|tests|__tests__|fixtures|examples|codefixes)\//i.test(relative) ||
+    if (/(?:^|\/)(?:test|tests|spec|__tests__|fixtures|examples|codefixes)\//i.test(relative) ||
         /(?:\.min\.js|\.test\.[jt]sx?|\.spec\.[jt]sx?)$/i.test(relative)) {
       excludedFiles++;
       if (excludedSamples.length < 12) excludedSamples.push(relative);
@@ -166,8 +166,12 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       const migration = /(?:^|\/)(?:migration|migrations)\//i.test(relative);
       if (ENTRY.test(code) || (relative.endsWith(".rs") && /^\s*\.route\s*\(/.test(code) &&
           codeLines.slice(Math.max(0, index - 40), index).some((prior) => /\bRouter::new\s*\(/.test(prior))) ||
+          (relative.endsWith(".kt") && /\bbind\s+(?:GET|POST|PUT|PATCH|DELETE)\s+to\b/.test(code) &&
+          /^\s*["'][^"']+["']\s+bind\b/.test(line)) ||
           (relative.endsWith(".py") && /\b(?:path|re_path|url)\s*\(/.test(code) &&
           /\b(?:path|re_path|url)\s*\(\s*["']\//.test(line)) ||
+          (relative === "config/routes.rb" && /^\s*(?:get|post|put|patch|delete)\s+["'][^"']+["']/.test(line) &&
+          /\b(?:get|post|put|patch|delete)\b/.test(code)) ||
           (relative.endsWith(".rb") && /\b(?:get|post|put|delete)\s+["']\//.test(line) && code.trim() !== "")) {
         candidates.push({ kind: "entry", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 0 });
       }

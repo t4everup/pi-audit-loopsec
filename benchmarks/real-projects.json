@@ -39,6 +39,9 @@
       "defaultRoot": "/private/tmp/loopsec-benchmark-kotlin-vuln",
       "impacts": ["rce-arbitrary", "file-write", "sqli"],
       "sites": [
+        { "capability": "entry", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 61, "expected": "relevant", "why": "http4k binds the /exec route" },
+        { "capability": "entry", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 76, "expected": "relevant", "why": "http4k binds the /touch_file route" },
+        { "capability": "entry", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 90, "expected": "relevant", "why": "http4k binds the relative add_user route" },
         { "capability": "rce", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 67, "expected": "relevant", "why": "http4k /exec route passes cmd to Runtime.exec" },
         { "capability": "file-write", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 86, "expected": "relevant", "why": "File.writeText writes a path derived from request name" },
         { "capability": "sqli", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 97, "expected": "relevant", "why": "Statement.execute runs interpolated SQL" }
@@ -54,6 +57,9 @@
         { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 67 }, "impact": "rce-arbitrary", "received": "cmd", "expected": "supported", "why": "Command execution occurs inside an http4k route closure" },
         { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 86 }, "impact": "file-write", "received": "finalMsg", "expected": "supported", "why": "File.writeText performs a write, but the route closure and preceding branch need binding" },
         { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 97 }, "impact": "sqli", "received": "sql", "expected": "supported", "why": "JDBC statement executes an interpolated query inside an http4k route closure" }
+      ],
+      "anonymousEntries": [
+        { "point": { "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 61 }, "expected": "supported", "why": "The http4k /exec closure is directly served without a filter or authentication check" }
       ]
     },
     {
@@ -67,6 +73,9 @@
         { "capability": "rce", "file": "complete-kotlin/src/main/kotlin/com/example/springboot/HelloController.kt", "line": 10, "expected": "irrelevant", "why": "The handler returns a constant greeting" }
       ],
       "chains": [],
+      "anonymousEntries": [
+        { "point": { "file": "complete-kotlin/src/main/kotlin/com/example/springboot/HelloController.kt", "line": 9 }, "expected": "unknown", "why": "The guide does not pin an HTTP security policy proving anonymous access" }
+      ],
       "negativeScope": "The labeled Kotlin controller contains no RCE, file-write or SQL operation; this is a site-level negative control, not a whole-project security claim"
     },
     {
@@ -76,6 +85,8 @@
       "defaultRoot": "/private/tmp/loopsec-benchmark-ruby-vuln",
       "impacts": ["rce-arbitrary", "file-write", "deserialization"],
       "sites": [
+        { "capability": "entry", "file": "config/routes.rb", "line": 11, "expected": "relevant", "why": "Rails registers the password reset route" },
+        { "capability": "entry", "file": "config/routes.rb", "line": 38, "expected": "relevant", "why": "Rails registers the upload route" },
         { "capability": "deserialization", "file": "app/controllers/password_resets_controller.rb", "line": 6, "expected": "relevant", "why": "Marshal.load processes decoded request input" },
         { "capability": "file-write", "file": "app/models/benefits.rb", "line": 7, "expected": "relevant", "why": "File.open uses wb+ and the next line writes uploaded bytes" },
         { "capability": "rce", "file": "app/models/benefits.rb", "line": 15, "expected": "relevant", "why": "system runs a shell command containing upload file names" }
@@ -92,6 +103,10 @@
         { "point": { "file": "app/models/benefits.rb", "line": 7 }, "impact": "file-write", "received": "file", "expected": "unknown", "why": "File.open creates a writable handle but bytes are written on the next line" },
         { "point": { "file": "app/models/benefits.rb", "line": 8 }, "impact": "file-write", "received": "file", "expected": "supported", "why": "f.write consumes uploaded bytes; handle binding is required" },
         { "point": { "file": "app/models/benefits.rb", "line": 15 }, "impact": "rce-arbitrary", "received": "file", "expected": "supported", "why": "Shell interpolation reaches system inside a Ruby block" }
+      ],
+      "anonymousEntries": [
+        { "point": { "file": "config/routes.rb", "line": 11 }, "expected": "unknown", "why": "Password reset skips authenticated but inherited callbacks still need review" },
+        { "point": { "file": "config/routes.rb", "line": 38 }, "expected": "unknown", "why": "Upload controller inherits an authenticated callback" }
       ]
     },
     {
@@ -125,6 +140,9 @@
       "terminals": [
         { "point": { "file": "src/cmdi.rs", "line": 12 }, "impact": "rce-arbitrary", "received": "params", "expected": "supported", "why": "The host parameter enters a multi-line sh -c chain" },
         { "point": { "file": "src/cmdifixed.rs", "line": 16 }, "impact": "rce-arbitrary", "received": "params", "expected": "unknown", "why": "The fixed variant passes host as ping argv without a shell" }
+      ],
+      "anonymousEntries": [
+        { "point": { "file": "src/main.rs", "line": 36 }, "expected": "supported", "why": "The Axum route chain is served directly without a layer" }
       ]
     },
     {

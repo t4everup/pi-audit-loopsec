@@ -39,6 +39,95 @@ test("Kotlin Spring mapping follows a direct method call and executed process; g
   assert.equal(verifyTerminalImpact(root, { file, line: 9 }, "rce-arbitrary", "cmd").status, "unknown");
 });
 
+test("source inventory finds http4k and Rails routes but excludes Rails specs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-routes-"));
+  fs.mkdirSync(path.join(root, "config"));
+  fs.mkdirSync(path.join(root, "spec"));
+  fs.writeFileSync(path.join(root, "Routes.kt"), 'import org.http4k.routing.bind\nimport org.http4k.routing.routes\nval app = routes(\n "/run" bind GET to { request ->\n  response\n }\n)\n');
+  fs.writeFileSync(path.join(root, "config/routes.rb"), "Rails.application.routes.draw do\n post 'run' => 'jobs#run'\nend\n");
+  fs.writeFileSync(path.join(root, "spec/routes_spec.rb"), "post '/test' => 'jobs#test'\n");
+  const inventory = sourceCandidateInventory(root, ["rce-arbitrary"]);
+  assert.ok(inventory.candidates.some((item) => item.kind === "entry" && item.file === "Routes.kt" && item.line === 4));
+  assert.ok(inventory.candidates.some((item) => item.kind === "entry" && item.file === "config/routes.rb" && item.line === 2));
+  assert.equal(inventory.candidates.some((item) => item.file.startsWith("spec/")), false);
+});
+
+test("single-file Express anonymity is rejected when global or route middleware is present", () => {
+  const lines = ['import express from "express";', "const app = express();",
+    'app.get("/run", handler);', "function handler(req) { eval(req.body); }"];
+  const { root, file, write } = fixture("js", lines);
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 3 }).status, "supported");
+  lines.splice(2, 0, "app.use(requireAuth);");
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 4 }).status, "unknown");
+  lines.splice(2, 1);
+  lines[2] = 'app.get("/run", requireAuth, handler);';
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 3 }).status, "unknown");
+  lines[2] = 'app.get("/run", handler);';
+  lines[3] = "function handler(req) { if (!req.user) return; eval(req.body); }";
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 3 }).status, "unknown");
+});
+
+test("single-production-file http4k route is anonymous only with direct server wiring", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-http4k-auth-"));
+  const file = "src/main/kotlin/App.kt";
+  fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+  const lines = ["import org.http4k.routing.bind", "import org.http4k.routing.routes",
+    "fun app(): HttpHandler {", " return routes(", '  "/run" bind GET to { req ->',
+    '   Runtime.getRuntime().exec(req.query("cmd"))', "  }", " )", "}",
+    "fun main() { app().asServer(SunHttp(8080)).start() }"];
+  const write = () => fs.writeFileSync(path.join(root, file), lines.join("\n") + "\n");
+  write();
+  assert.equal(verifyStaticPublicEntry(root, { file, line: 5 }).status, "supported");
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "supported");
+  lines[9] = "fun main() { app().then(authFilter).asServer(SunHttp(8080)).start() }";
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "unknown");
+});
+
+test("multi-file Axum route is anonymous only when the served Router has no layer", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-axum-auth-"));
+  fs.mkdirSync(path.join(root, "src"));
+  const file = "src/main.rs";
+  const lines = ["mod handler;", "use axum::{routing::post, Router};", "async fn main() {",
+    " let app = Router::new()", '  .route("/run", post(handler::run));',
+    " let listener = listener();", " axum::serve(listener, app).await;", "}"];
+  fs.writeFileSync(path.join(root, "src/handler.rs"), "pub async fn run() {}\n");
+  const write = () => fs.writeFileSync(path.join(root, file), lines.join("\n") + "\n");
+  write();
+  assert.equal(verifyStaticPublicEntry(root, { file, line: 5 }).status, "supported");
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "supported");
+  lines[4] = '  .route("/run", post(handler::run)).layer(auth);';
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "unknown");
+});
+
+test("Rails route anonymity follows inherited and skipped controller callbacks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-rails-auth-"));
+  const write = (file: string, body: string) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), body);
+  };
+  write("config/routes.rb", 'App::Application.routes.draw do\n post "run" => "jobs#run"\nend\n');
+  write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n before_action :authenticated\nend\n");
+  const controller = "class JobsController < ApplicationController\n skip_before_action :authenticated\n def run\n  system(params[:cmd])\n end\nend\n";
+  write("app/controllers/jobs_controller.rb", controller);
+  const point = { file: "config/routes.rb", line: 2 };
+  assert.equal(verifyStaticPublicEntry(root, point).status, "supported");
+  assert.equal(verifyStaticAnonymousEntry(root, point).status, "supported");
+  write("app/controllers/jobs_controller.rb", controller.replace(" skip_before_action :authenticated\n", ""));
+  assert.equal(verifyStaticAnonymousEntry(root, point).status, "unknown");
+  write("app/controllers/jobs_controller.rb", controller);
+  write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n before_action :authenticated, :check_account\nend\n");
+  assert.equal(verifyStaticAnonymousEntry(root, point).status, "unknown");
+  write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n before_action do |request|\n  authenticate(request)\n end\nend\n");
+  assert.equal(verifyStaticAnonymousEntry(root, point).status, "unknown");
+  write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n around_action :authenticated\nend\n");
+  assert.equal(verifyStaticAnonymousEntry(root, point).status, "unknown");
+});
+
 test("Kotlin local flow reaches a performed URL connection", () => {
   const lines = ["class Audit {", " fun fetch(input: String) {", "  val url = input",
     "  java.net.URL(url).openConnection().getInputStream()", " }", "}"];
