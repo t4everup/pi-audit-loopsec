@@ -70,6 +70,20 @@ test("single-file Express anonymity is rejected when global or route middleware 
   assert.equal(verifyStaticAnonymousEntry(root, { file, line: 3 }).status, "unknown");
 });
 
+test("Python anonymous route requires a unique Flask app binding", () => {
+  const lines = ["from flask import Flask", "app = Flask(__name__)", '@app.route("/run")',
+    "def run(value): return value"];
+  const { root, file, write } = fixture("py", lines);
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 4 }).status, "supported");
+  lines[1] = "app = OtherApp()";
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 4 }).status, "unknown");
+  lines[1] = "app = Flask(__name__)";
+  lines.splice(2, 0, "app = OtherApp()");
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "unknown");
+});
+
 test("single-production-file http4k route is anonymous only with direct server wiring", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-http4k-auth-"));
   const file = "src/main/kotlin/App.kt";

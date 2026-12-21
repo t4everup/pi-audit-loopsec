@@ -2290,11 +2290,19 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const pendingPursuit = nextPursuit(snapshot, (finding) =>
       pursuitBudget + (finding.pursuitBonus ?? 0), probesAllowed);
     const pendingCombine = shouldCombine(snapshot);
+    const audit = goalAuditReadiness(snapshot, projectRoot);
     // A model can mark an outcome inconclusive (or abandoned) before it has reviewed the
     // source scope. That settles the outcome, not the audit. Keep the run open until the
     // located coverage, candidates and queued chain work have all been accounted for.
     if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
-        !pendingPursuit && !pendingCombine && goalAuditReadiness(snapshot, projectRoot).complete) {
+        !pendingPursuit && !pendingCombine && audit.status !== "pending") {
+      if (audit.status === "unreviewable") {
+        const pausedReason = `目标结果已记录（${goalTally(states)}），但以下源码范围当前工具无法核查：${audit.blindSpots.join("；")}。` +
+          "运行暂停等待人工核查或补充语言规则；这不是完整审计结论。";
+        const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at, pausedReason };
+        writeLoop(projectRoot, paused, at);
+        return { action: "paused", reason: pausedReason, round: current.round, previous };
+      }
       const met = states.filter((st) => st.met);
       const abandoned = states.filter((st) => !st.met);
       const inconclusive = abandoned.filter((st) => st.goal.state === "inconclusive");

@@ -28,6 +28,9 @@ export interface SourceInventory {
   scannedLines: number;
   unsupportedFiles: number;
   unsupportedSamples: string[];
+  /** Source-like files whose language has no candidate or path adapter. */
+  unsupportedSourceFiles: number;
+  unsupportedSourceSamples: string[];
   excludedFiles: number;
   excludedSamples: string[];
   excludedDirectories: number;
@@ -51,7 +54,7 @@ const SQL = /\b(?:query|execute|raw|QueryContext|ExecContext|mysqli_query|cursor
 const DESERIALIZATION = /\b(?:pickle\.loads|yaml\.load|Marshal\.load|unserialize|deserialize|ObjectInputStream)\s*\(/i;
 const AUTH = /\b(?:authorize|authenticate|check_auth|isAuthenticated|hasRole)\s*\(/i;
 const XSS = /\b(?:innerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\()/i;
-const XXE = /\b(?:DocumentBuilderFactory|SAXParserFactory|XMLReaderFactory|etree\.parse|lxml\.etree\.parse)\b/i;
+const XXE = /\b(?:DocumentBuilderFactory|SAXParserFactory|XMLReaderFactory|etree\.(?:parse|fromstring|XMLParser)|lxml\.etree\.parse)\b/i;
 const BRIDGE_PATTERNS: Readonly<Record<string, RegExp>> = {
   ssrf: SSRF,
   "file-read": FILE_READ_BRIDGE,
@@ -62,6 +65,14 @@ const BRIDGE_PATTERNS: Readonly<Record<string, RegExp>> = {
   deserialization: DESERIALIZATION,
   ssti: /\b(?:renderString|renderTemplate|render_template_string|compileTemplate)\s*\(/i,
 };
+const UNKNOWN_SOURCE = /\.(?:exs?|erl|hrl|swift|dart|lua|pl|pm|r|jl|zig|nim|fs|fsx|clj|cljs|groovy)$/i;
+const RUNTIME_SHELL = /(?:^|\/)(?:cgi-bin|src|app|server|bin)\/.*\.(?:sh|bash)$/i;
+
+/** Unknown code language or a registered language that only has candidate scanning. */
+export function sourceLanguageUnverifiable(file: string): boolean {
+  const support = languageForFile(file);
+  return support ? support.checks.length === 0 : UNKNOWN_SOURCE.test(file) || RUNTIME_SHELL.test(file);
+}
 
 function fingerprint(line: string): string {
   return createHash("sha256").update(line).digest("hex");
@@ -120,6 +131,8 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   let reason = walked.reason;
   let unsupportedFiles = 0;
   const unsupportedSamples: string[] = [];
+  let unsupportedSourceFiles = 0;
+  const unsupportedSourceSamples: string[] = [];
   let excludedFiles = 0;
   const excludedSamples: string[] = [];
   const skippedOversized = walked.skippedOversized.filter((file) => languageForFile(file) !== undefined);
@@ -134,6 +147,10 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
     if (!support) {
       unsupportedFiles++;
       if (unsupportedSamples.length < 12) unsupportedSamples.push(relative);
+      if (sourceLanguageUnverifiable(relative) && !/(?:^|\/)(?:test|tests|spec|__tests__|fixtures|examples|codefixes)\//i.test(relative)) {
+        unsupportedSourceFiles++;
+        if (unsupportedSourceSamples.length < 12) unsupportedSourceSamples.push(relative);
+      }
       continue;
     }
     if (/(?:^|\/)(?:test|tests|spec|__tests__|fixtures|examples|codefixes)\//i.test(relative) ||
@@ -175,7 +192,13 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
           (relative.endsWith(".rb") && /\b(?:get|post|put|delete)\s+["']\//.test(line) && code.trim() !== "")) {
         candidates.push({ kind: "entry", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 0 });
       }
-      if (!browserOnly && sinks.some((pattern) => pattern.test(code))) {
+      if ((!browserOnly && sinks.some((pattern) => pattern.test(code))) ||
+          (browserOnly && targets.has("xss") && XSS.test(code))) {
+        candidates.push({ kind: "sink", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 1 });
+      }
+      if (targets.has("auth-bypass") && relative.endsWith(".py") &&
+          /\bsession\s*\[\s*["']is_admin["']\s*\]\s*=\s*True\b/.test(line) &&
+          /\bsession\s*\[/.test(code) && /=\s*True\b/.test(code)) {
         candidates.push({ kind: "sink", file: relative, line: index + 1, signal, fingerprint: stamp, priority: 1 });
       }
       for (const bridge of bridges) {
@@ -193,6 +216,7 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   candidates.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) ||
     a.file.localeCompare(b.file) || a.line - b.line || (a.capability ?? "").localeCompare(b.capability ?? ""));
   return { candidates, scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
+    unsupportedSourceFiles, unsupportedSourceSamples,
     languageCoverage: [...languageCounts].sort(([left], [right]) => left.localeCompare(right))
       .map(([language, tally]) => ({ language, files: tally.files, checks: tally.checks })),
     excludedFiles, excludedSamples,

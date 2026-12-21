@@ -54,8 +54,8 @@ import * as path from "node:path";
 import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
-import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
-import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry,
+import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
+import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry,
   verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
 import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
@@ -1389,7 +1389,9 @@ function verifyPathEdge(projectRoot: string, from: SecFindingStep, to: SecFindin
   }
   const source = { file: from.file, line: from.line };
   const target = { file: to.file, line: to.line };
-  return link.kind === "flow" ? verifyLocalFlowHop(projectRoot, source, target, link.carrier)
+  return link.kind === "flow" && link.transfer?.product === "auth-state"
+    ? verifyAuthBypassFlowHop(projectRoot, source, target, link.carrier, link.transfer)
+    : link.kind === "flow" ? verifyLocalFlowHop(projectRoot, source, target, link.carrier)
     : link.kind === "storage" ? verifyStoredFileHop(projectRoot, source, target, link.carrier, link.transfer)
       : link.kind === "trigger" ? verifyDeferredCallHop(projectRoot, source, target, link.carrier, link.transfer)
         : verifyDirectCallHop(projectRoot, source, target, link.carrier);
@@ -1516,6 +1518,8 @@ function bypassChain(f: SecFinding, snapshot?: TreeSnapshot, projectRoot?: strin
     if (incoming.status !== "supported" || !incoming.received ||
         verifyTerminalImpact(projectRoot, { file: f.path![bypassAt]!.file!, line: f.path![bypassAt]!.line! },
           "auth-bypass", incoming.received).status !== "supported") return false;
+    if (bypassAt >= f.path!.length - 1 || verifyIntermediateHandoff(projectRoot,
+      f.path![bypassAt]!, f.path![bypassAt + 1]!, "auth-bypass", incoming.received).status !== "supported") return false;
     // The terminal component need not independently have RCE impact. For example, a file write plus a
     // consumer may only become RCE in the combined finding; it still needs an anchored final step.
     return parts.some((sink) => sink && sink.id !== part.id &&
@@ -2227,6 +2231,12 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
   return Boolean(surface?.location && sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
 }
 
+function evidenceSourceFile(snapshot: TreeSnapshot, id: string): string | undefined {
+  return snapshot.observations.find((item) => item.id === id)?.location?.file ??
+    snapshot.findings.find((item) => item.id === id)?.location?.file ??
+    snapshot.surfaces.find((item) => item.id === id)?.location?.file;
+}
+
 /** Source-derived review candidates, independent of the places the model chose to register. */
 export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
   const goals = snapshot.loop?.goals ?? [];
@@ -2268,16 +2278,36 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string)
   };
 }
 
-/** A reached finding is a milestone; the audit is complete only when its declared scope is accounted for. */
-export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string): { complete: boolean; gaps: string[] } {
+export interface GoalAuditReadiness {
+  /** Reviewed means tracked work is closed and no known source blind spot remains. */
+  status: "reviewed" | "pending" | "unreviewable";
+  complete: boolean;
+  gaps: string[];
+  pending: string[];
+  blindSpots: string[];
+}
+
+/** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
+export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string): GoalAuditReadiness {
   const loop = snapshot.loop;
-  if (!loop || !Array.isArray(loop.goals)) return { complete: true, gaps: [] };
+  if (!loop || !Array.isArray(loop.goals)) return { status: "reviewed", complete: true, gaps: [], pending: [], blindSpots: [] };
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
   if (loop.goals.some((goal) => goal.publicReach && goalExposureMode(goal, snapshot) === "verified")) required.push("deployment", "baseline");
   const coverage = loop.research?.coverage ?? [];
+  const inventory = projectRoot && loop.goals.length > 0 ? goalSourceInventory(snapshot, projectRoot) : undefined;
   const gaps: string[] = [];
+  const blindSpots: string[] = [];
   for (const axis of required) {
     const item = coverage.find((entry) => entry.axis === axis);
+    if (projectRoot && inventory && !inventory.languageCoverage.some((language) => language.checks.length > 0) &&
+        item?.status === "blocked" && item.note?.trim() && item.evidenceIds.length > 0 &&
+        item.evidenceIds.every((id) => {
+          const file = evidenceSourceFile(snapshot, id);
+          return Boolean(file && sourceLanguageUnverifiable(file) && sourceEvidenceExists(snapshot, projectRoot, id));
+        })) {
+      blindSpots.push(`${axis} 无法由当前语言规则核查：${item.evidenceIds.map((id) => evidenceSourceFile(snapshot, id)).join("、")}`);
+      continue;
+    }
     const authMayBeExcluded = axis === "auth" && loop.goals.every((goal) =>
       goal.authPath === undefined && goal.preAuth === undefined);
     if (!item || (item.status !== "assessed" && !(authMayBeExcluded && item.status === "excluded"))) {
@@ -2304,12 +2334,12 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
     finding.severity && severityRank(finding.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
     !finding.pursuitClosed && depthReasons(finding, false, authGateRelevant(snapshot)).length > 0);
   if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
-  if (projectRoot && loop.goals.length > 0) {
-    const inventory = goalSourceInventory(snapshot, projectRoot);
-    if (inventory.scannedFiles === 0) gaps.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
-    if (inventory.truncated) gaps.push(`源码候选点扫描未完成：${inventory.reason || "达到扫描预算"}`);
+  if (inventory) {
+    if (inventory.scannedFiles === 0) blindSpots.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
+    if (inventory.truncated) blindSpots.push(`源码候选点扫描未完成：${inventory.reason || "达到扫描预算"}`);
     const withoutVerifier = inventory.languageCoverage.filter((item) => item.checks.length === 0);
-    if (withoutVerifier.length > 0) gaps.push(`语言逐跳核验未覆盖：${withoutVerifier.map((item) => `${item.language} ${item.files} 文件`).join("、")}`);
+    if (withoutVerifier.length > 0) blindSpots.push(`语言逐跳核验未覆盖：${withoutVerifier.map((item) => `${item.language} ${item.files} 文件`).join("、")}`);
+    if (inventory.unsupportedSourceFiles > 0) blindSpots.push(`未支持的源码语言 ${inventory.unsupportedSourceFiles} 文件：${inventory.unsupportedSourceSamples.slice(0, 4).join("、")}`);
     if (inventory.pending.length > 0) {
       const examples = inventory.pending.slice(0, 4).map((item) =>
         `${item.kind}${item.capability ? `(${item.capability})` : ""} ${item.file}:${item.line}`).join("、");
@@ -2336,7 +2366,9 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
       }
     }
   }
-  return { complete: gaps.length === 0, gaps };
+  const pending = gaps;
+  const status = pending.length > 0 ? "pending" : blindSpots.length > 0 ? "unreviewable" : "reviewed";
+  return { status, complete: status === "reviewed", pending, blindSpots, gaps: [...pending, ...blindSpots] };
 }
 
 /** A blocked outcome must not park the whole run while source work can still advance. */
@@ -2348,7 +2380,7 @@ export function goalHasActionableSourceWork(snapshot: TreeSnapshot, projectRoot?
   if (!projectRoot || !snapshot.loop?.goals?.length) return false;
   const inventory = goalSourceInventory(snapshot, projectRoot);
   return inventory.pending.length > 0 ||
-    (inventory.scannedFiles > 0 && !goalAuditReadiness(snapshot, projectRoot).complete);
+    (inventory.scannedFiles > 0 && goalAuditReadiness(snapshot, projectRoot).pending.length > 0);
 }
 
 function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
@@ -2653,8 +2685,8 @@ export function concludeGoalInconclusive(projectRoot: string, id: string, reason
   const state = goalStates(snapshot, [goal], projectRoot)[0];
   if (state?.met) return { ok: false, errors: [`${key} is already proven by ${state.matched.join(", ")}; correct the finding first if its evidence is wrong`] };
   const audit = goalAuditReadiness(snapshot, projectRoot);
-  if (!audit.complete) return { ok: false, errors: [
-    `cannot conclude ${key} inconclusive while the audit scope is still open: ${audit.gaps.slice(0, 6).join("; ")}. ` +
+  if (audit.pending.length > 0) return { ok: false, errors: [
+    `cannot conclude ${key} inconclusive while the audit scope is still open: ${audit.pending.slice(0, 6).join("; ")}. ` +
     "Continue source review, or pause the run when evidence cannot advance; unreviewed scope is not an inconclusive security result.",
   ] };
   const next: SecGoal = { ...goal, state: "inconclusive", inconclusiveReason: explanation };
@@ -2663,7 +2695,9 @@ export function concludeGoalInconclusive(projectRoot: string, id: string, reason
   }
   const nearest = closestToGoal(snapshot, goal, projectRoot);
   return { ok: true, value: next, warnings: [
-    "The goal remains UNPROVEN. The final report retains source coverage gaps and unresolved chain hops.",
+    audit.status === "unreviewable"
+      ? `The goal remains UNPROVEN and the run will pause with known tool blind spots: ${audit.blindSpots.join("; ")}`
+      : "The goal remains UNPROVEN. The final report retains unresolved chain hops.",
     ...(nearest ? [`Nearest chain: ${describeApproach(nearest)}`] : []),
   ] };
 }
@@ -2948,7 +2982,10 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): s
   }
   if (states.length > 0) {
     const audit = goalAuditReadiness(snapshot, projectRoot);
-    lines.push(`  审计范围：${audit.complete ? "已交代" : `待补 ${audit.gaps.join("；")}`}`);
+    lines.push(`  审计范围：${audit.complete ? "已交代" : [
+      ...(audit.pending.length ? [`待核查 ${audit.pending.join("；")}`] : []),
+      ...(audit.blindSpots.length ? [`工具盲区 ${audit.blindSpots.join("；")}`] : []),
+    ].join("；")}`);
     if (projectRoot) {
       const source = goalSourceInventory(snapshot, projectRoot);
       const observed = snapshot.findings.filter((finding) => !finding.pursuitClosed)
@@ -5426,6 +5463,10 @@ export function renderResearchBrief(
   lines.push("");
   const audit = goalAuditReadiness(snapshot, opts.projectRoot);
   if (!audit.complete) {
+    if (audit.blindSpots.length > 0) {
+      lines.push(`**当前工具盲区**：${audit.blindSpots.join("；")}。这部分不能算已审计；其余可核查范围先继续。`);
+      lines.push("只有项目没有任何可由当前规则独立核验路径的源码时，才能用缺少该能力的源码文件的 `sec_observe` 位置证据把 coverage 记为 `blocked`。若还有可核验源码，先核查并记录那部分；不能用盲区跳过它。待核查项目清零后，`inconclusive` 会保留未证实结果并让运行暂停等待人工核查。");
+    }
     if (Array.isArray(snapshot.loop?.goals)) {
       const states = goalStates(snapshot, snapshot.loop.goals, opts.projectRoot);
       if (states.some((state) => state.met)) {
@@ -6265,9 +6306,12 @@ export function renderSecReport(
       lines.push("");
       const audit = goalAuditReadiness(snapshot, projectRoot);
       lines.push(lang === "zh"
-        ? `**审计范围状态**：${audit.complete ? "已评估所登记的范围" : "仍有未交代项目"}`
-        : `**Audit scope**: ${audit.complete ? "registered scope assessed" : "open scope gaps"}`);
-      if (!audit.complete) for (const gap of audit.gaps) lines.push(`- ${scopeGapForLanguage(gap, lang)}`);
+        ? `**审计范围状态**：${audit.status === "reviewed" ? "已评估所登记的范围" : audit.status === "pending" ? "仍有未交代项目" : "当前工具无法完整核查"}`
+        : `**Audit scope**: ${audit.status === "reviewed" ? "registered scope assessed" : audit.status === "pending" ? "open scope gaps" : "known tool blind spots"}`);
+      if (audit.blindSpots.length > 0) lines.push(lang === "zh"
+        ? `工具盲区：${audit.blindSpots.join("；")}`
+        : `Tool blind spots: ${audit.blindSpots.join("; ")}`);
+      for (const gap of audit.pending) lines.push(`- ${scopeGapForLanguage(gap, lang)}`);
       if (projectRoot) {
         const source = goalSourceInventory(snapshot, projectRoot);
         lines.push(lang === "zh"

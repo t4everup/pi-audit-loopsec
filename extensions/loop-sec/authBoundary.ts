@@ -270,6 +270,16 @@ function pythonAnonymous(projectRoot: string, point: PathPoint): HopVerification
       !/^\s*@\s*(?:app|router|blueprint)\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/.test(decorators[0]!)) {
     return UNKNOWN("Python 路由存在额外装饰器或没有直接路由装饰器");
   }
+  const appBindings = route.code.filter((line) => /^\s*app\s*=/.test(line));
+  const flaskImportAt = route.code.findIndex((line) => /^\s*from\s+flask\s+import\s+Flask\s*$/.test(line));
+  const appBindingAt = route.code.findIndex((line) => /^\s*app\s*=/.test(line));
+  if (!/^\s*@\s*app\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/.test(decorators[0]!) ||
+      route.code.filter((line) => /^\s*from\s+flask\s+import\s+Flask\s*$/.test(line)).length !== 1 ||
+      flaskImportAt >= appBindingAt || appBindingAt >= point.line - 2 ||
+      appBindings.length !== 1 || !/^\s*app\s*=\s*Flask\s*\(/.test(appBindings[0]!) ||
+      route.code.some((line) => /^\s*(?:Flask\s*=|def\s+Flask\b|class\s+Flask\b)/.test(line))) {
+    return UNKNOWN("Python app 路由缺少同文件的 Flask 实例绑定；其他框架装配仍需独立核验");
+  }
   if (sources.some((source) => source.code.some((line) =>
     /\b(?:before_request|middleware|add_middleware|wsgi_app|login_required|permission_required|authentication_classes|permission_classes|LoginRequiredMixin|AuthenticationMiddleware)\b/i.test(line)))) {
     return UNKNOWN("Python 项目存在未核验的全局或路由级认证机制");

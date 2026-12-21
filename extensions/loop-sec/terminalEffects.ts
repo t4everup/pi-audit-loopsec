@@ -63,7 +63,7 @@ function pythonNameUnshadowed(source: SourceFile, point: PathPoint, name: string
 }
 
 export function hasEffectRule(impact: string): boolean {
-  return impact === "file-write" || impact === "deserialization" || impact === "sqli";
+  return ["file-write", "file-read", "deserialization", "sqli", "xss", "xxe"].includes(impact);
 }
 
 /** Match only a literal direct operation with the supplied value in an effect-bearing argument. */
@@ -72,7 +72,7 @@ export function matchEffect(source: SourceFile, point: PathPoint, impact: string
   const raw = source.lines[point.line - 1] ?? "";
   const code = source.codeLines[point.line - 1] ?? "";
   const name = exact(received);
-  const specs: { pattern: RegExp; marker: RegExp; reason: string }[] = [];
+  const specs: { pattern: RegExp; marker: RegExp; reason: string; requiresReturn?: boolean }[] = [];
   if (impact === "file-write") {
     if (source.language === "brace" && /\.[cm]?[jt]s$/i.test(point.file) && nodeFsBound(source)) {
       specs.push({ pattern: new RegExp(String.raw`fs\.writeFileSync\s*\(\s*(?:${name}|["'][^"']+["'])\s*,\s*${name}\s*\)`),
@@ -94,6 +94,29 @@ export function matchEffect(source: SourceFile, point: PathPoint, impact: string
       marker: /File\.write\s*\(/, reason: "Ruby File.write 实际写入受控内容" });
     if (source.language === "rust") specs.push({ pattern: new RegExp(String.raw`std::fs::write\s*\(\s*(?:${name}|["'][^"']+["'])\s*,\s*${name}\s*\)`),
       marker: /std::fs::write\s*\(/, reason: "Rust std::fs::write 实际写入受控内容" });
+  }
+  if (impact === "file-read") {
+    if (source.language === "brace" && /\.[cm]?[jt]sx?$/i.test(point.file) && nodeFsBound(source)) specs.push({
+      pattern: new RegExp(String.raw`fs\.readFileSync\s*\(\s*${name}\s*(?:,\s*["'][^"']+["'])?\s*\)`),
+      marker: /fs\.readFileSync\s*\(/, reason: "Node fs.readFileSync 读取受控路径并直接返回内容", requiresReturn: true });
+    if (source.language === "python" && pythonNameUnshadowed(source, point, "open")) specs.push({
+      pattern: new RegExp(String.raw`open\s*\(\s*${name}\s*,\s*["']r[b]?["']\s*\)\.read\s*\(\s*\)`),
+      marker: /open\s*\(/, reason: "Python open 读取受控路径并直接返回内容", requiresReturn: true });
+  }
+  if (impact === "xss" && source.language === "brace" && /\.[cm]?[jt]sx?$/i.test(point.file) &&
+      !source.codeLines.some((line) => /\b(?:const|let|var|function|class)\s+document\b|\bfunction\s+\w+\s*\([^)]*\bdocument\b|\([^)]*\bdocument\b[^)]*\)\s*=>/.test(line))) {
+    specs.push({ pattern: new RegExp(String.raw`document\.body\.innerHTML\s*=\s*${name}\s*(?:;|$)`),
+      marker: /document\.body\.innerHTML\s*=/, reason: "浏览器 DOM innerHTML 直接接收可控标记内容" });
+    specs.push({ pattern: new RegExp(String.raw`document\.write\s*\(\s*${name}\s*\)`),
+      marker: /document\.write\s*\(/, reason: "浏览器 document.write 直接写入可控标记内容" });
+  }
+  const lxmlImport = source.lines.findIndex((line) => /^\s*from\s+lxml\s+import\s+etree\s*$/.test(line));
+  if (impact === "xxe" && source.language === "python" && lxmlImport >= 0 &&
+      /^\s*from\s+lxml\s+import\s+etree\s*$/.test(source.codeLines[lxmlImport] ?? "") &&
+      !source.codeLines.slice(0, point.line - 1).some((line) =>
+        /(?:^|[;\s])etree\s*=|^\s*(?:async\s+)?def\s+\w+\s*\([^)]*\betree\b/.test(line))) {
+    specs.push({ pattern: new RegExp(String.raw`etree\.fromstring\s*\(\s*${name}\s*,\s*parser\s*=\s*etree\.XMLParser\s*\(\s*resolve_entities\s*=\s*True\s*,\s*load_dtd\s*=\s*True\s*,\s*no_network\s*=\s*False\s*\)\s*\)`),
+      marker: /etree\.fromstring\s*\(/, reason: "lxml 使用允许外部实体和网络访问的解析器实际处理可控 XML" });
   }
   if (impact === "deserialization") {
     if (source.language === "python" && source.lines.some((line) => /^\s*import\s+pickle\s*$/.test(line)) &&
@@ -120,6 +143,8 @@ export function matchEffect(source: SourceFile, point: PathPoint, impact: string
     // The syntax marker must start at the raw match, not at a later real call on
     // the same line (which could otherwise launder a match inside a comment).
     if (found && spec.marker.exec(code.slice(found.index))?.index === 0 &&
+        (!spec.requiresReturn || (/^\s*return\s*$/.test(code.slice(0, found.index)) &&
+          /^\s*;?\s*$/.test(code.slice(found.index + found[0].length)))) &&
         !(impact === "sqli" && source.language === "python" &&
           /(?:^|[;\s])cursor\s*=(?!=)/.test(code.slice(0, found.index)))) {
       return { at: found.index, reason: spec.reason };

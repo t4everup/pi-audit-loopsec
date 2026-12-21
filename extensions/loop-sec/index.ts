@@ -517,7 +517,8 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                   const audit = goalAuditReadiness(snapshot, cwd);
                   return [
                     `Goals: ${goalTally(goalStates(snapshot, snapshot.loop.goals, cwd))}`,
-                    `Scope: ${audit.complete ? "source candidates reviewed" : audit.gaps.join("; ")}`,
+                    `Scope: ${audit.status === "reviewed" ? "registered source scope reviewed" :
+                      audit.status === "unreviewable" ? `tool blind spots: ${audit.blindSpots.join("; ")}` : audit.gaps.join("; ")}`,
                     `Verification: ${loadSettings(cwd, goalDir).settings.goalVerificationMode}`,
                   ];
                 })()

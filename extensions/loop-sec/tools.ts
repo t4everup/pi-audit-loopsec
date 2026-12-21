@@ -1021,7 +1021,7 @@ pi.registerTool(
               status: Type.Union([Type.Literal("open"), Type.Literal("assessed"), Type.Literal("excluded"), Type.Literal("blocked")]),
               evidenceIds: Type.Array(Type.String()),
               note: Type.String(),
-            }), { description: "UPSERT coverage by axis. Each assessed axis needs its own recorded O-, F-, or examined S- evidence ID." })),
+            }), { description: "UPSERT coverage by axis. Each assessed axis needs its own located O-, F-, or examined S- evidence ID. If no source file has an independent path verifier, blocked may cite an observation in a source file without one; this becomes a tool blind spot. Review every verifiable source first." })),
             threads: Type.Optional(Type.Array(Type.Object({
               id: Type.String({ description: "Stable T-number, e.g. T-0001." }),
               hypothesis: Type.String(),
@@ -1112,7 +1112,7 @@ pi.registerTool(
           "Never invent a goal the operator did not ask for, and never add one to look productive.",
           "A goal you cannot reach is ABANDONED with a reason — the report prints it as unmet, which is an honest result.",
           "A goal that needs something ONLY the operator can give is BLOCKED (`block=<id>`), not abandoned: the run pauses and names what is needed, and resume unblocks it. Abandoning it would record a failure the operator never caused.",
-          "After the recorded source scope is reviewed, if the evidence still cannot prove the goal or prove it impossible, use `inconclusive=<id>` with the unresolved hops. Unreviewed entry, flow, sink or source candidates cannot be skipped this way.",
+          "After actionable source review, if evidence still cannot prove or disprove the goal, use `inconclusive=<id>` with unresolved hops. Unreviewed entry, flow, sink or source candidates cannot be skipped. Known tool blind spots leave the run paused, not complete.",
         ],
         parameters: Type.Object({
           text: Type.Optional(

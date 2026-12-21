@@ -6158,6 +6158,66 @@ test("an unsupported terminal impact cannot be accepted from a labeled path", ()
   assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /终点能力未证实|终点缺少/);
 });
 
+test("a direct DOM XSS effect can satisfy an XSS goal through a checked local path", () => {
+  const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, "view.js"), "function show(input) {\n document.body.innerHTML = input;\n}\n");
+  goalRun(cwd, "审计客户端 XSS");
+  const goal = recordGoal(cwd, { text: "确认可控内容进入 DOM HTML", impact: "xss" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  const steps = supportedGoalPath(cwd, [
+    { file: "view.js", line: 1, detail: "untrusted input" },
+    { file: "view.js", line: 2, detail: "DOM HTML assignment" },
+  ], "input");
+  steps[0]!.toNext!.kind = "flow";
+  assert.equal(recordFinding(cwd, { title: "DOM HTML injection", category: "xss", impact: "xss",
+    file: "view.js", line: 2, path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+});
+
+test("file-read and XXE goals require their respective performed terminal effects", () => {
+  for (const sample of [
+    { impact: "file-read", body: 'def read(path):\n    return open(path, "r").read()\n',
+      from: 1, to: 2, carrier: "path" },
+    { impact: "xxe", body: 'from lxml import etree\ndef parse(data):\n    etree.fromstring(data, parser=etree.XMLParser(resolve_entities=True, load_dtd=True, no_network=False))\n',
+      from: 2, to: 3, carrier: "data" },
+  ]) {
+    const cwd = tmpProject();
+    fs.writeFileSync(path.join(cwd, "effect.py"), sample.body);
+    goalRun(cwd, `核对 ${sample.impact} 效果`);
+    const goal = recordGoal(cwd, { text: `确认可控输入产生 ${sample.impact} 效果`, impact: sample.impact });
+    assert.equal(goal.ok, true);
+    if (!goal.ok) continue;
+    const steps = supportedGoalPath(cwd, [
+      { file: "effect.py", line: sample.from, detail: "received input" },
+      { file: "effect.py", line: sample.to, detail: "performed terminal effect" },
+    ], sample.carrier);
+    steps[0]!.toNext!.kind = "flow";
+    assert.equal(recordFinding(cwd, { title: `${sample.impact} effect`, category: sample.impact,
+      impact: sample.impact, file: "effect.py", line: sample.to, path: steps }).ok, true);
+    assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true, sample.impact);
+  }
+});
+
+test("a failed-auth branch that grants admin state can satisfy a checked bypass goal", () => {
+  const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, "auth.py"),
+    'from flask import Flask\nfrom flask import session\napp = Flask(__name__)\n@app.route("/elevate")\ndef elevate():\n    if not session.get("authenticated"):\n        pass\n    session["is_admin"] = True\n');
+  goalRun(cwd, "审计权限提升漏洞");
+  const goal = recordGoal(cwd, { text: "确认认证前可获得管理员状态", impact: "auth-bypass", preAuth: true });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  const steps = supportedGoalPath(cwd, [
+    { file: "auth.py", line: 5, detail: "anonymous route handler" },
+    { file: "auth.py", line: 8, detail: "admin state granted after failed auth" },
+  ], "session");
+  steps[0]!.toNext!.kind = "flow";
+  steps[0]!.toNext!.transfer = { product: "auth-state", object: "session", consumption: "privilege-grant" };
+  assert.equal(recordFinding(cwd, { title: "failed auth still grants admin", category: "auth-bypass",
+    impact: "auth-bypass", preAuth: true, authPath: "direct", file: "auth.py", line: 8, path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+});
+
 test("a new goal run receives prior SSRF findings as leads, never as current proof", () => {
   const cwd = seeded();
   runIn(cwd, "查找出站请求问题");
@@ -6838,6 +6898,95 @@ test("goal report and readiness expose candidate-only languages instead of claim
   const report = renderSecReport(snapshot, snapshot.loop, { projectRoot: cwd });
   assert.match(report, /语言核验覆盖：.*scala 1 文件（仅候选扫描）/);
   assert.match(report, /go 1 文件（有限逐跳核验）/);
+});
+
+test("known unsupported source is a tool blind spot, not endless pending work or reviewed coverage", () => {
+  const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "Worker.ex"), "defmodule Worker do\n  def run(input), do: input\nend\n");
+  goalRun(cwd, "研究命令执行漏洞");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "确认是否存在可控命令执行", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  const unsupported = recordObservation(cwd, { text: "Elixir source has no verifier, but the C files still require review",
+    location: { file: "Worker.ex", line: 2 } });
+  assert.equal(unsupported.ok, true);
+  if (!unsupported.ok) return;
+  assert.equal(recordResearch(cwd, { coverage: [{ axis: "entry", status: "blocked",
+    evidenceIds: [unsupported.value.id], note: "Elixir adapter unavailable" }] }).ok, true);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).pending.join("; "), /entry 未评估/,
+    "a blind file cannot waive review of supported C source");
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "src/http/router.c", line: 1 });
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  assert.equal(updateSurface(cwd, entry.value.id, { status: "examined" }).ok, true);
+  assessGoalAxes(cwd);
+  disposeGoalCandidates(cwd);
+  const audit = goalAuditReadiness(loadSec(cwd).snapshot, cwd);
+  assert.equal(audit.status, "unreviewable");
+  assert.deepEqual(audit.pending, []);
+  assert.match(audit.blindSpots.join("; "), /Worker\.ex/);
+  const concluded = concludeGoalInconclusive(cwd, goal.value.id,
+    "已核查可读取的源码和记录的入口，但 Worker.ex 缺少语言规则，无法证明是否存在命令执行链");
+  assert.equal(concluded.ok, true, concluded.ok ? "" : concluded.errors.join("; "));
+  const outcome = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(outcome.action, "paused");
+  assert.match(outcome.reason, /工具无法核查/);
+  const snapshot = loadSec(cwd).snapshot;
+  const report = renderSecReport(snapshot, snapshot.loop, { projectRoot: cwd });
+  assert.match(report, /审计范围状态.*当前工具无法完整核查/);
+  assert.match(report, /Worker\.ex/);
+});
+
+test("an unsupported-only project can record blocked axes and pause with an unproven result", () => {
+  const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, "Worker.ex"), "defmodule Worker do\n  def run(input), do: input\nend\n");
+  goalRun(cwd, "审计 Elixir 项目的命令执行风险");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "确认是否存在命令执行漏洞", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  fs.writeFileSync(path.join(cwd, "README.md"), "Project notes\n");
+  const unrelated = recordObservation(cwd, { text: "A README cannot prove an Elixir source blind spot",
+    location: { file: "README.md", line: 1 } });
+  assert.equal(unrelated.ok, true);
+  if (!unrelated.ok) return;
+  assert.equal(recordResearch(cwd, { coverage: [{ axis: "entry", status: "blocked",
+    evidenceIds: [unrelated.value.id], note: "Claimed language gap" }] }).ok, true);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).pending.join("; "), /entry 未评估/);
+  const axes = (["entry", "auth", "flow", "sink"] as const).map((axis) => {
+    const observation = recordObservation(cwd, { text: `${axis} cannot be source-verified because this Elixir file has no adapter`,
+      location: { file: "Worker.ex", line: 2 } });
+    if (!observation.ok) assert.fail(observation.errors.join("; "));
+    return { axis, status: "blocked" as const, evidenceIds: [observation.value.id], note: "Elixir adapter unavailable" };
+  });
+  assert.equal(recordResearch(cwd, { coverage: axes }).ok, true);
+  const audit = goalAuditReadiness(loadSec(cwd).snapshot, cwd);
+  assert.equal(audit.status, "unreviewable");
+  assert.deepEqual(audit.pending, []);
+  assert.match(audit.blindSpots.join("; "), /Worker\.ex/);
+  assert.equal(concludeGoalInconclusive(cwd, goal.value.id,
+    "项目只有 Elixir 源码，四个审计轴均因缺少语言规则而无法独立核验，目标保持未证实").ok, true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "paused");
+});
+
+test("candidate-only language can record a blind spot even though its files were scanned", () => {
+  const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, "Worker.scala"), "object Worker { def run(input: String): String = input }\n");
+  goalRun(cwd, "审计 Scala 项目的命令执行风险");
+  const goal = recordGoal(cwd, { text: "确认是否存在命令执行漏洞", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  const observed = recordObservation(cwd, { text: "Scala candidate scan has no independent path verifier",
+    location: { file: "Worker.scala", line: 1 } });
+  assert.equal(observed.ok, true);
+  if (!observed.ok) return;
+  assert.equal(recordResearch(cwd, { coverage: (["entry", "auth", "flow", "sink"] as const).map((axis) => ({
+    axis, status: "blocked" as const, evidenceIds: [observed.value.id], note: "Scala path verifier unavailable",
+  })) }).ok, true);
+  const audit = goalAuditReadiness(loadSec(cwd).snapshot, cwd);
+  assert.equal(audit.status, "unreviewable");
+  assert.deepEqual(audit.pending, []);
+  assert.match(audit.blindSpots.join("; "), /scala 1 文件/);
 });
 
 
@@ -8473,7 +8622,7 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
     title: "direct code execution", category: "rce", file: "sink.py", line: 10,
     impact: "rce-arbitrary", preAuth: true, authPath: "direct",
     path: supportedGoalPath(cwd, [
-      { file: "routes.py", line: 3, detail: "public route" },
+      { file: "routes.py", line: 5, detail: "public route" },
       { file: "sink.py", line: 10, detail: "calls interpreter" },
     ], "value"),
   });
@@ -8490,7 +8639,7 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   recordResearch(cwd, { coverage: [{ axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" }] });
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
     "a source-backed goal cannot be accepted without its project root");
-  fs.writeFileSync(path.join(cwd, "routes.py"), "from sink import handle\n@app.route('/run')\ndef route(value): handle(value)\n");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import handle\napp = Flask(__name__)\n@app.route('/run')\ndef route(value): handle(value)\n");
   fs.writeFileSync(path.join(cwd, "sink.py"), Array.from({ length: 10 }, (_, i) =>
     i === 9 ? "def handle(value): exec(value)" : `# line ${i + 1}`).join("\n"));
   fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
@@ -8505,10 +8654,10 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   const scopeRound = tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(scopeRound.action, "sent");
   assert.match(scopeRound.brief ?? "", /COMBINE/, "the goal hit must not suppress a pending combination");
-  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "routes.py", line: 3 });
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "routes.py", line: 5 });
   if (!entry.ok) return assert.fail(entry.errors.join("; "));
   updateSurface(cwd, entry.value.id, { status: "examined" });
-  const broad = recordObservation(cwd, { text: "The route, authorization, data flow and sink were all reviewed together.", location: { file: "routes.py", line: 3 } });
+  const broad = recordObservation(cwd, { text: "The route, authorization, data flow and sink were all reviewed together.", location: { file: "routes.py", line: 5 } });
   if (!broad.ok) return assert.fail(broad.errors.join("; "));
   recordResearch(cwd, { coverage: (["entry", "auth", "flow", "sink"] as const).map((axis) => ({
     axis, status: "assessed" as const, evidenceIds: [broad.value.id], note: `${axis} reviewed`,
@@ -8537,10 +8686,10 @@ test("public exposure as a static premise does not require a live host or deploy
   assert.equal(goal.ok, true);
   if (!goal.ok) return;
   assert.equal(goal.value.exposureMode, "assumed");
-  fs.writeFileSync(path.join(cwd, "routes.py"), "from sink import sink\n@app.route('/run')\ndef route(value): sink(value)\n");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import sink\napp = Flask(__name__)\n@app.route('/run')\ndef route(value): sink(value)\n");
   fs.writeFileSync(path.join(cwd, "sink.py"), "def sink(value): exec(value)\n");
   const pathSteps = supportedGoalPath(cwd, [
-    { file: "routes.py", line: 3, detail: "request handler calls sink" },
+    { file: "routes.py", line: 5, detail: "request handler calls sink" },
     { file: "sink.py", line: 1, detail: "sink executes input" },
   ], "value");
   const finding = recordFinding(cwd, {
@@ -8553,7 +8702,7 @@ test("public exposure as a static premise does not require a live host or deploy
   const report = renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop, { projectRoot: cwd });
   assert.match(report, /静态假设/);
   assert.match(report, /不代表线上可利用/);
-  fs.writeFileSync(path.join(cwd, "routes.py"), "from sink import sink\n# route not registered\ndef route(value): sink(value)\n");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import sink\napp = Flask(__name__)\n# route not registered\ndef route(value): sink(value)\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
   assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /静态公网入口未证实/);
 });

@@ -20,6 +20,16 @@ const GUARD = /\b(?:if|switch|case|while|for|catch|try|authorize|authenticate|ch
 function escapedName(value: string): string { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 function exactName(value: string): string { return `(?<![\\w$])${escapedName(value)}(?![\\w$])`; }
 
+function flaskSessionBound(source: SourceFile, scope: Definition, received: string): boolean {
+  if (source.language !== "python" || received !== "session" || scope.params.includes("session")) return false;
+  const binding = source.lines.findIndex((line) => /^\s*from\s+flask\s+import\s+session\s*$/.test(line));
+  if (binding < 0 || !/^\s*from\s+flask\s+import\s+session\s*$/.test(source.codeLines[binding] ?? "") ||
+      source.lines.filter((line) =>
+    /^\s*(?:from\s+\S+\s+import\s+session\b|import\s+\S+\s+as\s+session\b)/.test(line)).length !== 1) return false;
+  return !source.codeLines.some((line, index) => index !== binding &&
+    /(?:^|[;\s])session\s*=(?!=)|^\s*(?:async\s+)?def\s+\w+\s*\([^)]*\bsession\b|^\s*(?:class|def)\s+session\b/.test(line));
+}
+
 function hasGuardBefore(body: string, callAt: number): boolean {
   const prefix = body.slice(0, callAt);
   return GUARD.test(prefix) || /&&|\|\||\?|\b(?:and|or)\b/.test(prefix);
@@ -416,6 +426,28 @@ export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: Pat
   return { status: "supported", reason: `同函数内 ${carrier} 从${parameterOrigin ? "参数" : "赋值点"}传到使用点`, received: carrier };
 }
 
+/** A bounded failed-auth branch whose session reaches an unconditional privilege grant. */
+export function verifyAuthBypassFlowHop(projectRoot: string, from: PathPoint, to: PathPoint,
+  carrier: string, transfer?: TransferDescriptor): HopVerification {
+  if (from.file !== to.file || from.line >= to.line || transfer?.product !== "auth-state" ||
+      transfer.object !== carrier || transfer.consumption !== "privilege-grant") {
+    return { status: "unknown", reason: "认证状态交接缺少会话对象与权限授予方式" };
+  }
+  const source = readSource(projectRoot, from);
+  const target = readSource(projectRoot, to);
+  const origin = source && definitionAt(source, from.line - 1);
+  const destination = target && enclosingDefinition(target, to.line - 1);
+  if (!source || !target || source.language !== "python" || target.language !== "python" ||
+      !origin || !destination || origin.startLine !== destination.startLine ||
+      !flaskSessionBound(source, origin, carrier)) {
+    return { status: "unknown", reason: "认证状态路径未绑定同一处理函数内的 Flask 会话" };
+  }
+  const effect = verifyTerminalImpact(projectRoot, to, "auth-bypass", carrier);
+  return effect.status === "supported"
+    ? { status: "supported", reason: `失败认证分支仍将 ${carrier} 送入无条件权限授予`, received: carrier }
+    : effect;
+}
+
 /** Bind an intermediate effect's returned value to the next hop. Each producer form is explicit. */
 export function verifyProducedValueHop(projectRoot: string, from: PathPoint, to: PathPoint,
   impact: string, received: string, carrier: string, transfer?: TransferDescriptor): HopVerification {
@@ -567,6 +599,25 @@ export function verifyTerminalImpact(projectRoot: string, point: PathPoint, impa
   const enclosing = source && (definition ?? enclosingDefinition(source, point.line - 1));
   if (!source || !enclosing || (definition && !definition.params.includes(received))) {
     return { status: "unknown", reason: "终点函数或接收参数不可识别" };
+  }
+  if (impact === "auth-bypass") {
+    if (source.language !== "python" || !flaskSessionBound(source, enclosing, received) || point.line < 4) {
+      return { status: "unknown", reason: "认证绕过效果需要可定位的 Flask 会话和失败分支" };
+    }
+    const guard = source.lines[point.line - 3] ?? "";
+    const skipped = source.lines[point.line - 2] ?? "";
+    const granted = source.lines[point.line - 1] ?? "";
+    const guardMatch = new RegExp(`^(\\s*)if\\s+not\\s+${exactName(received)}\\.get\\(\\s*["']authenticated["']\\s*\\)\\s*:\\s*$`).exec(guard);
+    const grantMatch = new RegExp(`^(\\s*)${exactName(received)}\\[\\s*["']is_admin["']\\s*\\]\\s*=\\s*True\\s*$`).exec(granted);
+    const skippedIndent = /^\s*/.exec(skipped)?.[0].length ?? 0;
+    if (!guardMatch || !grantMatch || guardMatch[1] !== grantMatch[1] ||
+        !/^\s*pass\s*$/.test(skipped) || skippedIndent <= guardMatch[1]!.length ||
+        source.codeLines.slice(enclosing.startLine + 1, point.line - 3).some((line) => line.trim()) ||
+        !new RegExp(`^\\s*if\\s+not\\s+${exactName(received)}\\.get\\(`).test(source.codeLines[point.line - 3] ?? "") ||
+        !new RegExp(`^\\s*${exactName(received)}\\s*\\[`).test(source.codeLines[point.line - 1] ?? "")) {
+      return { status: "unknown", reason: "未证明认证失败后仍无条件授予管理权限" };
+    }
+    return { status: "supported", reason: `${received} 的认证失败分支只执行 pass，随后无条件设置 is_admin=True` };
   }
   if (hasEffectRule(impact)) {
     const effect = matchEffect(source, point, impact, received);
