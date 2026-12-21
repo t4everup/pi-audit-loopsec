@@ -6080,6 +6080,56 @@ test("an SSRF-to-RCE goal does not close from labels, ordered locations, or an u
     "the supposed SSRF line has no outbound request and no proved capability handoff");
 });
 
+test("different intermediate capabilities close only when their produced value reaches the next effect", () => {
+  for (const sample of [
+    { impact: "ssrf", product: "response-body", imported: "import requests",
+      produced: "value = requests.get(data).text" },
+    { impact: "deserialization", product: "deserialized-object", imported: "import pickle",
+      produced: "value = pickle.loads(data)" },
+  ]) {
+    const cwd = tmpProject();
+    const file = "chain.py";
+    const write = (produced: string) => fs.writeFileSync(path.join(cwd, file),
+      `${sample.imported}\ndef handle(data):\n    ${produced}\n    eval(value)\n`);
+    write(sample.produced);
+    goalRun(cwd, "追查中间能力到代码执行的链条");
+    const goal = recordGoal(cwd, { text: `通过 ${sample.impact} 到达代码执行`, impact: "rce-arbitrary",
+      via: [sample.impact] });
+    assert.equal(goal.ok, true);
+    if (!goal.ok) continue;
+    const intermediate = recordFinding(cwd, { title: `${sample.impact} effect`, category: sample.impact,
+      impact: sample.impact, file, line: 3 });
+    const sink = recordFinding(cwd, { title: "execution effect", category: "rce-sink", impact: "other",
+      file, line: 4 });
+    assert.equal(intermediate.ok && sink.ok, true);
+    if (!intermediate.ok || !sink.ok) continue;
+    const steps = supportedGoalPath(cwd, [
+      { file, line: 2, detail: "input parameter" },
+      { file, line: 3, detail: `${sample.impact} returns a value` },
+      { file, line: 4, detail: "returned value reaches execution" },
+    ], "data");
+    steps[0]!.toNext!.kind = "flow";
+    steps[1]!.toNext!.kind = "flow";
+    steps[1]!.toNext!.carrier = "value";
+    steps[1]!.toNext!.transfer = { product: sample.product, object: "value", consumption: "argument" };
+    const combined = recordFinding(cwd, { title: `${sample.impact} to execution`, category: "rce",
+      impact: "rce-arbitrary", file, line: 4,
+      chainOf: [intermediate.value.id, sink.value.id], path: steps });
+    assert.equal(combined.ok, true);
+    assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true,
+      `${sample.impact} returned value should be independently linked to eval`);
+    write(`value = "constant"; ${sample.produced.split(" = ")[1]}`);
+    assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+      `${sample.impact} may occur on the same line without producing the consumed value`);
+    if (sample.impact === "ssrf") {
+      fs.writeFileSync(path.join(cwd, file),
+        `${sample.imported}\ndef handle(requests, data):\n    ${sample.produced}\n    eval(value)\n`);
+      assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+        "a shadowed requests object cannot prove a network response product");
+    }
+  }
+});
+
 test("goal source candidates refresh when code changes without replacing the snapshot", () => {
   const cwd = tmpProject();
   fs.writeFileSync(path.join(cwd, "app.js"), 'app.get("/run", handler);\nfunction handler(req) { return req.body; }\n');

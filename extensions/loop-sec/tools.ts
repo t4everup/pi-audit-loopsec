@@ -133,13 +133,13 @@ export function registerSecTools(pi: ExtensionAPI): void {
               toNext: Type.Optional(Type.Object({
                 kind: Type.Optional(Type.Union([Type.Literal("call"), Type.Literal("flow"), Type.Literal("storage"), Type.Literal("trigger")], { description: "call: direct function call; flow: same-function assignment/use; storage: data written then read; trigger: a later request or event. Omit only for legacy direct calls." })),
                 status: Type.Union([Type.Literal("supported"), Type.Literal("missing"), Type.Literal("refuted")]),
-                carrier: Type.String({ description: "The exact caller-side argument expression for a direct call (e.g. input or request.url), or the handler request parameter for a direct JS/TS route registration. Prose labels cannot be source-verified." }),
+                carrier: Type.String({ description: "The exact argument for a direct call, the variable carried by a local flow, or the handler request parameter for a direct JS/TS route. Prose labels cannot be source-verified." }),
                 evidenceIds: Type.Array(Type.String(), { description: "Observation or earlier finding IDs anchored at both ends of this transition." }),
                 note: Type.String({ description: "Why the next step consumes this output; name any guard or transformation." }),
                 transfer: Type.Optional(Type.Object({
-                  product: Type.String({ description: "Produced capability or value, e.g. file-content." }),
-                  object: Type.String({ description: "Exact shared artifact or event identifier, e.g. /tmp/payload." }),
-                  consumption: Type.String({ description: "How the next step consumes it, e.g. file-read." }),
+                  product: Type.String({ description: "Produced capability or value, e.g. file-content, response-body, or deserialized-object." }),
+                  object: Type.String({ description: "Exact artifact path or assigned result variable, e.g. /tmp/payload or response." }),
+                  consumption: Type.String({ description: "How the next step consumes it, e.g. file-read or argument." }),
                   trigger: Type.Optional(Type.Object({ file: Type.String(), line: Type.Number(),
                   }, { description: "Located later-event registration that orders the consumer after the producer." })),
                 })),
@@ -147,7 +147,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
             }),
             {
               description:
-                "The CHAIN, one step per hop, from entrypoint to result. Each transition needs independent evidence IDs at both ends. Storage and later-event edges must identify the produced artifact, exact consumer, and a located trigger when needed; only recognized source-verified forms close a goal.",
+                "The CHAIN, one step per hop, from entrypoint to result. Each transition needs independent evidence IDs at both ends. When a capability produces a value for the next hop, record transfer.product, the exact transfer.object variable or artifact, and transfer.consumption. Storage and later-event edges also need a located trigger when required; only recognized source-verified forms close a goal.",
             },
           ),
         ),

@@ -268,7 +268,7 @@ fields on every tick:
 |---|---|
 | `impact` matches | a goal of command execution is not met by a file read |
 | independently checked source-to-result `path` | every goal finding needs at least two located steps; each adjacent transition needs a `toNext` record with `status=supported`, an exact carrier, and different evidence IDs anchored at its two ends. The verifier checks direct calls, narrow local flows, simple PHP/Laravel routes, and limited Node file and nextTick handoffs with exact product, consumer and trigger evidence. The received value must match the next hop's carrier |
-| `via` chain matches | intermediate components must occur in order, have independently checked effects, and pass their produced capability to the next step. The current automatic handoff rule covers bounded file-write-to-consumer paths; SSRF-to-RCE stays open until the response or internal-service effect is independently linked to execution |
+| `via` chain matches | intermediate components must occur in order, have independently checked effects, and pass their produced capability to the next step. Bounded rules currently cover Node file-write-to-read handoffs and Python `requests.get(...).text` or `pickle.loads(...)` results assigned to a variable consumed by the next call. Other products remain open until a producer-to-consumer rule checks them |
 | `preAuth` matches | a post-auth RCE is not a pre-auth RCE |
 | public entry and auth path | a public objective needs a located path; a bypass path needs an independently verified bypass effect and a later terminal component. The current terminal rule set has no automatic auth-bypass effect rule, so a label alone leaves this goal open |
 | no `assumptions` | the contract's 纪律: a chain resting on a `[假设]` hop is not a conclusion |
@@ -283,7 +283,7 @@ lines remain leads until updated. The source verifier currently recognizes simpl
 Python and JS/TS source, plus direct two-argument JS/TS route registrations and narrow same-function assignment/use flows. It checks a caller parameter,
 the call target and argument, the callee parameter's use, and known RCE/SSRF/file-write/deserialization/SQL terminal operations. Unsupported terminal categories stay open. It masks
 comments and strings, checks cross-file imports or declarations, and leaves unproven guards unresolved.
-Only a bounded synchronous Node file write/read and `process.nextTick` handoff can currently verify a storage or deferred edge. Other callbacks, later requests, cross-service transitions, indirect calls, returned values and other forms remain unverified and
+Only a bounded synchronous Node file write/read and `process.nextTick` handoff can currently verify a storage or deferred edge. Python response-body and deserialized-object return values have narrow handoff rules. Other callbacks, later requests, cross-service transitions, indirect calls, returned values and other forms remain unverified and
 do not satisfy the goal automatically. Live goal evaluation requires the audited project root; without it the
 goal remains open. All goal scopes recheck cited project files and line numbers; goals with `exposureMode="verified"`
 also check deployment and baseline references. This is an auditable evidence trail, not automatic proof that

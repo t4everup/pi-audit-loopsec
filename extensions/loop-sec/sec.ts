@@ -56,7 +56,7 @@ import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry,
-  verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
+  verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
 import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
@@ -1395,6 +1395,31 @@ function verifyPathEdge(projectRoot: string, from: SecFindingStep, to: SecFindin
         : verifyDirectCallHop(projectRoot, source, target, link.carrier);
 }
 
+function intermediateImpactAt(f: SecFinding, snapshot: TreeSnapshot, step: SecFindingStep): string | undefined {
+  const impacts = new Set((f.chainOf ?? []).flatMap((id) => {
+    const part = snapshot.findings.find((item) => item.id === id);
+    return part && [part.location, part.path?.at(-1)].some((anchor) =>
+      anchor?.file === step.file && anchor?.line === step.line) ? [part.impact] : [];
+  }));
+  return impacts.size === 1 ? [...impacts][0] : undefined;
+}
+
+function verifyIntermediateHandoff(projectRoot: string, from: SecFindingStep, to: SecFindingStep,
+  impact: string, received: string): HopVerification {
+  const link = from.toNext;
+  if (!link || !from.file || !from.line || !to.file || !to.line) {
+    return { status: "unknown", reason: "缺少可定位的能力交接边" };
+  }
+  if (link.kind === "storage" && impact === "file-write" && link.transfer?.product === "file-content") {
+    return verifyPathEdge(projectRoot, from, to);
+  }
+  if (link.kind === "flow") {
+    return verifyProducedValueHop(projectRoot, { file: from.file, line: from.line },
+      { file: to.file, line: to.line }, impact, received, link.carrier, link.transfer);
+  }
+  return { status: "unknown", reason: `尚无 ${impact} 经 ${link.kind ?? "call"} 交给下一跳的产物规则` };
+}
+
 /** Every adjacent transition needs independent, located evidence at both ends. */
 function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: string): string[] {
   if (!locatedChain(f)) return ["缺少从入口到结果的可定位完整路径"];
@@ -1413,7 +1438,11 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
       previousReceived = undefined;
       continue;
     }
-    if (previousReceived && link.carrier !== previousReceived) {
+    const intermediate = previousReceived && link.carrier !== previousReceived
+      ? intermediateImpactAt(f, snapshot, from) : undefined;
+    const transformed = Boolean(projectRoot && previousReceived && intermediate &&
+      verifyIntermediateHandoff(projectRoot, from, to, intermediate, previousReceived).status === "supported");
+    if (previousReceived && link.carrier !== previousReceived && !transformed) {
       gaps.push(`第 ${index}→${index + 1} 跳收到 ${previousReceived}，下一跳却传递 ${link.carrier}；缺少变量变换证据`);
     }
     const fromEvidence: string[] = [];
@@ -1542,13 +1571,8 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
             verifyTerminalImpact(projectRoot,
               { file: f.path![match.index]!.file!, line: f.path![match.index]!.line! }, impact,
               incoming.received).status !== "supported") return false;
-        // Only file writes currently have a verifier that binds the intermediate effect to a
-        // named artifact consumed by the next hop. An SSRF call on the same line as a file write
-        // does not prove that the SSRF response supplied the written bytes.
-        if (impact !== "file-write") return false;
-        const bridge = f.path![match.index]!.toNext;
-        if (!bridge || bridge.kind !== "storage" || !bridge.transfer ||
-            verifyPathEdge(projectRoot, f.path![match.index]!, f.path![match.index + 1]!).status !== "supported") return false;
+        if (verifyIntermediateHandoff(projectRoot, f.path![match.index]!,
+          f.path![match.index + 1]!, impact, incoming.received).status !== "supported") return false;
       }
       previous = match.index;
       used.add(match.part.id);
@@ -2010,9 +2034,7 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
     const via = goalRequiredVia(goal, snapshot);
     if (via.length > 0 && !goalSatisfiedBy({ ...goal, publicReach: false, authPath: undefined,
       preAuth: undefined, requireReproduced: false }, f, false, snapshot, projectRoot)) {
-      gaps.push(via.some((impact) => impact !== "file-write")
-        ? `中间能力 ${via.join("、")} 的产物到下一跳缺少独立核验`
-        : `未连接中间能力 ${via.join("、")} 到终点`);
+      gaps.push(`中间能力 ${via.join("、")} 到终点的完整连接未证实`);
     }
     if (blockers > 0) gaps.push(`${blockers} 个门未开`);
     if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
@@ -3174,7 +3196,7 @@ export function renderSecCombineBrief(snapshot: TreeSnapshot, objective: string,
       (goal?.preAuth === true ? " preAuth=true" : ""));
     lines.push('            path=[{file:"…",line:1,detail:"调用下一跳",toNext:{kind:"call",status:"supported",carrier:"input",evidenceIds:["O-0001","O-0002"],note:"把 input 作为实参传入"}},{file:"…",line:9,detail:"接收并使用参数"}]');
     lines.push("仅在证据支持时填写该 impact；链尚未到终点就记录当前能力与未证跳，不要照抄示例。");
-    lines.push("源码核验可识别简单直接调用、双参数 JS/TS 路由注册、同函数赋值/使用，以及已精确核对产物、消费者和触发点的少数 Node 文件交接与 nextTick 回调。其他存储后消费、后续请求、跨服务、复杂回调或未解守卫保持未证实，不算目标达成。");
+    lines.push("源码核验可识别简单直接调用、双参数 JS/TS 路由注册、同函数赋值/使用、少数 Node 文件交接与 nextTick 回调，以及 Python requests 响应正文或 pickle 对象赋值后的下一跳消费。能力转换要在 toNext.transfer 记录 product、object、consumption；同一行出现两种操作不等于前者产物驱动后者。其他存储后消费、后续请求、跨服务、复杂回调或未解守卫保持未证实。");
   } else {
     lines.push('sec_finding title="<这两条一起能做什么>" category="<类别>" severity="critical"');
     lines.push('            chainOf=["F-0001", "F-0007"] impact="rce-arbitrary" preAuth=true');

@@ -416,6 +416,46 @@ export function verifyLocalFlowHop(projectRoot: string, from: PathPoint, to: Pat
   return { status: "supported", reason: `同函数内 ${carrier} 从${parameterOrigin ? "参数" : "赋值点"}传到使用点`, received: carrier };
 }
 
+/** Bind an intermediate effect's returned value to the next hop. Each producer form is explicit. */
+export function verifyProducedValueHop(projectRoot: string, from: PathPoint, to: PathPoint,
+  impact: string, received: string, carrier: string, transfer?: TransferDescriptor): HopVerification {
+  if (from.file !== to.file || from.line >= to.line || !transfer || transfer.object !== carrier ||
+      transfer.consumption !== "argument" || !/^[A-Za-z_]\w*$/.test(received) ||
+      !/^[A-Za-z_]\w*$/.test(carrier)) return { status: "unknown", reason: "返回值交接缺少可绑定的产物变量与消费方式" };
+  const source = readSource(projectRoot, from);
+  if (!source || source.language !== "python") return { status: "unknown", reason: "该语言的返回值产物规则尚未实现" };
+  const raw = source.lines[from.line - 1] ?? "";
+  const code = source.codeLines[from.line - 1] ?? "";
+  const assignment = new RegExp(`^\\s*${exactName(carrier)}\\s*=\\s*(.*?)\\s*$`).exec(raw);
+  if (!assignment || !new RegExp(`^\\s*${exactName(carrier)}\\s*=`).test(code)) {
+    return { status: "unknown", reason: "中间能力没有赋值给声明的产物变量" };
+  }
+  const expression = assignment[1]!;
+  const input = exactName(received);
+  const scope = enclosingDefinition(source, from.line - 1);
+  if (!scope || (impact === "ssrf" && (scope.params.includes("requests") ||
+      source.codeLines.slice(scope.startLine, from.line - 1).some((line) =>
+        /(?:^|[;\s])requests\s*(?:=|\.get\s*=|\.post\s*=)/.test(line))))) {
+    return { status: "unknown", reason: "产物来源模块在函数内被覆盖或函数边界不可识别" };
+  }
+  const producer = impact === "ssrf" && transfer.product === "response-body"
+    ? new RegExp(`^requests\\.(?:get|post)\\(\\s*${input}\\s*\\)\\.text$`)
+    : impact === "deserialization" && transfer.product === "deserialized-object"
+      ? new RegExp(`^pickle\\.loads\\(\\s*${input}\\s*\\)$`)
+      : undefined;
+  if (!producer || !producer.test(expression) ||
+      (impact === "ssrf" && !source.lines.some((line) => /^\s*import\s+requests\s*$/.test(line)))) {
+    return { status: "unknown", reason: `未核实 ${impact} 操作直接产生 ${transfer.product}` };
+  }
+  if (verifyTerminalImpact(projectRoot, from, impact, received).status !== "supported") {
+    return { status: "unknown", reason: "产物来源的中间能力效果未证实" };
+  }
+  const flow = verifyLocalFlowHop(projectRoot, from, to, carrier);
+  return flow.status === "supported"
+    ? { status: "supported", reason: `${impact} 的 ${transfer.product} 赋给 ${carrier} 并传到下一跳`, received: carrier }
+    : flow;
+}
+
 const SCRIPT_SOURCE = /\.(?:js|mjs|cjs|ts|mts|cts)$/i;
 const SIMPLE_NAME = /^[A-Za-z_$][\w$]*$/;
 const UNKNOWN_HOP = (reason: string): HopVerification => ({ status: "unknown", reason });
