@@ -2345,7 +2345,10 @@ export function goalHasActionableSourceWork(snapshot: TreeSnapshot, projectRoot?
   if (snapshot.loop?.research?.threads?.some((item) => item.status !== "closed")) return true;
   if (snapshot.findings.some((item) => item.severity && severityRank(item.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
       !item.pursuitClosed && depthReasons(item, false, authGateRelevant(snapshot)).length > 0)) return true;
-  return Boolean(projectRoot && snapshot.loop?.goals?.length && goalSourceInventory(snapshot, projectRoot).pending.length > 0);
+  if (!projectRoot || !snapshot.loop?.goals?.length) return false;
+  const inventory = goalSourceInventory(snapshot, projectRoot);
+  return inventory.pending.length > 0 ||
+    (inventory.scannedFiles > 0 && !goalAuditReadiness(snapshot, projectRoot).complete);
 }
 
 function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
@@ -2649,6 +2652,11 @@ export function concludeGoalInconclusive(projectRoot: string, id: string, reason
   if (goal.state === "abandoned" || goal.state === "inconclusive") return { ok: false, errors: [`${key} is already settled`] };
   const state = goalStates(snapshot, [goal], projectRoot)[0];
   if (state?.met) return { ok: false, errors: [`${key} is already proven by ${state.matched.join(", ")}; correct the finding first if its evidence is wrong`] };
+  const audit = goalAuditReadiness(snapshot, projectRoot);
+  if (!audit.complete) return { ok: false, errors: [
+    `cannot conclude ${key} inconclusive while the audit scope is still open: ${audit.gaps.slice(0, 6).join("; ")}. ` +
+    "Continue source review, or pause the run when evidence cannot advance; unreviewed scope is not an inconclusive security result.",
+  ] };
   const next: SecGoal = { ...goal, state: "inconclusive", inconclusiveReason: explanation };
   if (!appendSecEvent(projectRoot, { type: "goal_updated", at, id: key, goal: next })) {
     return { ok: false, errors: ["the goal could not be written to the log"] };
@@ -5309,7 +5317,7 @@ export function renderContinueBrief(
   if (r?.why) lines.push(`**为什么值得追**：${r.why}`);
   lines.push("");
   lines.push("**这一轮继续它。不要换题。**");
-  lines.push("如果连续几轮没有新增可定位证据或缩小未证实的跳，停止改写同一段研究记录；如源码仍不足以证明目标，用 `sec_goal inconclusive=G-... reason=\"尚缺的跳与范围\"` 如实结案。");
+  lines.push("如果连续几轮没有新增可定位证据或缩小未证实的跳，停止改写同一段研究记录；先核对剩余入口、数据流、终点和源码候选点。审计范围交代完仍无法证明目标时，再用 `sec_goal inconclusive=G-... reason=\"尚缺的跳\"` 记录未证实结果。");
   lines.push("");
 
   // WHERE IT GOT TO, so continuing does not mean re-deriving.
@@ -5362,7 +5370,7 @@ export function renderContinueBrief(
     "3. **卡在需要别人的东西上** —— `sec_finding blockers=[...]` 或 `sec_goal block=`。它会进报告，运行会等你。",
   );
   lines.push("");
-  lines.push("4. **源码研究已尽但仍未证实** —— `sec_goal inconclusive=G-... reason=\"尚缺的跳与范围\"`。这不会宣称路径已证伪，报告保留缺口。");
+  lines.push("4. **已核对审计范围但结果仍未证实** —— `sec_goal inconclusive=G-... reason=\"尚缺的跳\"`。未核查的入口、数据流、终点或源码候选点不能靠这一步跳过。");
   lines.push("不要仅改写研究方向或下一步来维持循环；每一轮都要新增可核验结果或如实结案。");
 
   // ---- THE EVIDENCE, COMPACT ----------------------------------------------------------------
@@ -5418,8 +5426,13 @@ export function renderResearchBrief(
   lines.push("");
   const audit = goalAuditReadiness(snapshot, opts.projectRoot);
   if (!audit.complete) {
-    if (Array.isArray(snapshot.loop?.goals) && allGoalsSettled(goalStates(snapshot, snapshot.loop.goals, opts.projectRoot))) {
-      lines.push("**目标已有命中记录。现在优先交代审计范围与未解线索，完成后运行才会结束。**");
+    if (Array.isArray(snapshot.loop?.goals)) {
+      const states = goalStates(snapshot, snapshot.loop.goals, opts.projectRoot);
+      if (states.some((state) => state.met)) {
+        lines.push("**目标已有命中记录。现在优先交代审计范围与未解线索，完成后运行才会结束。**");
+      } else if (allGoalsSettled(states)) {
+        lines.push("**目标结果虽已标记未证实或放弃，审计范围仍未交代完；继续核对剩余源码，不得报告为已完成。**");
+      }
     }
     if (!snapshot.surfaces.some((item) => item.kind === "entrypoint")) {
       lines.push("**先建立入口清单**：查路由注册、服务监听与外部调用入口，把能定位的入口记为 `sec_surface`。无法证明的部署条件保持未知。");

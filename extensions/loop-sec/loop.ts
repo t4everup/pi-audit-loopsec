@@ -2290,10 +2290,11 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     const pendingPursuit = nextPursuit(snapshot, (finding) =>
       pursuitBudget + (finding.pursuitBonus ?? 0), probesAllowed);
     const pendingCombine = shouldCombine(snapshot);
+    // A model can mark an outcome inconclusive (or abandoned) before it has reviewed the
+    // source scope. That settles the outcome, not the audit. Keep the run open until the
+    // located coverage, candidates and queued chain work have all been accounted for.
     if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
-        (states.every((st) => !st.met) ||
-          states.some((st) => st.goal.state === "inconclusive") ||
-          (!pendingPursuit && !pendingCombine && goalAuditReadiness(snapshot, projectRoot).complete))) {
+        !pendingPursuit && !pendingCombine && goalAuditReadiness(snapshot, projectRoot).complete) {
       const met = states.filter((st) => st.met);
       const abandoned = states.filter((st) => !st.met);
       const inconclusive = abandoned.filter((st) => st.goal.state === "inconclusive");
@@ -2341,7 +2342,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
           (smallTier ? " —— **这是 flash/小模型档位**，深度审计很可能超出它的能力，建议换一个强模型再 resume。" : "。")
         : "") +
       `这不是对项目的任何结论（项目没被分析过一轮），所以运行被 PAUSE 而不是 STOP。` +
-      `修好之后 /loopsec resume 会从第 ${current.round} 轮继续。`;
+      `修好之后 /${loopCommandName(current.kind)} resume 会从第 ${current.round} 轮继续。`;
     const paused: AuditLoopState = {
       ...current,
       status: "paused",
@@ -2355,7 +2356,11 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
 
   // Rewriting a research note is not progress. Pause a repeated empty direction early,
   // while retaining the exact unresolved chain and scope for the operator.
-  if (Array.isArray(current.goals) && (current.researchIdleRounds ?? 0) >= 4) {
+  // The short idle guard is for a reviewed scope whose remaining question is not advancing.
+  // An unreviewed source scope needs the normal plateau window instead: four text-only turns
+  // can be the beginning of a large audit, and pausing there would look like a finished scan.
+  if (Array.isArray(current.goals) && (current.researchIdleRounds ?? 0) >= 4 &&
+      goalAuditReadiness(snapshot, projectRoot).complete) {
     const states = goalStates(snapshot, current.goals, projectRoot);
     const open = states.filter((state) => !state.met && state.goal.state === "open");
     const nearest = open.map((state) => closestToGoal(snapshot, state.goal, projectRoot))
@@ -2365,7 +2370,9 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       `${goalTally(states)}. ` +
       (nearest ? `Nearest chain: ${describeApproach(nearest)}. ` : "No target-matching chain is proven. ") +
       (scope.length > 0 ? `Open scope: ${scope.slice(0, 8).join("；")}. ` : "") +
-      "Review these gaps or conclude the goal with sec_goal inconclusive=<id> reason=<unproven hops and scope>; /goalsec resume continues research.";
+      (scope.length > 0
+        ? "Review the open scope before concluding the goal; /goalsec resume continues research."
+        : "The reviewed scope can be concluded with sec_goal inconclusive=<id> reason=<unproven hops>; /goalsec resume continues research.");
     const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at, pausedReason };
     writeLoop(projectRoot, paused, at);
     return { action: "paused", reason: pausedReason, round: current.round, previous };

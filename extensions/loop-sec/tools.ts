@@ -1112,7 +1112,7 @@ pi.registerTool(
           "Never invent a goal the operator did not ask for, and never add one to look productive.",
           "A goal you cannot reach is ABANDONED with a reason — the report prints it as unmet, which is an honest result.",
           "A goal that needs something ONLY the operator can give is BLOCKED (`block=<id>`), not abandoned: the run pauses and names what is needed, and resume unblocks it. Abandoning it would record a failure the operator never caused.",
-          "When source work cannot prove the goal or prove it impossible, use `inconclusive=<id>` with the unresolved hops and coverage. This ends the run as unproven.",
+          "After the recorded source scope is reviewed, if the evidence still cannot prove the goal or prove it impossible, use `inconclusive=<id>` with the unresolved hops. Unreviewed entry, flow, sink or source candidates cannot be skipped this way.",
         ],
         parameters: Type.Object({
           text: Type.Optional(
@@ -1141,7 +1141,7 @@ pi.registerTool(
             }),
           ),
           abandon: Type.Optional(Type.String({ description: "The goal id to give up, e.g. G-0001." })),
-          inconclusive: Type.Optional(Type.String({ description: "Goal id to conclude as unproven after source research is exhausted. Report retains unresolved path and scope gaps." })),
+          inconclusive: Type.Optional(Type.String({ description: "Goal id to conclude as unproven after the recorded source scope is reviewed. Report retains unresolved path gaps." })),
           block: Type.Optional(
             Type.String({
               description:

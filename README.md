@@ -201,8 +201,8 @@ kept close because they took a rewrite to get right:
 Editing `direction`, `why`, or `next` preserves continuity but does not reset the progress plateau. A new
 finding, observation, surface, or change to evidence-linked coverage/chain state does. If a goal run reaches
 its plateau, it pauses for review and can be resumed; the pause is not a verdict about the codebase.
-Four consecutive research rounds on the same direction without any of those auditable changes pause early,
-even when the general plateau is larger. The pause names the nearest unproven chain and open scope gaps;
+After the recorded source scope is reviewed, four consecutive research rounds on the same direction without any of those auditable changes pause early,
+even when the general plateau is larger. While source scope remains unreviewed, only the general plateau can pause an unproductive run. The pause names the nearest unproven chain and open scope gaps;
 `resume` clears this short idle streak for a fresh attempt.
 
 > **A goal is a final verifiable result.** NOT goals: information gathering, reconnaissance,
@@ -215,12 +215,12 @@ sec_goal text="沿已发现的 SSRF 找到命令执行链"           impact="rce
 sec_goal text="确认可控请求触达内部服务"                impact="ssrf"
 sec_goal text="认证前拿到管理员权限"                     impact="auth-bypass" preAuth=true
 sec_goal abandon=G-0002 reason="这个应用没有管理员角色，权限模型只有 user 一种"
-sec_goal inconclusive=G-0001 reason="静态源码没有证明配置写入后由哪次请求触发执行，入口范围也尚未查完"
+sec_goal inconclusive=G-0001 reason="入口、认证、数据流和终点均已核对，源码仍无法证明配置写入后的触发关系"
 ```
 
-Use `inconclusive` when available evidence neither proves the result nor proves it impossible. It
-finishes the run as **unproven** (`0/1` if no goal matched) and keeps the reason, nearest chain gaps,
-and incomplete source scope in the report. `abandon` means the objective is shown unreachable;
+Use `inconclusive` when the recorded audit scope has been reviewed but available evidence neither proves the result nor proves it impossible. It
+finishes the run as **unproven** (`0/1` if no goal matched) and keeps the reason and nearest chain gaps
+in the report. It is rejected while entry, flow, sink, or source candidates remain unreviewed. `abandon` means the objective is shown unreachable;
 `block` pauses for a specific input only the operator can provide.
 
 For an objective such as `公网可达下，挖掘认证前/认证绕过 RCE 链子`, the RCE goal retains the public-entry requirement and accepts either a direct pre-auth path or a recorded bypass leading to the sink. A bypass finding alone cannot replace the RCE outcome. `公网可达下` is a **static audit premise** by default: source evidence must establish the route, authentication boundary and complete chain, but a live host and deployment baseline are not prerequisites. This does not claim that a real deployment is exploitable. Use `sec_goal exposureMode="verified"` or explicitly ask for a real deployment to require deployment and version evidence.
@@ -253,7 +253,7 @@ effect, and even an executed SQL call does not establish injection without data-
 Rust layers, ambiguous bindings and guards remain unknown. Parsed Rails route edges also need a separate authentication check before a pre-auth goal can close. A live goal with an impact that has no independent terminal rule remains open; a labeled path alone cannot establish that effect. Add a language by declaring its extensions and checks in the registry
 and implementing the `VerificationAdapter` interface in `structuredAdapters.ts`; the central path
 evaluator and report then use it without changing the goal contract. Unsupported constructs remain
-research leads, and `sec_goal inconclusive=...` closes a run honestly when the goal cannot be proven.
+research leads. After the recorded source scope is reviewed, `sec_goal inconclusive=...` closes a run honestly when the goal cannot be proven.
 
 For a direct pre-auth goal, every language now needs an independent anonymous-entry check in addition to route registration. Java and Kotlin Spring paths require a unique registered `SecurityFilterChain` that explicitly permits the mapped path, without an earlier restriction or unresolved custom filter. `@PermitAll` alone does not establish HTTP access. Kotlin http4k additionally supports a single production source file whose `routes` handler is directly served without a recognized filter. Python direct decorators are checked against extra decorators and recognized project-level middleware. JavaScript/TypeScript Express paths support a single source file with an explicitly instantiated Express `app`, one direct handler and no recognized middleware registration. Ruby Sinatra and single-file Rust paths still use their narrow no-filter check. Rails routes require controller and inherited callback binding; unresolved callbacks stay unknown. Multi-file Axum supports a single `main.rs` Router chain served without recognized layers. Other forms, including cross-file Express assembly, remain unknown until their wiring is checked. These checks do not establish live deployment reachability.
 

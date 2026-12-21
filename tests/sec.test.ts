@@ -6508,6 +6508,20 @@ test("a blocked goal does not pause a static audit with unresolved source work",
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
 });
 
+test("a blocked goal keeps reviewing readable source even when the candidate scanner found nothing", () => {
+  const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, "app.py"), "def app():\n    return 1\n");
+  goalRun(cwd, "核对认证前风险");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "核对认证前可达的命令执行", impact: "rce-arbitrary", preAuth: true });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  assert.equal(blockGoal(cwd, goal.value.id, "需要一个可访问的测试部署才能最终确认实际请求路径").ok, true);
+  assert.equal(goalSourceInventory(loadSec(cwd).snapshot, cwd).pending.length, 0);
+  assert.equal(goalHasActionableSourceWork(loadSec(cwd).snapshot, cwd), true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+});
+
 test("an either-auth RCE objective does not turn every authentication guard into a mandatory sink", () => {
   const cwd = seeded();
   goalRun(cwd, "公网可达下，挖掘认证前或认证绕过 RCE 链");
@@ -6711,6 +6725,13 @@ test("a repeated research direction pauses after four empty rounds with the unme
   tickLoop(cwd, loadSec(cwd).snapshot);
   const goal = recordGoal(cwd, { text: "核对认证前到命令执行的源码链", impact: "rce-arbitrary", preAuth: true });
   assert.equal(goal.ok, true);
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "src/http/router.c", line: 1 });
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  assert.equal(updateSurface(cwd, entry.value.id, { status: "examined" }).ok, true);
+  assessGoalAxes(cwd);
+  disposeGoalCandidates(cwd);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true);
   tickLoop(cwd, loadSec(cwd).snapshot);
   let result;
   for (let round = 1; round <= 4; round++) {
@@ -6728,7 +6749,22 @@ test("a repeated research direction pauses after four empty rounds with the unme
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent", "resume grants a fresh research attempt");
 });
 
-test("an inconclusive goal closes honestly and keeps the scope gaps in the report", () => {
+test("four empty research turns do not pause while source scope is still unreviewed", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "核对认证前到命令执行的源码链", impact: "rce-arbitrary", preAuth: true }).ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  for (let round = 1; round <= 4; round++) {
+    modelActed();
+    recordResearch(cwd, { direction: "继续追查尚未覆盖的入口", next: `读取第 ${round} 组源码` });
+    assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+  }
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, false);
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
+});
+
+test("an inconclusive goal records the result but cannot complete an unaudited scope", () => {
   const cwd = seeded();
   goalRun(cwd);
   tickLoop(cwd, loadSec(cwd).snapshot);
@@ -6736,16 +6772,48 @@ test("an inconclusive goal closes honestly and keeps the scope gaps in the repor
   assert.equal(goal.ok, true);
   const id = goal.ok ? goal.value.id : "";
   assert.equal(concludeGoalInconclusive(cwd, id, "too short").ok, false);
-  assert.equal(concludeGoalInconclusive(cwd, id, "源码中存储到后续执行的触发关系仍未证明，入口覆盖也尚未完成").ok, true);
+  const reason = "源码中存储到后续执行的触发关系仍未证明，入口覆盖也尚未完成";
+  const premature = concludeGoalInconclusive(cwd, id, reason);
+  assert.equal(premature.ok, false);
+  assert.match(premature.ok ? "" : premature.errors.join("; "), /audit scope is still open/);
+  assert.equal(loadSec(cwd).snapshot.loop?.goals?.[0]?.state, "open");
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, false);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent",
+    "settling the outcome does not waive entry, flow, sink and candidate review");
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
+  const entry = recordSurface(cwd, { title: "public route", kind: "entrypoint", file: "src/http/router.c", line: 1 });
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  assert.equal(updateSurface(cwd, entry.value.id, { status: "examined" }).ok, true);
+  assessGoalAxes(cwd);
+  disposeGoalCandidates(cwd);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true,
+    goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "));
+  assert.equal(concludeGoalInconclusive(cwd, id, "源码已核对入口、认证、调用关系和终点，但存储到后续执行的触发关系仍未证明").ok, true);
   const state = goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!;
   assert.equal(state.met, false);
   assert.equal(state.goal.state, "inconclusive");
-  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete", goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "));
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
   assert.equal(writeSecReport(cwd, loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop).ok, true);
   const report = fs.readFileSync(path.join(secStateDir(cwd), "SEC-REPORT.md"), "utf8");
   assert.match(report, /未证实/);
   assert.match(report, /存储到后续执行/);
   assert.match(report, /审计范围状态/);
+});
+
+test("abandoning an outcome does not silently finish an unreviewed codebase", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const goal = recordGoal(cwd, { text: "确认认证前是否存在命令执行", impact: "rce-arbitrary" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  assert.equal(abandonGoal(cwd, goal.value.id, "当前路径已证伪，但项目中的其他入口和执行点还未完成逐项核查").ok, true);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, false);
+  const next = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(next.action, "sent");
+  assert.match(next.brief ?? "", /审计范围仍未交代完/);
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "running");
 });
 
 test("PHP candidate scan ignores translation strings and comments but keeps real routes", () => {
