@@ -7982,6 +7982,12 @@ test("a validated round handoff steers the next task and stale source forces rec
     activeThread: "T-0001" } } };
   assert.match(renderGoalTaskCard(activeSnapshot, 3, cwd), /建议动作（须符合目标与操作约束）：先核对当前链的执行点调用/,
     "an open candidate chain outranks the general next task");
+  const closing = { ...snapshot, loop: { ...snapshot.loop!, research: { ...snapshot.loop!.research!,
+    next: "收束目标结论并生成报告", handoff: { ...snapshot.loop!.research!.handoff!,
+      nextTask: "收束目标结论并生成报告" } } } };
+  const protectedCard = renderGoalTaskCard(closing, 3, cwd);
+  assert.match(protectedCard, /上轮建议暂缓.*审计范围还有/);
+  assert.doesNotMatch(protectedCard, /建议动作.*收束目标结论/);
   assert.doesNotMatch(renderGoalTaskCard(snapshot, 4, cwd), /上轮模型判断/,
     "a handoff belongs only to the immediately following round");
   fs.appendFileSync(path.join(cwd, "src/http/router.c"), "\n/* changed auth wiring */\n");
@@ -8026,6 +8032,21 @@ test("round handoffs reject invented evidence and cannot be mistaken for progres
   const record = loadSec(cwd).snapshot.roundRecords.at(-1)!;
   const result = evaluateRound(loadSec(cwd).snapshot, record, false);
   assert.equal(result.produced, false, "writing a judgement without new evidence cannot reset plateau");
+});
+
+test("a research round without handoff still gets a task from newly recorded source facts", () => {
+  const cwd = seeded();
+  goalRun(cwd, "追查命令执行入口");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "确认可控命令执行链", impact: "rce-arbitrary" }).ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const observed = recordObservation(cwd, { text: "已在源码中定位 dispatch 入口，下一步需要继续核对它的处理函数调用",
+    location: { file: "src/http/router.c", line: 1 } });
+  assert.equal(observed.ok, true);
+  const next = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(next.action, "sent");
+  assert.match(next.brief ?? "", /上轮日志推导（非模型判断）/);
+  assert.match(next.brief ?? "", /沿 O-0001 src\/http\/router.c:1 追查下一跳/);
 });
 
 test("THE RESEARCH MEMORY SURVIVES THE TICK — the field that `loop_updated` used to wipe", () => {

@@ -5415,7 +5415,34 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   const research = snapshot.loop?.research;
   const active = nextGoalThread(snapshot);
   const handoff = research?.handoff?.round === round - 1 ? research.handoff : undefined;
-  const task = active?.next ?? (research?.round === round - 1 ? research.next : undefined) ?? handoff?.nextTask;
+  const recentFindings = snapshot.findings.filter((item) => item.round === round - 1);
+  const recentObservations = snapshot.observations.filter((item) => item.round === round - 1);
+  const recentSurfaces = snapshot.surfaces.filter((item) => item.round === round - 1);
+  const source = projectRoot && Array.isArray(snapshot.loop?.goals) ? goalSourceInventory(snapshot, projectRoot) : undefined;
+  const audit = projectRoot && Array.isArray(snapshot.loop?.goals) ? goalAuditReadiness(snapshot, projectRoot) : undefined;
+  const candidate = source && ["sink", "bridge", "entry"].flatMap((kind) =>
+    source.pending.filter((item) => item.kind === kind).slice(0, 1))[0];
+  const firstScopeAxis = audit?.pending.find((gap) => /^(?:entry|sink)\b/.test(gap));
+  const scopeCandidate = firstScopeAxis && source?.pending.find((item) => firstScopeAxis.startsWith(item.kind));
+  const finding = recentFindings.at(-1);
+  const observation = recentObservations.at(-1);
+  const automaticTask = finding
+    ? `核对 ${finding.id}${finding.location ? ` ${finding.location.file}:${finding.location.line}` : ""} 的未证跳和目标关联`
+    : observation?.location
+      ? `沿 ${observation.id} ${observation.location.file}:${observation.location.line} 追查下一跳`
+      : candidate
+        ? `读取 ${candidate.kind} ${candidate.file}:${candidate.line} 的上下文并记录与目标链的关系`
+        : undefined;
+  const proposed = active?.next ?? (research?.round === round - 1 ? research.next : undefined) ??
+    handoff?.nextTask ?? automaticTask;
+  const prematureClosure = Boolean(!active && audit?.pending.length && proposed &&
+    /收束|结案|结束审计|完成审计|生成报告|汇总报告|最终报告|\b(?:conclude|finalize)\b|\bfinish\s+(?:the\s+)?audit\b/i.test(proposed));
+  const reviewCandidate = scopeCandidate ?? candidate;
+  const task = prematureClosure
+    ? reviewCandidate
+      ? `核查 ${reviewCandidate.kind} ${reviewCandidate.file}:${reviewCandidate.line}，并记录与目标链及剩余范围的关系`
+      : `补齐 ${audit!.pending[0]} 的可定位证据`
+    : proposed;
   if (!handoff && !task) return "";
   const lines = ["## 下一轮任务卡"];
   if (handoff) {
@@ -5437,7 +5464,10 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
     lines.push(`上轮模型判断（非插件漏洞结论）：${status[handoff.status]}；${handoff.summary}`);
     if (handoff.evidenceIds.length > 0) lines.push(`依据：${handoff.evidenceIds.join(", ")}`);
     if (handoff.missing.length > 0) lines.push(`还缺：${handoff.missing.slice(0, 4).join("；")}`);
+  } else if (recentFindings.length + recentObservations.length + recentSurfaces.length > 0) {
+    lines.push(`上轮日志推导（非模型判断）：新增发现 ${recentFindings.length}、观察 ${recentObservations.length}、攻击面 ${recentSurfaces.length}；尚无结构化交接。`);
   }
+  if (prematureClosure) lines.push(`上轮建议暂缓：审计范围还有 ${audit!.pending.length} 项待核查，不能先收束目标。`);
   if (active) lines.push(`当前链：${active.id} ${active.hypothesis}；优先补它的缺失跳。`);
   if (task) lines.push(`建议动作（须符合目标与操作约束）：${task}`);
   if (task && (active || research?.direction)) lines.push("执行此动作时仍在**同一条线**上；改变方向前先记录当前链为何结束。");
@@ -5535,12 +5565,13 @@ export function renderContinueBrief(
       "如果它已经做完了，先说清结果是什么，再定下一个 —— 但仍在**同一条线**上。",
     );
     lines.push("");
-  } else if (!continuationNext && !taskCard) {
+  } else if (!continuationNext) {
     // No next step left: the line is still open (nothing closed it) but the model did not say where to go.
     // Leaving it silent would produce an empty-handed round, which is the failure mode this brief exists to
     // prevent.
-    lines.push("**你没留下下一步。** 那就从这个问题接着往下：这条线要成立，还差的那个事实是什么？读完它，");
-    lines.push("再把它写成 `next`。");
+    lines.push("**你没留下下一步。** " + (taskCard
+      ? "这条线要成立，还差的那个事实是什么？上面的任务卡是插件依据日志给出的候选动作；做完后请把自己的判断写成 `next` 和 `handoff`。"
+      : "那就从这个问题接着往下：这条线要成立，还差的那个事实是什么？读完它，再把它写成 `next`。"));
     lines.push("");
   }
   if (r?.open && r.open.length > 0) {
