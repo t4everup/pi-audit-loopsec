@@ -958,7 +958,7 @@ pi.registerTool(
     name: "sec_research",
     label: "Read or update the research memory",
     description:
-      "THE MEMORY THAT MAKES THE NEXT ROUND A CONTINUATION. Read it without arguments. Update direction, why, next, open questions, project model, goal coverage and candidate chains. Coverage and threads UPSERT by axis or ID; assessed axes cite recorded evidence, and active chains require an explicit disposition before switching. Ruled-out ideas APPEND. Update it at the end of a research round.",
+      "THE MEMORY THAT MAKES THE NEXT ROUND A CONTINUATION. Read it without arguments. Update direction, why, next, optional evidence-linked handoff, open questions, project model, goal coverage and candidate chains. Coverage and threads UPSERT by axis or ID; assessed axes cite recorded evidence, and active chains require an explicit disposition before switching. Ruled-out ideas APPEND. Update it at the end of a research round.",
     promptSnippet: "sec_research — read or update the run's research memory",
     promptGuidelines: [
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
@@ -966,6 +966,7 @@ pi.registerTool(
       "For /goalsec, maintain `coverage` for entry/auth/flow/sink; deployment and baseline are required only for exposureMode=verified. For a static public premise, establish source route registration instead of asking for a live host. For an irrelevant auth boundary, record it as excluded with evidence. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
       "Maintain `threads` as candidate chains: evidence IDs, missing hops, next step, and a closure or parking reason. Set `activeThread` to the open line you are pursuing.",
       "STAYING ON A LINE: keep `direction` unchanged and update `next`/`open`. An attempt that came back inconclusive refutes ONE hypothesis, not the line.",
+      "At round end, use `handoff` to state what happened, cite located evidence for advanced/refuted, name the missing fact, and propose one nextTask. It steers the next brief but never proves a vulnerability or counts as progress by itself.",
       "LEAVING A LINE: change `direction` AND pass `closedThread` saying why it is finished. Only three things finish a line — it holds, it is refuted at the last hop, or it needs something only the operator can give.",
       "`ruledOut` appends — use it for a dead end that is not a finding and not a surface clearance (\"the whole plugin subsystem is disabled in this build\").",
       "A `next` without a `why` is accepted and warned about: the next round can carry out a decision it cannot disagree with.",
@@ -985,6 +986,14 @@ pi.registerTool(
             next: Type.Optional(
               Type.String({ description: "The concrete next action, small enough to finish in one round." }),
             ),
+            handoff: Type.Optional(Type.Object({
+              status: Type.Union([Type.Literal("advanced"), Type.Literal("refuted"), Type.Literal("unresolved"), Type.Literal("blocked")],
+                { description: "Your judgement about this round, not an independent goal verdict." }),
+              summary: Type.String({ description: "Concrete result from this round, not reasoning text." }),
+              evidenceIds: Type.Array(Type.String(), { description: "Located O-, F-, or S- records supporting advanced/refuted; at least one must be recorded in this round, at most 8." }),
+              missing: Type.Array(Type.String(), { description: "Facts or hops still missing; at most 8." }),
+              nextTask: Type.String({ description: "One concrete task for the next round. If next is also supplied, it must match." }),
+            }, { description: "Optional evidence-linked round handoff. The next brief uses it only for the immediately following round; it never proves a goal or resets the progress plateau." })),
             open: Type.Optional(
               Type.Array(Type.String(), {
                 description: "Questions still unanswered. REPLACES the list — write the whole current state.",
@@ -1079,6 +1088,7 @@ pi.registerTool(
           r.direction ? `  direction: ${r.direction}` : "  direction: (unchanged)",
           r.why ? `  why: ${r.why}` : "",
           r.next ? `  next: ${r.next}` : "  next: (unchanged)",
+          r.handoff?.round === loop.round ? `  handoff: ${r.handoff.status} — ${r.handoff.summary}` : "",
           `  open: ${r.open.length} · cognition: ${r.model.length} line(s) · ruled out: ${r.ruledOut.length}`,
           "",
           `Next round starts from this. Findings by evidence state: ${renderEvidenceLedger(after).join("") || "none"}`,

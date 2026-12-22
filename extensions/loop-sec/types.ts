@@ -1281,6 +1281,19 @@ export interface SecConstraint {
  * The fields are the questions a fresh round cannot answer on its own: where am I, why here, what next, what
  * is still unexplained, what does this project look like, and what have I already proved is a dead end.
  */
+export interface GoalRoundHandoff {
+  /** The model's round-level judgement, not an independent goal verdict. */
+  status: "advanced" | "refuted" | "unresolved" | "blocked";
+  summary: string;
+  evidenceIds: string[];
+  /** Whole-file source stamps captured by the extension for the cited evidence. */
+  evidenceFiles: { file: string; fingerprint: string }[];
+  missing: string[];
+  nextTask: string;
+  /** Set by the extension; an old handoff cannot steer a later round. */
+  round: number;
+}
+
 export interface SecResearch {
   at: string;
   /** Last round that changed evidence-backed coverage or a candidate chain; prose edits do not advance it. */
@@ -1323,6 +1336,8 @@ export interface SecResearch {
   /** Persistent candidate chains, including parked and ruled-out lines. */
   threads?: GoalThread[];
   activeThread?: string;
+  /** Evidence-linked handoff from one round to the next. Never counts as audit progress by itself. */
+  handoff?: GoalRoundHandoff;
 }
 
 export type GoalCoverageAxis = "entry" | "auth" | "flow" | "sink" | "deployment" | "baseline";

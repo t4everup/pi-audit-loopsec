@@ -111,6 +111,7 @@ import {
   escalateItem,
   capabilityOf,
   renderGoalBlock,
+  renderGoalTaskCard,
   renderResearchBrief,
   renderSecCombineBrief,
   submitDeepSeed,
@@ -7948,6 +7949,83 @@ test("a SWEEP is untouched — recon still comes before surface, and surface bef
   assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /SURFACE 2\/2/);
   modelActed();
   assert.match(tickLoop(cwd, loadSec(cwd).snapshot).brief!.split("\n")[0]!, /ANALYZE/);
+});
+
+test("a validated round handoff steers the next task and stale source forces recheck", () => {
+  const cwd = seeded();
+  goalRun(cwd, "追查认证前命令执行链");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "确认认证前可达的命令执行链", impact: "rce-arbitrary", preAuth: true }).ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const observed = recordObservation(cwd, { text: "路由源码显示请求会进入 dispatch，后续认证条件还需要追查",
+    location: { file: "src/http/router.c", line: 1 } });
+  assert.equal(observed.ok, true);
+  if (!observed.ok) return;
+  const handoff = { status: "advanced" as const, summary: "已定位请求进入 dispatch 的源码入口",
+    evidenceIds: [observed.value.id], missing: ["dispatch 到认证检查的调用关系"],
+    nextTask: "读取 src/http/router.c 中 dispatch 的认证分支" };
+  const recorded = recordResearch(cwd, { direction: "追入口到认证边界", why: "入口已有可定位证据", handoff });
+  assert.equal(recorded.ok, true, recorded.ok ? "" : recorded.errors.join("; "));
+  const snapshot = loadSec(cwd).snapshot;
+  assert.equal(snapshot.loop?.research?.handoff?.round, 2);
+  assert.equal(snapshot.loop?.research?.next, handoff.nextTask);
+  assert.match(renderSecReport(snapshot, snapshot.loop, { projectRoot: cwd }), /最近交接（模型判断，非漏洞结论）/);
+  const next = tickLoop(cwd, snapshot);
+  assert.equal(next.action, "sent");
+  assert.match(next.brief ?? "", /## 下一轮任务卡/);
+  assert.match(next.brief ?? "", /已定位请求进入 dispatch/);
+  assert.match(next.brief ?? "", /dispatch 到认证检查的调用关系/);
+  assert.match(next.brief ?? "", /建议动作（须符合目标与操作约束）：读取 src\/http\/router.c/);
+  const activeSnapshot = { ...snapshot, loop: { ...snapshot.loop!, research: { ...snapshot.loop!.research!,
+    threads: [{ id: "T-0001", hypothesis: "认证后跳转仍可到执行点", status: "open" as const,
+      evidenceIds: [observed.value.id], missing: ["执行点的调用"], next: "先核对当前链的执行点调用" }],
+    activeThread: "T-0001" } } };
+  assert.match(renderGoalTaskCard(activeSnapshot, 3, cwd), /建议动作（须符合目标与操作约束）：先核对当前链的执行点调用/,
+    "an open candidate chain outranks the general next task");
+  assert.doesNotMatch(renderGoalTaskCard(snapshot, 4, cwd), /上轮模型判断/,
+    "a handoff belongs only to the immediately following round");
+  fs.appendFileSync(path.join(cwd, "src/http/router.c"), "\n/* changed auth wiring */\n");
+  const stale = renderGoalTaskCard(snapshot, 3, cwd);
+  assert.match(stale, /证据已失效/);
+  assert.doesNotMatch(stale, /建议动作.*读取/);
+});
+
+test("round handoffs reject invented evidence and cannot be mistaken for progress", () => {
+  const cwd = seeded();
+  goalRun(cwd, "研究 RCE 链");
+  const premature = recordResearch(cwd, { handoff: { status: "unresolved",
+    summary: "尚未开始源码研究", evidenceIds: [], missing: ["入口位置"], nextTask: "先读取项目入口" } });
+  assert.equal(premature.ok, false);
+  assert.match(premature.ok ? "" : premature.errors.join("; "), /active work round/);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "确认可控命令执行链", impact: "rce-arbitrary" }).ok, true);
+  const oldEvidence = recordObservation(cwd, { text: "上一轮已定位路由函数，但本轮尚未增加新的可定位证据",
+    location: { file: "src/http/router.c", line: 1 } });
+  assert.equal(oldEvidence.ok, true);
+  if (!oldEvidence.ok) return;
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const base = { status: "advanced" as const, summary: "路由到执行点已成立",
+    evidenceIds: ["O-9999"], missing: ["认证边界"], nextTask: "继续核对认证边界" };
+  const rejected = recordResearch(cwd, { handoff: base });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.ok ? "" : rejected.errors.join("; "), /locatable evidence/);
+  const recycled = recordResearch(cwd, { handoff: { ...base, evidenceIds: [oldEvidence.value.id] } });
+  assert.equal(recycled.ok, false);
+  assert.match(recycled.ok ? "" : recycled.errors.join("; "), /this round/);
+  const conflict = recordResearch(cwd, { next: "转去查无关文件", handoff: { ...base,
+    status: "unresolved", evidenceIds: [] } });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.ok ? "" : conflict.errors.join("; "), /same next action/);
+  const open = recordResearch(cwd, { direction: "追认证边界", why: "上一跳尚未证实",
+    handoff: { ...base, status: "unresolved", evidenceIds: [] } });
+  assert.equal(open.ok, true, open.ok ? "" : open.errors.join("; "));
+  const snapshot = loadSec(cwd).snapshot;
+  const legacy = { ...snapshot, loop: { ...snapshot.loop!, research: { ...snapshot.loop!.research!, handoff: undefined } } };
+  assert.match(renderGoalTaskCard(legacy, 3, cwd), /建议动作.*继续核对认证边界/,
+    "older runs without a handoff still use their recorded next action");
+  const record = loadSec(cwd).snapshot.roundRecords.at(-1)!;
+  const result = evaluateRound(loadSec(cwd).snapshot, record, false);
+  assert.equal(result.produced, false, "writing a judgement without new evidence cannot reset plateau");
 });
 
 test("THE RESEARCH MEMORY SURVIVES THE TICK — the field that `loop_updated` used to wipe", () => {

@@ -171,7 +171,7 @@ things still outrank it: a **breakthrough** (`pursue` — one step from the fini
 **combine** triggered by new findings or linked code facts. Open candidate chains are continued even when
 `activeThread` was omitted; the most evidence-backed open line is selected first.
 
-The declaration carries the full goal criteria. The first work round keeps full research guidance but uses a compact goal and constraint digest; later rounds also shorten repeated tool and safety reminders. They keep the current direction, open questions, active chain evidence, a few pending source candidates, and the next action. Older notes and full records remain available through `sec_research`, `sec_recall`, and `sec_show`.
+The declaration carries the full goal criteria. The first work round keeps full research guidance but uses a compact goal and constraint digest; later rounds also shorten repeated tool and safety reminders. They keep the current direction, open questions, active chain evidence and a few pending source candidates. A validated handoff supplies a concrete next-round task card; without one, the brief falls back to the current thread or research memory. Older notes and full records remain available through `sec_research`, `sec_recall`, and `sec_show`.
 
 The outcome is chosen by the operator. For example, `确认 SSRF 是否可控地访问内部服务` can declare `impact="ssrf"`; `利用已发现的 SSRF 达到 RCE` declares an RCE outcome with `via=["ssrf"]`. Prior run findings relevant to the objective appear as startup leads. The new run must recheck their source and conditions and record them again before using them in `chainOf`. Any stable lowercase impact slug can be used for other vulnerability classes.
 
@@ -181,6 +181,9 @@ sec_research update={                         WRITE where you got to
   direction: "token 的生成与校验不一致"
   why:       "失败分支继续往下走，而校验只比对长度"
   next:      "追 token 的生成点到校验点"
+  handoff:   {status: "unresolved", summary: "已定位失败分支，token 的校验语义仍未证实",
+              evidenceIds: ["O-0001"], missing: ["token 的生成点"],
+              nextTask: "追 token 的生成点到校验点"}
   open:      ["失败分支的 session 赋值是否可达"]
   model:     ["入口 POST /login → AuthController.login()"]
   ruledOut:  [{ text: "JWT kid 注入", reason: "本项目不用 JWT" }]
@@ -195,6 +198,7 @@ sec_research update={                         WRITE where you got to
 ```
 
 `open` and `model` **replace** their lists; `coverage` and `threads` **upsert** by axis or ID; `ruledOut` **appends**. Each assessed coverage axis needs its own recorded, locatable evidence ID. An active thread must be parked or closed with a reason before switching away from it.
+`handoff` is an optional judgement from an active work round, with located evidence IDs and one next task. `advanced` and `refuted` require at least one evidence record created in that round. The extension fingerprints cited source files and uses this handoff only in the immediately following round. If source changes, the next task is to recheck the evidence. A handoff never proves a goal or resets the progress plateau by itself; an open active thread still takes priority over a general next task.
 Candidate threads can record directed `hops` as supported, missing or refuted. Supported and refuted hops cite the evidence that established their status; a thread with a missing hop remains open or parked and keeps the audit scope unresolved.
 The memory reaches the next round's brief, so a round can *disagree with an earlier judgement* instead of
 repeating it. Round 1 of a goal run still **declares** its goals, and the rules are ARTEX's (`agent/goals.go`),

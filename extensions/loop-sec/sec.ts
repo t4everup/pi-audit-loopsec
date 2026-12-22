@@ -83,6 +83,7 @@ import {
   type RoundRecord,
   type EvidenceState,
   type SecResearch,
+  type GoalRoundHandoff,
   type GoalCoverageAxis,
   type GoalCoverageItem,
   type GoalThread,
@@ -1659,6 +1660,8 @@ export interface ResearchPatch {
   direction?: string;
   why?: string;
   next?: string;
+  /** One evidence-linked judgement and task proposal for the next round. */
+  handoff?: Omit<GoalRoundHandoff, "round" | "evidenceFiles">;
   open?: string[];
   model?: string[];
   ruledOut?: { text: string; reason: string }[];
@@ -1790,9 +1793,58 @@ export function recordResearch(
   const prev: SecResearch = loop.research ?? { at, round: loop.round, open: [], model: [], ruledOut: [] };
   const warnings: string[] = [];
 
+  let handoff = prev.handoff;
+  if (patch.handoff !== undefined) {
+    const currentRecord = [...snapshot.roundRecords].reverse().find((record) => record.round === loop.round);
+    if (loop.awaitingRound !== loop.round || !currentRecord || currentRecord.kind === "goal") {
+      return { ok: false, errors: ["handoff requires an active work round; goal declaration and paused runs have no round result to hand over"] };
+    }
+    const input = patch.handoff;
+    const status = asText(input.status).trim();
+    const summary = asText(input.summary).replace(/\s+/g, " ").trim();
+    const nextTask = asText(input.nextTask).replace(/\s+/g, " ").trim();
+    const evidenceIds = Array.isArray(input.evidenceIds)
+      ? [...new Set(input.evidenceIds.map((id) => asText(id).trim()).filter(Boolean))] : [];
+    const missing = cleanLines(input.missing, 8);
+    const errors: string[] = [];
+    if (!["advanced", "refuted", "unresolved", "blocked"].includes(status)) errors.push("handoff.status must be advanced|refuted|unresolved|blocked");
+    if (summary.length < 8) errors.push("handoff.summary needs a concrete round result (at least 8 characters)");
+    if (nextTask.length < 6) errors.push("handoff.nextTask needs a concrete next action (at least 6 characters)");
+    if (evidenceIds.length > 8) errors.push("handoff.evidenceIds accepts at most 8 located records");
+    if ((status === "advanced" || status === "refuted") && evidenceIds.length === 0) {
+      errors.push("an advanced or refuted handoff needs located evidence IDs");
+    }
+    if ((status === "unresolved" || status === "blocked") && missing.length === 0) {
+      errors.push("an unresolved or blocked handoff must name the missing fact or condition");
+    }
+    if ((status === "advanced" || status === "refuted") && evidenceIds.length > 0 &&
+        !evidenceIds.some((id) => (snapshot.observations.find((item) => item.id === id)?.round ??
+          snapshot.findings.find((item) => item.id === id)?.round ??
+          snapshot.surfaces.find((item) => item.id === id)?.round) === loop.round)) {
+      errors.push("an advanced or refuted handoff needs at least one evidence record from this round");
+    }
+    if (evidenceIds.some((id) => !recordedEvidence(snapshot, id) || !sourceEvidenceExists(snapshot, projectRoot, id))) {
+      errors.push("handoff.evidenceIds must cite existing, locatable evidence in the current project source");
+    }
+    const files = [...new Set(evidenceIds.map((id) => evidenceSourceFile(snapshot, id)).filter((file): file is string => Boolean(file)))];
+    const evidenceFiles = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
+    if (files.length !== new Set(evidenceIds.map((id) => evidenceSourceFile(snapshot, id))).size ||
+        evidenceFiles.some((item) => !item.fingerprint)) {
+      errors.push("handoff evidence needs readable, fingerprinted project source files");
+    }
+    if (patch.next !== undefined && asText(patch.next).replace(/\s+/g, " ").trim() !== nextTask) {
+      errors.push("handoff.nextTask and research.next must describe the same next action");
+    }
+    if (errors.length > 0) return { ok: false, errors };
+    handoff = { status: status as GoalRoundHandoff["status"], summary: clip(summary, RESEARCH_LIMITS.line),
+      evidenceIds, evidenceFiles: evidenceFiles.map((item) => ({ file: item.file, fingerprint: item.fingerprint! })),
+      missing, nextTask: clip(nextTask, RESEARCH_LIMITS.line), round: loop.round };
+  }
+
   const direction = patch.direction !== undefined ? asText(patch.direction).replace(/\s+/g, " ").trim() : prev.direction;
   const why = patch.why !== undefined ? asText(patch.why).replace(/\s+/g, " ").trim() : prev.why;
-  const next = patch.next !== undefined ? asText(patch.next).replace(/\s+/g, " ").trim() : prev.next;
+  const next = patch.next !== undefined ? asText(patch.next).replace(/\s+/g, " ").trim()
+    : patch.handoff !== undefined ? handoff?.nextTask : prev.next;
   if (next && !why) {
     warnings.push(
       "你定了下一步但没有说为什么 —— 下一轮只看到「做什么」，看不到「凭什么」，于是它无法反对这个判断。`why` 是决策依据，不是旁白。",
@@ -1860,6 +1912,7 @@ export function recordResearch(
     JSON.stringify(coverage) === JSON.stringify(prev.coverage ?? []) &&
     JSON.stringify(threads) === JSON.stringify(prev.threads ?? []) &&
     (activeThread ?? "") === (prev.activeThread ?? "") &&
+    JSON.stringify(handoff) === JSON.stringify(prev.handoff) &&
     // BY CONTENT, not by length: adding one dead end while the trim drops the oldest keeps the length the
     // same, and a length check would call that "nothing changed" and skip a real edit.
     JSON.stringify(ruledOut) === JSON.stringify(prev.ruledOut);
@@ -1908,6 +1961,7 @@ export function recordResearch(
     ...(direction ? { direction: clip(direction, RESEARCH_LIMITS.line) } : {}),
     ...(why ? { why: clip(why, RESEARCH_LIMITS.line) } : {}),
     ...(next ? { next: clip(next, RESEARCH_LIMITS.line) } : {}),
+    ...(handoff ? { handoff } : {}),
     // THREAD DEPTH — counted in ROUNDS, not in updates.
     //
     // The first version incremented on every write, so a model that refined its memory twice inside ONE round
@@ -5305,6 +5359,8 @@ export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "dig
   if (r.direction) out.push(`**当前方向**：${r.direction}`);
   if (r.why) out.push(`**为什么是它**：${r.why}`);
   if (r.next) out.push(`**下一步（你自己定的）**：${r.next}`);
+  if (r.handoff) out.push(`**上次交接（第 ${r.handoff.round} 轮，模型判断）**：${r.handoff.status} · ${r.handoff.summary}` +
+    (r.handoff.evidenceIds.length ? `；证据 ${r.handoff.evidenceIds.join(", ")}` : ""));
   if (!r.direction && !r.next) {
     out.push("上一轮没有留下方向或下一步 —— 这一轮需要重新判断，并把判断写下来。");
   }
@@ -5352,6 +5408,41 @@ export function nextGoalThread(snapshot: TreeSnapshot): GoalThread | null {
   const evidenceCount = (thread: GoalThread): number => thread.evidenceIds.length +
     (thread.hops ?? []).filter((hop) => hop.status === "supported").length;
   return [...open].sort((a, b) => evidenceCount(b) - evidenceCount(a) || a.id.localeCompare(b.id))[0]!;
+}
+
+/** A source-checked handoff becomes a concrete task card; prose alone never becomes a goal verdict. */
+export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projectRoot?: string): string {
+  const research = snapshot.loop?.research;
+  const active = nextGoalThread(snapshot);
+  const handoff = research?.handoff?.round === round - 1 ? research.handoff : undefined;
+  const task = active?.next ?? (research?.round === round - 1 ? research.next : undefined) ?? handoff?.nextTask;
+  if (!handoff && !task) return "";
+  const lines = ["## 下一轮任务卡"];
+  if (handoff) {
+    const citedFiles = new Set(handoff.evidenceIds.map((id) => evidenceSourceFile(snapshot, id)));
+    const sourceCurrent = Boolean(projectRoot && handoff.evidenceIds.every((id) =>
+      sourceEvidenceExists(snapshot, projectRoot, id)) &&
+      handoff.evidenceFiles.length === citedFiles.size &&
+      new Set(handoff.evidenceFiles.map((item) => item.file)).size === citedFiles.size &&
+      handoff.evidenceFiles.every((item) => citedFiles.has(item.file)) &&
+      handoff.evidenceFiles.every((item) => sourceFileFingerprint(projectRoot, item.file) === item.fingerprint));
+    if (!sourceCurrent && (handoff.evidenceIds.length > 0 || handoff.evidenceFiles.length > 0)) {
+      lines.push(`上轮引用的证据已失效或来源不可核对：${handoff.evidenceIds.join(", ")}。`);
+      lines.push("本轮先重读这些位置并更新证据，暂不沿旧结论继续。");
+      return lines.join("\n");
+    }
+    const status: Record<GoalRoundHandoff["status"], string> = {
+      advanced: "有进展", refuted: "该假设被证伪", unresolved: "仍未证实", blocked: "受阻",
+    };
+    lines.push(`上轮模型判断（非插件漏洞结论）：${status[handoff.status]}；${handoff.summary}`);
+    if (handoff.evidenceIds.length > 0) lines.push(`依据：${handoff.evidenceIds.join(", ")}`);
+    if (handoff.missing.length > 0) lines.push(`还缺：${handoff.missing.slice(0, 4).join("；")}`);
+  }
+  if (active) lines.push(`当前链：${active.id} ${active.hypothesis}；优先补它的缺失跳。`);
+  if (task) lines.push(`建议动作（须符合目标与操作约束）：${task}`);
+  if (task && (active || research?.direction)) lines.push("执行此动作时仍在**同一条线**上；改变方向前先记录当前链为何结束。");
+  lines.push("完成后用 sec_research 更新交接；目标是否达成仍由源码和记录的逐跳证据判定。");
+  return lines.join("\n");
 }
 
 /**
@@ -5411,6 +5502,8 @@ export function renderContinueBrief(
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
+  const taskCard = renderGoalTaskCard(snapshot, round, opts.projectRoot);
+  if (taskCard) lines.push(taskCard, "");
   lines.push(
     `## 你还在这条线上（第 ${spent} 轮）`,
   );
@@ -5431,18 +5524,18 @@ export function renderContinueBrief(
 
   // WHERE IT GOT TO, so continuing does not mean re-deriving.
   const prior = [...secRunRounds(snapshot)].reverse().find((x) => x.kind === "research" && (x.detail ?? "") !== "");
-  if (prior?.detail) {
+  if (prior?.detail && snapshot.loop?.research?.handoff?.round !== round - 1) {
     lines.push(`上一轮的实际结果：${clip(prior.detail, 300)}`);
     lines.push("");
   }
   const continuationNext = active?.next ?? r?.next;
-  if (continuationNext) {
+  if (continuationNext && !taskCard) {
     lines.push(`**你自己定的下一步**：${continuationNext}`);
     lines.push(
       "如果它已经做完了，先说清结果是什么，再定下一个 —— 但仍在**同一条线**上。",
     );
     lines.push("");
-  } else {
+  } else if (!continuationNext && !taskCard) {
     // No next step left: the line is still open (nothing closed it) but the model did not say where to go.
     // Leaving it silent would produce an empty-handed round, which is the failure mode this brief exists to
     // prevent.
@@ -5507,6 +5600,7 @@ export function renderContinueBrief(
     "`sec_research` 至少更新 `next`（下一轮具体做什么）和 `open`（还差什么）。同一条线上，`direction` **保持不变** —— " +
       "保持不变的更新才说明你还在挖；变了就说明你换了题，那时要写 `closedThread`。",
   );
+  lines.push("可用 `handoff` 留下本轮判断、证据 ID、缺失事实和 nextTask；它只生成下一轮任务卡，不替代 finding 或逐跳核验。");
   return lines.join("\n");
 }
 
@@ -5530,6 +5624,9 @@ export function renderResearchBrief(
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
+
+  const taskCard = renderGoalTaskCard(snapshot, round, opts.projectRoot);
+  if (taskCard) lines.push(taskCard, "");
 
   const memory = renderResearchMemory(snapshot, compact ? "working" : "full");
   lines.push(...memory);
@@ -5638,7 +5735,7 @@ export function renderResearchBrief(
   lines.push("## 收尾（必须）");
   lines.push("");
   if (compact) {
-    lines.push("本轮结束前用 sec_research 更新 direction、why、next、open；有新架构认知写 model，证伪的方向写 ruledOut。只改文字不算新证据。");
+    lines.push("本轮结束前用 sec_research 更新 direction、why、next、open，并用 handoff 留下本轮判断、证据 ID、缺失事实及 nextTask。有新架构认知写 model，证伪方向写 ruledOut。只改文字不算新证据。");
     return lines.join("\n");
   }
   lines.push("本轮结束前调用 **`sec_research`**，至少写下：");
@@ -5650,6 +5747,7 @@ export function renderResearchBrief(
   lines.push("");
   lines.push("有新认知就写 `model`（项目架构、认证体系、关键数据流、信任边界 —— 一行一条，整体替换）；");
   lines.push("排除了什么就写 `ruledOut`（追加，要带理由）。");
+  lines.push("把本轮结果写入 `handoff`（status、summary、evidenceIds、missing、nextTask）；advanced/refuted 必须引用可定位证据。它只决定下轮任务，不直接证明目标。");
   lines.push("");
   lines.push("不写 = 下一轮从零开始 = 这次研究变成一串互不相干的扫描。");
   return lines.join("\n");
@@ -6301,6 +6399,8 @@ export function renderSecReport(
     if (r.direction) lines.push(`- **当前方向**（第 ${r.round} 轮）：${r.direction}`);
     if (r.why) lines.push(`- **为什么**：${r.why}`);
     if (r.next) lines.push(`- **下一步**：${r.next}`);
+    if (r.handoff) lines.push(`- **最近交接（模型判断，非漏洞结论）**：第 ${r.handoff.round} 轮 ${r.handoff.status}；${r.handoff.summary}` +
+      (r.handoff.evidenceIds.length ? `；证据 ${r.handoff.evidenceIds.join(", ")}` : ""));
     if (counts.total > 0) {
       const parts: string[] = [];
       if (counts.confirmed > 0) parts.push(`已证实 ${counts.confirmed}`);

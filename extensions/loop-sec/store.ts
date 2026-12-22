@@ -1398,6 +1398,21 @@ function normalizeResearch(value: unknown): SecResearch | null {
     });
     return [{ id: str(item.id)!, hypothesis: str(item.hypothesis)!, status: item.status as "open", evidenceIds: lines(item.evidenceIds, 20), missing: lines(item.missing, 20), ...(hops.length > 0 ? { hops } : {}), ...(str(item.next) ? { next: str(item.next)! } : {}), ...(str(item.closure) ? { closure: str(item.closure)! } : {}) }];
   });
+  const rawHandoff = o.handoff && typeof o.handoff === "object" && !Array.isArray(o.handoff)
+    ? o.handoff as Record<string, unknown> : undefined;
+  const handoff = rawHandoff && ["advanced", "refuted", "unresolved", "blocked"].includes(String(rawHandoff.status)) &&
+    str(rawHandoff.summary) && str(rawHandoff.nextTask) &&
+    typeof rawHandoff.round === "number" && Number.isInteger(rawHandoff.round) && rawHandoff.round >= 0
+    ? { status: rawHandoff.status as "advanced" | "refuted" | "unresolved" | "blocked",
+        summary: str(rawHandoff.summary)!, evidenceIds: lines(rawHandoff.evidenceIds, 8),
+        evidenceFiles: (Array.isArray(rawHandoff.evidenceFiles) ? rawHandoff.evidenceFiles : []).flatMap((value) => {
+          if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+          const item = value as Record<string, unknown>;
+          return str(item.file) && str(item.fingerprint)
+            ? [{ file: str(item.file)!, fingerprint: str(item.fingerprint)! }] : [];
+        }).slice(0, 8),
+        missing: lines(rawHandoff.missing, 8), nextTask: str(rawHandoff.nextTask)!, round: rawHandoff.round }
+    : undefined;
   return {
     at: typeof o.at === "string" ? o.at : "",
     ...(typeof o.evidenceRound === "number" && Number.isInteger(o.evidenceRound) && o.evidenceRound >= 0
@@ -1415,6 +1430,7 @@ function normalizeResearch(value: unknown): SecResearch | null {
     ...(coverage.length > 0 ? { coverage } : {}),
     ...(threads.length > 0 ? { threads } : {}),
     ...(str(o.activeThread) ? { activeThread: str(o.activeThread)! } : {}),
+    ...(handoff ? { handoff } : {}),
   };
 }
 
