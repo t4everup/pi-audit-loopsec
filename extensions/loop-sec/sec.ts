@@ -2892,11 +2892,48 @@ export function renderSecGoalBrief(
 }
 
 /** The compact goal + constraint block carried by every later brief. */
-export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string): string {
+export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, compact = false): string {
   const goals = snapshot.loop?.goals;
   if (!Array.isArray(goals)) return "";
   const constraints = snapshot.loop?.constraints ?? [];
   const states = goalStates(snapshot, goals, projectRoot);
+  if (compact) {
+    const lines = [`--- 目标摘要（${goalTally(states)}）---`];
+    for (const constraint of constraints) lines.push(`  ${constraint.kind === "allow" ? "允许" : "禁止"}：${constraint.text}`);
+    for (const state of states) {
+      const goal = state.goal;
+      const via = goalRequiredVia(goal, snapshot);
+      lines.push(`  ${goal.id} [${state.met ? "达成" : goal.state}] ${goal.impact}` +
+        `${goal.preAuth !== undefined ? ` · preAuth=${goal.preAuth}` : ""}` +
+        `${goal.publicReach ? ` · 公网=${goalExposureMode(goal, snapshot)}` : ""}` +
+        `${goal.authPath ? ` · authPath=${goal.authPath}` : ""}` +
+        `${via.length ? ` · via=${via.join("→")}` : ""}` +
+        `${goal.count > 1 ? ` · 需 ${goal.count} 条` : ""}` +
+        `${goal.requireReproduced ? " · 需复现" : ""}` +
+        ` — ${clip(goal.text, 90)}`);
+      if (!state.met && goal.state === "open") {
+        const nearest = closestToGoal(snapshot, goal, projectRoot);
+        if (nearest?.gaps.length) lines.push(`    最近线索 ${nearest.finding.id}：${nearest.gaps.slice(0, 2).join("；")}`);
+        const matching = snapshot.findings.filter((finding) => finding.impact === goal.impact);
+        if (matching.length > 0 && matching.every((finding) => finding.pursuitClosed) &&
+            !(goal.publicReach && goalExposureMode(goal, snapshot) === "assumed" &&
+              goalHasActionableSourceWork(snapshot, projectRoot))) {
+          lines.push("    ⚠ 这条路已经被你自己关上了；继续扫清单**不会改变这个结论**。核对后用 sec_goal block= 或 sec_goal abandon= 记录原因。");
+        }
+      }
+    }
+    const audit = goalAuditReadiness(snapshot, projectRoot);
+    lines.push(`  审计范围 ${audit.status}：待核查 ${audit.pending.length}、工具盲区 ${audit.blindSpots.length}` +
+      (audit.pending.length ? `；优先 ${audit.pending.slice(0, 2).join("；")}` : ""));
+    if (projectRoot && audit.pending.length > 0) {
+      const source = goalSourceInventory(snapshot, projectRoot);
+      const sample = ["sink", "bridge", "entry"].flatMap((kind) =>
+        source.pending.filter((item) => item.kind === kind).slice(0, 1));
+      if (sample.length > 0) lines.push(`  源码候选：${sample.map((item) => `${item.kind} ${item.file}:${item.line}`).join("；")}`);
+    }
+    lines.push("  未证实的跳仍须逐跳核验；完整记录按需读取。");
+    return lines.join("\n");
+  }
   const actionableSourceWork = goalHasActionableSourceWork(snapshot, projectRoot);
   const lines: string[] = [];
   lines.push(`--- 目标（${goalTally(states)}）---`);
@@ -5207,7 +5244,7 @@ export function renderSecSurfaceBrief(
  * one tool call away (`sec_research` reads it back) — and the digest still carries the direction and the next
  * step, which is the part a round needs in order not to contradict itself.
  */
-export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "digest" = "full"): string[] {
+export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "digest" | "working" = "full"): string[] {
   const r = snapshot.loop?.research;
   if (!r) {
     return [
@@ -5226,6 +5263,41 @@ export function renderResearchMemory(snapshot: TreeSnapshot, mode: "full" | "dig
         ? `开放链 ${(r.threads ?? []).filter((thread) => thread.status === "open").length} 条` : "",
     ].filter(Boolean);
     if (bits.length > 0) out.push(`> ${bits.join(" · ")}`);
+    return out;
+  }
+  if (mode === "working") {
+    out.push("## 你的研究记忆（工作摘要）", "");
+    if (r.direction) out.push(`**当前方向**：${r.direction}`);
+    if (r.why) out.push(`**为什么是它**：${r.why}`);
+    if (r.next) out.push(`**下一步**：${r.next}`);
+    if (r.model.length > 0) {
+      out.push("", "**项目认知**（已建立，不必重新发现）：");
+      for (const line of r.model.slice(-8)) out.push(`- ${line}`);
+      if (r.model.length > 8) out.push(`- 另有 ${r.model.length - 8} 条，可用 sec_research 读取。`);
+    }
+    if (r.open.length > 0) {
+      out.push("", `**未解决的问题**（${r.open.length}）：`);
+      for (const question of r.open.slice(0, 6)) out.push(`- ${question}`);
+      if (r.open.length > 6) out.push(`- 另有 ${r.open.length - 6} 条，可用 sec_research 读取。`);
+    }
+    const active = nextGoalThread(snapshot);
+    if (active) {
+      out.push("", `**当前候选链**：${active.id} ${active.hypothesis}`);
+      if (active.evidenceIds.length > 0) out.push(`- 已有证据：${active.evidenceIds.join(", ")}`);
+      for (const hop of (active.hops ?? []).slice(-5)) out.push(`- ${hop.from} → ${hop.to} [${hop.status}] ${hop.note}` +
+        (hop.evidenceIds.length ? ` — ${hop.evidenceIds.join(", ")}` : ""));
+      if (active.missing.length > 0) out.push(`- 缺失：${active.missing.slice(0, 4).join("；")}`);
+      if (active.next) out.push(`- 下一步：${active.next}`);
+      const otherOpen = (r.threads ?? []).filter((thread) => thread.status === "open" && thread.id !== active.id);
+      if (otherOpen.length > 0) out.push(`- 另有 ${otherOpen.length} 条开放链，完整记录见 sec_research。`);
+    }
+    const coverage = r.coverage ?? [];
+    if (coverage.length > 0) out.push("", `**覆盖状态**：${coverage.map((item) => `${item.axis}=${item.status}`).join(" · ")}`);
+    if (r.ruledOut.length > 0) {
+      out.push("", "**最近排除的方向**：");
+      for (const item of r.ruledOut.slice(-4)) out.push(`- ${item.text}：${item.reason}`);
+      if (r.ruledOut.length > 4) out.push(`- 更早的 ${r.ruledOut.length - 4} 条可用 sec_research 读取，不要重复追查。`);
+    }
     return out;
   }
   out.push("## 你的研究记忆");
@@ -5453,19 +5525,20 @@ export function renderResearchBrief(
   opts: SecBriefOptions = {},
 ): string {
   const lines: string[] = [];
+  const compact = snapshot.roundRecords.length >= 2;
   lines.push(`[SEC ROUND ${round} — RESEARCH]`);
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
 
-  const memory = renderResearchMemory(snapshot, "full");
+  const memory = renderResearchMemory(snapshot, compact ? "working" : "full");
   lines.push(...memory);
   lines.push("");
   const audit = goalAuditReadiness(snapshot, opts.projectRoot);
   if (!audit.complete) {
     if (audit.blindSpots.length > 0) {
-      lines.push(`**当前工具盲区**：${audit.blindSpots.join("；")}。这部分不能算已审计；其余可核查范围先继续。`);
-      lines.push("只有项目没有任何可由当前规则独立核验路径的源码时，才能用缺少该能力的源码文件的 `sec_observe` 位置证据把 coverage 记为 `blocked`。若还有可核验源码，先核查并记录那部分；不能用盲区跳过它。待核查项目清零后，`inconclusive` 会保留未证实结果并让运行暂停等待人工核查。");
+      lines.push(`**当前工具盲区**：${audit.blindSpots.slice(0, compact ? 2 : audit.blindSpots.length).join("；")}。这部分不能算已审计；其余可核查范围先继续。`);
+      if (!compact) lines.push("只有项目没有任何可由当前规则独立核验路径的源码时，才能用缺少该能力的源码文件的 `sec_observe` 位置证据把 coverage 记为 `blocked`。若还有可核验源码，先核查并记录那部分；不能用盲区跳过它。待核查项目清零后，`inconclusive` 会保留未证实结果并让运行暂停等待人工核查。");
     }
     if (Array.isArray(snapshot.loop?.goals)) {
       const states = goalStates(snapshot, snapshot.loop.goals, opts.projectRoot);
@@ -5478,8 +5551,10 @@ export function renderResearchBrief(
     if (!snapshot.surfaces.some((item) => item.kind === "entrypoint")) {
       lines.push("**先建立入口清单**：查路由注册、服务监听与外部调用入口，把能定位的入口记为 `sec_surface`。无法证明的部署条件保持未知。");
     }
-    lines.push(`**尚未交代的审计范围**：${audit.gaps.join("；")}`);
-    lines.push("用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。静态公网前提核对源码路由，只有实际部署验证模式要求版本与部署证据。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
+    lines.push(`**尚未交代的审计范围**：${compact ? `${audit.gaps.length} 项；优先 ${audit.gaps.slice(0, 3).join("；")}` : audit.gaps.join("；")}`);
+    lines.push(compact
+      ? "用 sec_surface、sec_observe、sec_research 记录本轮新证据；候选链的缺失跳保留在 threads。"
+      : "用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。静态公网前提核对源码路由，只有实际部署验证模式要求版本与部署证据。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
     lines.push("");
   }
 
@@ -5512,48 +5587,60 @@ export function renderResearchBrief(
   // ---- THE CAPABILITIES, WITH THEIR LIVE STATE ----------------------------------------
   // Not a workflow. Each is an option, and the state beside it is why choosing it is cheap or expensive now.
   lines.push("");
-  lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
-  lines.push("| 能力 | 现在用它值不值 |");
-  lines.push("|---|---|");
-  lines.push(
-    `| 读文件 / 搜索 / 跑命令 | 永远可用，不产生记录。**读完的结论要用工具写下来，否则下一轮它就没了。** |`,
-  );
-  lines.push(
-    `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
-  );
-  lines.push(
-    `| \`sec_finding\` 记一条假设或发现 | ${counts.total} 条。**没有物证会被拒**；有待证假设就写在 \`assumptions\`。 |`,
-  );
-  lines.push(
-    `| \`sec_surface\` 列一个值得查的位置 | ${surfaces.total} 条${surfaces.open > 0 ? `，${surfaces.open} 条没查` : ""}。已定位的排在前面。 |`,
-  );
-  lines.push(`| \`sec_clear\` 判定某处有守卫 | 需要说出守卫并给出行号。这是**结果**，不是没找到。 |`);
-  lines.push(`| \`sec_dig\` / \`sec_escalate\` 要求更多轮次 | 一个方向还有下文时用。 |`);
-  lines.push(`| \`sec_verify\` 跑一条命令验证 | 有可粘贴的命令时用；跑不动就保持 \`suspected\`，不要写成已证实。 |`);
-  lines.push(`| \`sec_research\` 更新研究状态 | **本轮结束前必须用一次**（见下）。 |`);
-  lines.push(`| \`sec_goal block=\` / \`abandon=\` | 需要别人给条件 / 确认此路不通时用，会记进报告。 |`);
+  if (compact) {
+    lines.push("工具：读源码；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
+  } else {
+    lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
+    lines.push("| 能力 | 现在用它值不值 |");
+    lines.push("|---|---|");
+    lines.push(
+      `| 读文件 / 搜索 / 跑命令 | 永远可用，不产生记录。**读完的结论要用工具写下来，否则下一轮它就没了。** |`,
+    );
+    lines.push(
+      `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
+    );
+    lines.push(
+      `| \`sec_finding\` 记一条假设或发现 | ${counts.total} 条。**没有物证会被拒**；有待证假设就写在 \`assumptions\`。 |`,
+    );
+    lines.push(
+      `| \`sec_surface\` 列一个值得查的位置 | ${surfaces.total} 条${surfaces.open > 0 ? `，${surfaces.open} 条没查` : ""}。已定位的排在前面。 |`,
+    );
+    lines.push(`| \`sec_clear\` 判定某处有守卫 | 需要说出守卫并给出行号。这是**结果**，不是没找到。 |`);
+    lines.push(`| \`sec_dig\` / \`sec_escalate\` 要求更多轮次 | 一个方向还有下文时用。 |`);
+    lines.push(`| \`sec_verify\` 跑一条命令验证 | 有可粘贴的命令时用；跑不动就保持 \`suspected\`，不要写成已证实。 |`);
+    lines.push(`| \`sec_research\` 更新研究状态 | **本轮结束前必须用一次**（见下）。 |`);
+    lines.push(`| \`sec_goal block=\` / \`abandon=\` | 需要别人给条件 / 确认此路不通时用，会记进报告。 |`);
+  }
 
   // ---- THE ONE INSTRUCTION -----------------------------------------------------------
   lines.push("");
   lines.push("## 这一轮");
   lines.push("");
-  lines.push(
-    "没有给你指定对象。**你自己判断这一轮最值得弄清楚的是什么**，然后去做。判据只有一条：做完之后，",
-  );
-  lines.push("你（或下一轮）对「这个项目里有没有漏洞、在哪、凭什么」的了解，比现在更多。");
-  lines.push("");
-  lines.push("- 若上一轮的方向还有下文 —— **继续它**，不要换个地方重新开始。");
-  lines.push("- 若上一轮的判断被新证据推翻了 —— 更新记忆，说清楚新证据是什么，然后换方向。");
-  lines.push("- 若某个线索值钱但你这一轮只走了一步 —— 把它写进 `open`，别丢。");
-  lines.push("- 若你发现自己在一个已经证明是死胡同的方向上 —— 用 `ruledOut` 记下来，连同理由。");
-  lines.push("");
-  lines.push("**禁止**：为了填满一轮而去读无关文件、为了看起来有进展而重复已知事实、把猜测写成发现。");
-  lines.push("一轮读完什么也没有，也是合法的结果 —— 把它说清楚，比编一条强。");
+  if (compact) {
+    lines.push("继续当前有证据的方向；若它已证伪，记录理由再转向。只做能增加可核验认知的工作，未知跳保留为 open。");
+  } else {
+    lines.push(
+      "没有给你指定对象。**你自己判断这一轮最值得弄清楚的是什么**，然后去做。判据只有一条：做完之后，",
+    );
+    lines.push("你（或下一轮）对「这个项目里有没有漏洞、在哪、凭什么」的了解，比现在更多。");
+    lines.push("");
+    lines.push("- 若上一轮的方向还有下文 —— **继续它**，不要换个地方重新开始。");
+    lines.push("- 若上一轮的判断被新证据推翻了 —— 更新记忆，说清楚新证据是什么，然后换方向。");
+    lines.push("- 若某个线索值钱但你这一轮只走了一步 —— 把它写进 `open`，别丢。");
+    lines.push("- 若你发现自己在一个已经证明是死胡同的方向上 —— 用 `ruledOut` 记下来，连同理由。");
+    lines.push("");
+    lines.push("**禁止**：为了填满一轮而去读无关文件、为了看起来有进展而重复已知事实、把猜测写成发现。");
+    lines.push("一轮读完什么也没有，也是合法的结果 —— 把它说清楚，比编一条强。");
+  }
 
   // ---- THE CLOSE, WHICH IS NOT OPTIONAL ----------------------------------------------
   lines.push("");
   lines.push("## 收尾（必须）");
   lines.push("");
+  if (compact) {
+    lines.push("本轮结束前用 sec_research 更新 direction、why、next、open；有新架构认知写 model，证伪的方向写 ruledOut。只改文字不算新证据。");
+    return lines.join("\n");
+  }
   lines.push("本轮结束前调用 **`sec_research`**，至少写下：");
   lines.push("");
   lines.push("1. `direction` —— 你现在在研究什么（一句话）");

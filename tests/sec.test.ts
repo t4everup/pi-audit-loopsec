@@ -111,6 +111,7 @@ import {
   escalateItem,
   capabilityOf,
   renderGoalBlock,
+  renderResearchBrief,
   renderSecCombineBrief,
   submitDeepSeed,
   hasAnswered,
@@ -6340,16 +6341,52 @@ test("a goal run paused by the plateau reports what it did not reach", () => {
   assert.match(last!.reason, /未达成/);
 });
 
-test("the goal block rides on EVERY later brief, with the satisfaction condition spelled out", () => {
+test("a goal digest carries the acceptance bar into the first work round", () => {
   const cwd = seeded();
   goalRun(cwd);
   tickLoop(cwd, loadSec(cwd).snapshot);
   recordGoal(cwd, { text: "找到一条从无认证入口到命令执行的完整链", impact: "rce-arbitrary", preAuth: true });
   submitSecRecon(cwd, NOTE);
   const brief = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
-  assert.match(brief, /--- 目标（0\/1 目标达成）---/);
-  assert.match(brief, /达成条件：一条 finding 满足 impact=rce-arbitrary、preAuth=true/);
-  assert.match(brief, /无 assumptions/);
+  assert.match(brief, /--- 目标摘要（0\/1 目标达成）---/);
+  assert.match(brief, /G-0001.*rce-arbitrary.*preAuth=true/);
+  assert.match(brief, /未知跳写 assumptions/);
+  const snapshot = loadSec(cwd).snapshot;
+  assert.ok(renderGoalBlock(snapshot, cwd, true).length < renderGoalBlock(snapshot, cwd).length * 0.6);
+});
+
+test("later goal research briefs keep live evidence while shrinking repeated instructions", () => {
+  const cwd = seeded();
+  const objective = "沿入口追查认证前命令执行";
+  goalRun(cwd, objective);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "找到认证前可达的命令执行链", impact: "rce-arbitrary", preAuth: true }).ok, true);
+  assert.equal(recordConstraint(cwd, { kind: "deny", text: "不得对目标数据库执行写操作" }).ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordResearch(cwd, { direction: "核对公开入口", why: "入口连接执行点", next: "读取路由绑定",
+    open: ["入口到处理函数的调用是否成立"], model: ["请求先进入路由层"] }).ok, true);
+  const evidence = recordObservation(cwd, { text: "已在路由源码定位入口，下一步需要继续核对处理函数与执行点之间的调用关系",
+    location: { file: "src/http/router.c", line: 1 } });
+  assert.equal(evidence.ok, true);
+  if (!evidence.ok) return;
+  assert.equal(recordResearch(cwd, { threads: [{ id: "T-0001", hypothesis: "路由可达执行点", status: "open",
+    evidenceIds: [evidence.value.id], hops: [{ from: "route", to: "handler", status: "supported",
+      evidenceIds: [evidence.value.id], note: "路由分发" }], missing: ["处理函数到终点"], next: "读 handler" }],
+    activeThread: "T-0001" }).ok, true);
+  const snapshot = loadSec(cwd).snapshot;
+  const fullSnapshot = { ...snapshot, roundRecords: snapshot.roundRecords.slice(0, 1) };
+  const full = withBriefExtras(renderResearchBrief(fullSnapshot, objective, 3, { projectRoot: cwd }), fullSnapshot, "zh", cwd);
+  const compact = withBriefExtras(renderResearchBrief(snapshot, objective, 3, { projectRoot: cwd }), snapshot, "zh", cwd);
+  assert.ok(compact.length < full.length * 0.7, `expected a shorter later brief: ${compact.length}/${full.length}`);
+  assert.match(compact, /G-0001.*rce-arbitrary/);
+  assert.match(compact, /禁止：不得对目标数据库执行写操作/);
+  assert.match(compact, /当前方向.*核对公开入口/);
+  assert.match(compact, /当前候选链.*T-0001/);
+  assert.match(compact, /已有证据.*O-/);
+  assert.match(compact, /审计范围/);
+  assert.match(compact, /## 不可信数据/);
+  assert.match(compact, /## 输出要求/);
+  assert.match(compact, /sec_research/);
 });
 
 test("constraints are recorded, injected at the TOP of every brief, and printed in the report", () => {

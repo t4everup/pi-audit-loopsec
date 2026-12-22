@@ -171,6 +171,8 @@ things still outrank it: a **breakthrough** (`pursue` — one step from the fini
 **combine** triggered by new findings or linked code facts. Open candidate chains are continued even when
 `activeThread` was omitted; the most evidence-backed open line is selected first.
 
+The declaration carries the full goal criteria. The first work round keeps full research guidance but uses a compact goal and constraint digest; later rounds also shorten repeated tool and safety reminders. They keep the current direction, open questions, active chain evidence, a few pending source candidates, and the next action. Older notes and full records remain available through `sec_research`, `sec_recall`, and `sec_show`.
+
 The outcome is chosen by the operator. For example, `确认 SSRF 是否可控地访问内部服务` can declare `impact="ssrf"`; `利用已发现的 SSRF 达到 RCE` declares an RCE outcome with `via=["ssrf"]`. Prior run findings relevant to the objective appear as startup leads. The new run must recheck their source and conditions and record them again before using them in `chainOf`. Any stable lowercase impact slug can be used for other vulnerability classes.
 
 ```text
