@@ -962,6 +962,7 @@ pi.registerTool(
     promptSnippet: "sec_research — read or update the run's research memory",
     promptGuidelines: [
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
+      "At the start of a goal research round, assess the task-card recommendation and alternatives. After reading any needed evidence, record the chosen direction, why it is best now, and the concrete next action; the card is a proposal, not a command.",
       "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
       "For /goalsec, maintain `coverage` for entry/auth/flow/sink; deployment and baseline are required only for exposureMode=verified. For a static public premise, establish source route registration instead of asking for a live host. For an irrelevant auth boundary, record it as excluded with evidence. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
       "Maintain `threads` as candidate chains: evidence IDs, missing hops, next step, and a closure or parking reason. Set `activeThread` to the open line you are pursuing.",

@@ -7982,6 +7982,13 @@ test("a validated round handoff steers the next task and stale source forces rec
     activeThread: "T-0001" } } };
   assert.match(renderGoalTaskCard(activeSnapshot, 3, cwd), /建议动作（须符合目标与操作约束）：先核对当前链的执行点调用/,
     "an open candidate chain outranks the general next task");
+  const choices = renderGoalTaskCard({ ...activeSnapshot, loop: { ...activeSnapshot.loop,
+    research: { ...activeSnapshot.loop.research, threads: [...activeSnapshot.loop.research.threads,
+      { id: "T-0002", hypothesis: "另一入口可达执行点", status: "open" as const,
+        evidenceIds: [observed.value.id], missing: ["路由绑定"], next: "核对另一入口的路由绑定" }] } } }, 3, cwd);
+  assert.match(choices, /其它可选方向.*T-0002/);
+  assert.match(choices, /开局先判断.*sec_research 更新 direction、why、next/);
+  assert.match(choices, /parked\/closed 并写 closure/);
   const closing = { ...snapshot, loop: { ...snapshot.loop!, research: { ...snapshot.loop!.research!,
     next: "收束目标结论并生成报告", handoff: { ...snapshot.loop!.research!.handoff!,
       nextTask: "收束目标结论并生成报告" } } } };
@@ -8032,6 +8039,25 @@ test("round handoffs reject invented evidence and cannot be mistaken for progres
   const record = loadSec(cwd).snapshot.roundRecords.at(-1)!;
   const result = evaluateRound(loadSec(cwd).snapshot, record, false);
   assert.equal(result.produced, false, "writing a judgement without new evidence cannot reset plateau");
+});
+
+test("switching direction must dispose an implicitly selected open chain", () => {
+  const cwd = seeded();
+  goalRun(cwd, "追查认证前命令执行链");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "确认认证前可达的命令执行链", impact: "rce-arbitrary" }).ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  const thread = { id: "T-0001", hypothesis: "入口到处理函数", status: "open" as const,
+    evidenceIds: [], missing: ["认证边界"], next: "继续核对认证边界" };
+  assert.equal(recordResearch(cwd, { direction: "线一", why: "入口路径尚未闭合", next: thread.next,
+    threads: [thread] }).ok, true);
+  const switched = recordResearch(cwd, { direction: "线二", why: "另一入口可能更直接", next: "改查另一入口",
+    closedThread: "线一暂时不再是当前最高优先级的路径，需要先处理另一入口" });
+  assert.equal(switched.ok, false);
+  assert.match(switched.ok ? "" : switched.errors.join("; "), /park or close T-0001/);
+  assert.equal(recordResearch(cwd, { direction: "线二", why: "另一入口可能更直接", next: "改查另一入口",
+    closedThread: "线一尚缺认证边界证据，先暂停并记录后续条件",
+    threads: [{ ...thread, status: "parked", closure: "线一尚缺认证边界证据，待另一入口核对后继续" }] }).ok, true);
 });
 
 test("a research round without handoff still gets a task from newly recorded source facts", () => {
@@ -8465,7 +8491,7 @@ test("COMBINE is triggered by what LANDED, not by how many turns went by", () =>
 // brief ("decide what is most valuable now"), which frames the previous line as DELIVERED. So an inconclusive
 // attempt closed it, and the model picked something easier next time.
 
-test("a thread that is still open gets a CONTINUATION brief that forbids switching topics", () => {
+test("an open thread stays primary and requires disposition before switching", () => {
   const cwd = seeded();
   saveSettings(cwd, { allowCommandProbes: false, coverageEveryRounds: 100 });
   startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "挖掘登录逻辑的漏洞", plateauWindow: 12, goals: [] });
@@ -8495,7 +8521,8 @@ test("a thread that is still open gets a CONTINUATION brief that forbids switchi
   const cont = tickLoop(cwd, loadSec(cwd).snapshot).brief!;
   assert.match(cont.split("\n")[0]!, /CONTINUE/, "the round says it is a continuation");
   assert.match(cont, /## 你还在这条线上（第 2 轮）/);
-  assert.match(cont, /\*\*这一轮继续它。不要换题。\*\*/);
+  assert.match(cont, /优先继续这条线/);
+  assert.match(cont, /parked\/closed 并写 closure/);
   assert.match(cont, /## 「试了没结果」不是这条线的终点/);
   assert.match(cont, /一次尝试失败，只说明\*\*那个假设\*\*不成立/, "a failed attempt refutes a hypothesis, not the line");
   assert.match(cont, /这条线有四种方式\*\*结束\*\*/);

@@ -1877,6 +1877,11 @@ export function recordResearch(
       threads.some((thread) => thread.id === prev.activeThread && thread.status === "open")) {
     structuredErrors.push(`close or park ${prev.activeThread} before switching activeThread`);
   }
+  const implicitThread = !prev.activeThread ? nextGoalThread(snapshot) : null;
+  if (prev.direction && direction && prev.direction !== direction && implicitThread &&
+      threads.some((thread) => thread.id === implicitThread.id && thread.status === "open")) {
+    structuredErrors.push(`park or close ${implicitThread.id} before changing research direction`);
+  }
   if (structuredErrors.length > 0) return { ok: false, errors: structuredErrors };
 
   // APPEND semantics for dead ends — deduped by text so repeating one is a no-op, not a duplicate.
@@ -5423,7 +5428,7 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   const candidate = source && ["sink", "bridge", "entry"].flatMap((kind) =>
     source.pending.filter((item) => item.kind === kind).slice(0, 1))[0];
   const firstScopeAxis = audit?.pending.find((gap) => /^(?:entry|sink)\b/.test(gap));
-  const scopeCandidate = firstScopeAxis && source?.pending.find((item) => firstScopeAxis.startsWith(item.kind));
+  const scopeCandidate = firstScopeAxis ? source?.pending.find((item) => firstScopeAxis.startsWith(item.kind)) : undefined;
   const finding = recentFindings.at(-1);
   const observation = recentObservations.at(-1);
   const automaticTask = finding
@@ -5433,7 +5438,8 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
       : candidate
         ? `读取 ${candidate.kind} ${candidate.file}:${candidate.line} 的上下文并记录与目标链的关系`
         : undefined;
-  const proposed = active?.next ?? (research?.round === round - 1 ? research.next : undefined) ??
+  const proposed = active?.next ?? (active?.missing[0] ? `核对 ${active.id} 缺失的 ${active.missing[0]}` : undefined) ??
+    (research?.round === round - 1 ? research.next : undefined) ??
     handoff?.nextTask ?? automaticTask;
   const prematureClosure = Boolean(!active && audit?.pending.length && proposed &&
     /收束|结案|结束审计|完成审计|生成报告|汇总报告|最终报告|\b(?:conclude|finalize)\b|\bfinish\s+(?:the\s+)?audit\b/i.test(proposed));
@@ -5470,7 +5476,22 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   if (prematureClosure) lines.push(`上轮建议暂缓：审计范围还有 ${audit!.pending.length} 项待核查，不能先收束目标。`);
   if (active) lines.push(`当前链：${active.id} ${active.hypothesis}；优先补它的缺失跳。`);
   if (task) lines.push(`建议动作（须符合目标与操作约束）：${task}`);
-  if (task && (active || research?.direction)) lines.push("执行此动作时仍在**同一条线**上；改变方向前先记录当前链为何结束。");
+  const otherThread = (research?.threads ?? []).filter((thread) => thread.status === "open" && thread.id !== active?.id)
+    .sort((left, right) => right.evidenceIds.length - left.evidenceIds.length)[0];
+  const otherCandidate = source && ["sink", "bridge", "entry"].flatMap((kind) =>
+    source.pending.filter((item) => item.kind === kind)).find((item) =>
+      !(task ?? "").includes(`${item.file}:${item.line}`));
+  const otherCandidateDifferent = Boolean(audit?.pending.length && otherCandidate &&
+    (otherCandidate.file !== reviewCandidate?.file || otherCandidate.line !== reviewCandidate?.line));
+  const alternatives = [
+    otherThread ? `另一条开放链 ${otherThread.id}：${otherThread.next ?? otherThread.missing[0] ?? otherThread.hypothesis}` : "",
+    audit?.pending.length && reviewCandidate && !(task ?? "").includes(`${reviewCandidate.file}:${reviewCandidate.line}`)
+      ? `补覆盖缺口：核查 ${reviewCandidate.kind} ${reviewCandidate.file}:${reviewCandidate.line}` : "",
+    otherCandidateDifferent ? `另一源码候选：核查 ${otherCandidate!.kind} ${otherCandidate!.file}:${otherCandidate!.line}` : "",
+  ].filter((option) => option && !option.includes(task ?? "") && !(task ?? "").includes(option));
+  if (alternatives.length > 0) lines.push(`其它可选方向：${alternatives.slice(0, 2).join("；")}`);
+  lines.push("开局先判断是继续、换到另一条证据链，还是补覆盖缺口；必要时先读证据，再用 sec_research 更新 direction、why、next，写明选择依据。任务卡只是建议。");
+  if (task && (active || research?.direction)) lines.push("执行此动作时仍在**同一条线**上；若要换线，先把开放链设为 parked/closed 并写 closure，再记录原方向为何结束。");
   lines.push("完成后用 sec_research 更新交接；目标是否达成仍由源码和记录的逐跳证据判定。");
   return lines.join("\n");
 }
@@ -5514,9 +5535,9 @@ export function renderEvidenceLedger(snapshot: TreeSnapshot, requireReproduced =
  * picks something else next time. The opening is never dug out, because nothing ever told it that the line was
  * still open.
  *
- * So while a thread is open, the brief says the opposite: you are still on THIS line, here is where you got to,
- * here is what you have not explained — keep going. Leaving requires an explicit act, and there are only three
- * legitimate ones.
+ * So while a thread is open, the brief says: you are still on THIS line, here is where you got to,
+ * here is what you have not explained — keep going unless evidence justifies a switch. Leaving requires
+ * an explicit closure or parking decision, so a new task cannot silently discard the old line.
  */
 export function renderContinueBrief(
   snapshot: TreeSnapshot,
@@ -5548,7 +5569,7 @@ export function renderContinueBrief(
   } else if (r?.direction) lines.push(`**正在追**：${r.direction}`);
   if (r?.why) lines.push(`**为什么值得追**：${r.why}`);
   lines.push("");
-  lines.push("**这一轮继续它。不要换题。**");
+  lines.push("**优先继续这条线。** 若证据要求转向，先把当前开放链 parked/closed 并写 closure，再选择新方向。");
   lines.push("如果连续几轮没有新增可定位证据或缩小未证实的跳，停止改写同一段研究记录；先核对剩余入口、数据流、终点和源码候选点。审计范围交代完仍无法证明目标时，再用 `sec_goal inconclusive=G-... reason=\"尚缺的跳\"` 记录未证实结果。");
   lines.push("");
 
