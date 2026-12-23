@@ -108,6 +108,14 @@ function readSource(projectRoot: string, point: PathPoint): SourceFile | undefin
   } catch { return undefined; }
 }
 
+function flaskImportAt(source: SourceFile, name: string): number {
+  return source.lines.findIndex((line, index) => {
+    const names = /^\s*from\s+flask\s+import\s+([A-Za-z_][\w]*(?:\s*,\s*[A-Za-z_][\w]*)*)\s*$/.exec(line)?.[1];
+    return Boolean(names?.split(",").map((item) => item.trim()).includes(name) &&
+      /^\s*from\s+flask\s+import\s+/.test(source.codeLines[index] ?? ""));
+  });
+}
+
 /** Public-exposure premises still need a source route, even when no live host is supplied. */
 export function verifyStaticPublicEntry(projectRoot: string, point: PathPoint): HopVerification {
   const source = readSource(projectRoot, point);
@@ -144,6 +152,79 @@ export function verifyStaticPublicEntry(projectRoot: string, point: PathPoint): 
     if (depth > 0) return { status: "supported", reason: "入口位于路由注册的内联处理函数" };
   }
   return { status: "unknown", reason: "入口附近未找到包裹该语句的路由注册" };
+}
+
+/** A goal chain must begin at a checked external input, not an arbitrary function parameter. */
+export function verifyStaticAttackerInput(projectRoot: string, point: PathPoint, carrier: string): HopVerification {
+  const source = readSource(projectRoot, point);
+  if (!source || !carrier.trim()) return { status: "unknown", reason: "输入来源源码或传递变量不可定位" };
+  if (source.language === "python") {
+    const scope = enclosingDefinition(source, point.line - 1);
+    if (!scope) return { status: "unknown", reason: "Python 输入不在可识别的处理函数内" };
+    const route = source.lines[scope.startLine - 1] ?? "";
+    const routePath = /^\s*@app\.(?:route|get|post|put|patch|delete)\s*\(\s*["']([^"']+)["']/.exec(route ?? "")?.[1];
+    const importAt = flaskImportAt(source, "Flask");
+    const appAt = source.codeLines.findIndex((line) => /^\s*app\s*=\s*Flask\s*\(/.test(line));
+    if (!routePath || importAt < 0 || appAt <= importAt || appAt >= scope.startLine ||
+        source.codeLines.filter((line) => /^\s*app\s*=/.test(line)).length !== 1 ||
+        verifyStaticPublicEntry(projectRoot, { file: point.file, line: scope.startLine + 1 }).status !== "supported") {
+      return { status: "unknown", reason: "Python 处理函数缺少同文件绑定的 Flask HTTP 入口" };
+    }
+    const raw = source.lines[point.line - 1] ?? "";
+    const code = source.codeLines[point.line - 1] ?? "";
+    if (point.line - 1 === scope.startLine && scope.params.includes(carrier) &&
+        routePath.includes(`<${carrier}>`)) {
+      return { status: "supported", reason: `Flask 路由路径变量 ${carrier} 来自请求` , received: carrier };
+    }
+    if (point.line - 1 === scope.startLine && carrier === "session" &&
+        flaskImportAt(source, "session") >= 0) {
+      return { status: "supported", reason: "Flask 路由可接收请求并访问服务端 session", received: carrier };
+    }
+    const field = new RegExp(`^\\s*${exactName(carrier)}\\s*=\\s*request\\.(?:args|form)\\.get\\(\\s*["'][^"']+["']\\s*\\)\\s*$`);
+    const body = new RegExp(`^\\s*${exactName(carrier)}\\s*=\\s*request\\.get_data\\(\\s*\\)\\s*$`);
+    if ((field.test(raw) || body.test(raw)) && /^\s*[A-Za-z_]\w*\s*=/.test(code) &&
+        flaskImportAt(source, "request") >= 0 && !scope.params.includes("request") &&
+        !source.codeLines.slice(importAt + 1, point.line - 1).some((line) => /(?:^|[;\s])request\s*=(?!=)/.test(line))) {
+      return { status: "supported", reason: `Flask 请求字段赋给 ${carrier}`, received: carrier };
+    }
+    return { status: "unknown", reason: `未证明 ${carrier} 由 Flask 路由变量或请求字段产生` };
+  }
+  if (source.language === "brace" && /\.[cm]?[jt]sx?$/i.test(point.file)) {
+    const raw = source.lines[point.line - 1] ?? "";
+    const code = source.codeLines[point.line - 1] ?? "";
+    const scope = enclosingDefinition(source, point.line - 1);
+    const hash = new RegExp(`^\\s*(?:const|let)\\s+${exactName(carrier)}\\s*=\\s*location\\.hash(?:\\.slice\\(\\s*1\\s*\\))?\\s*;?\\s*$`);
+    if (scope && hash.test(raw) && /^\s*(?:const|let)\s+/.test(code) &&
+        !source.codeLines.some((line) => /\b(?:const|let|var|function)\s+location\b/.test(line)) &&
+        source.lines.some((line, index) =>
+          new RegExp(`window\\.addEventListener\\(\\s*["']hashchange["']\\s*,\\s*${exactName(scope.name)}\\s*\\)`).test(line) &&
+          /window\.addEventListener\s*\(/.test(source.codeLines[index] ?? "") &&
+          !enclosingDefinition(source, index))) {
+      return { status: "supported", reason: `${carrier} 来自浏览器 URL hash，并由 hashchange 处理函数消费`, received: carrier };
+    }
+    if (/^\s*(?:app|router)\.(?:get|post|put|patch|delete|all)\s*\(/.test(code) &&
+        verifyStaticPublicEntry(projectRoot, point).status === "supported") {
+      return { status: "supported", reason: "输入从 HTTP 路由注册进入后续处理函数", received: carrier };
+    }
+    return { status: "unknown", reason: `未证明 ${carrier} 来自浏览器 URL 或 HTTP 路由输入` };
+  }
+  return verifyStaticPublicEntry(projectRoot, point);
+}
+
+/** A local file read only becomes a response disclosure when the reading function is the route handler. */
+export function verifyFileReadDisclosure(projectRoot: string, point: PathPoint): HopVerification {
+  const source = readSource(projectRoot, point);
+  const scope = source && enclosingDefinition(source, point.line - 1);
+  const importAt = source ? flaskImportAt(source, "Flask") : -1;
+  const appAt = source?.codeLines.findIndex((line) => /^\s*app\s*=\s*Flask\s*\(/.test(line)) ?? -1;
+  if (!source || source.language !== "python" || !scope ||
+      !/^\s*@app\.(?:route|get|post)\s*\(/.test(source.lines[scope.startLine - 1] ?? "") ||
+      importAt < 0 || appAt <= importAt || appAt >= scope.startLine ||
+      source.codeLines.filter((line) => /^\s*app\s*=/.test(line)).length !== 1 ||
+      verifyStaticPublicEntry(projectRoot, { file: point.file, line: scope.startLine + 1 }).status !== "supported") {
+    return { status: "unknown", reason: "文件读取结果未证明由 Flask 路由处理函数直接返回" };
+  }
+  return { status: "supported", reason: "文件读取发生在 Flask 路由处理函数的直接返回语句中" };
 }
 
 function splitArguments(value: string): string[] {

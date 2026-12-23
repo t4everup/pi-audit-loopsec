@@ -1347,6 +1347,8 @@ export interface GoalCoverageItem {
   /** IDs of located observations, findings or examined surfaces supporting the disposition. */
   evidenceIds: string[];
   note: string;
+  /** Captured by the extension so a changed guard/configuration reopens this coverage axis. */
+  sourceFingerprints?: { file: string; fingerprint: string }[];
 }
 
 export interface GoalThread {
@@ -2004,6 +2006,8 @@ export interface SecFinding {
   authPath?: "direct" | "bypass";
   /** Where it is. One of this and `evidence` is required. */
   location?: EvidenceLocation;
+  /** Source files as they were when the finding was recorded. */
+  sourceFingerprints?: { file: string; fingerprint: string }[];
   /** The verbatim artifact. One of this and `location` is required. */
   evidence?: string;
   /** How it is reached and why it matters — the auditor's reasoning. */
@@ -2369,6 +2373,8 @@ export interface SecSurface {
   /** What it is: a route, a function, a boundary. Free-form, like a finding title. */
   title: string;
   location?: EvidenceLocation;
+  /** Source file as it was when this surface was recorded. */
+  sourceFingerprints?: { file: string; fingerprint: string }[];
   /**
    * The classes worth checking here, when the enumerator has an opinion. */
   categories?: string[];
@@ -2483,6 +2489,8 @@ export interface SecObservation {
   location?: EvidenceLocation;
   /** Files it concerns when there is no single line (a module, a config, a build). */
   files?: string[];
+  /** Source files as they were when this observation was recorded. */
+  sourceFingerprints?: { file: string; fingerprint: string }[];
   /** How it was obtained: the command, the read, the query. Optional, and useful to a later round. */
   how?: string;
   /** The surface item / finding this came from, when it came from one. */

@@ -5857,6 +5857,7 @@ function assessGoalAxes(cwd: string): void {
 
 test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contract", () => {
   const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "api.js"), 'app.get("/fetch", handler);\nfunction handler(req) { fetch(req.url); }\n');
   goalRun(cwd, "确认外部输入是否可控地访问内部服务");
   const declared = withBriefExtras("STUB BRIEF", loadSec(cwd).snapshot, "zh", cwd);
   assert.match(declared, /目标驱动安全研究/);
@@ -5868,11 +5869,11 @@ test("goalsec accepts an SSRF outcome without injecting the pre-auth RCE contrac
   assert.match(continued, /只按已声明目标判定终点/);
   assert.doesNotMatch(continued, /1\. 从目标抽取/, "later rounds carry a short reminder");
   const found = recordFinding(cwd, { title: "受控 URL 触达内网", category: "ssrf", impact: "ssrf",
-    file: "src/http/server.c", line: 1, evidence: "url passed to internal client",
+    file: "api.js", line: 2, evidence: "request URL reaches outbound fetch",
     path: supportedGoalPath(cwd, [
-      { file: "src/http/router.c", line: 1, detail: "external request selects route" },
-      { file: "src/http/server.c", line: 1, detail: "request reaches internal client" },
-    ]) });
+      { file: "api.js", line: 1, detail: "HTTP route selects handler" },
+      { file: "api.js", line: 2, detail: "handler performs outbound request" },
+    ], "req") });
   assert.equal(found.ok, true, found.ok ? "" : found.errors.join("; "));
   assert.equal(goalStates(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop!.goals!, cwd)[0]!.met, true);
   assert.doesNotMatch(renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop), /达到【终点】:/);
@@ -5891,7 +5892,7 @@ test("a matching impact without a located source-to-result path remains a lead",
     file: "entry.c", line: 1 });
   assert.equal(label.ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
-  assert.match(renderGoalBlock(loadSec(cwd).snapshot, cwd), /入口到结果的可定位 path/);
+  assert.match(renderGoalBlock(loadSec(cwd).snapshot, cwd), /攻击者输入来源到结果的可定位 path/);
   const barePath: SecFindingStep[] = [
     { file: "entry.c", line: 1, detail: "request enters" },
     { file: "missing.c", line: 1, detail: "client request is sent" },
@@ -5909,7 +5910,9 @@ test("a matching impact without a located source-to-result path remains a lead",
   assert.equal(updateFinding(cwd, label.value.id, { path: linked }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false, "missing source is not proof");
   fs.writeFileSync(path.join(cwd, "missing.c"), "void client_request(char *url) { fetch(url); }\n");
-  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
+    "a connected call still needs an independently checked attacker input source");
+  assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /攻击者输入来源未证实/);
   assert.equal(updateFinding(cwd, label.value.id, { path: [{ ...linked[0]!, toNext: {
     ...linked[0]!.toNext!, status: "refuted" } }, linked[1]!] }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
@@ -5918,21 +5921,21 @@ test("a matching impact without a located source-to-result path remains a lead",
 
 test("a goal stays open when two real evidenced locations have no call or data handoff", () => {
   const cwd = seeded();
-  fs.writeFileSync(path.join(cwd, "entry.c"), "void run_cmd(char *); void route(char *input) { audit(input); }\n");
-  fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { system(cmd); }\n");
+  fs.writeFileSync(path.join(cwd, "routes.ts"), 'import { handler } from "./sink";\napp.get("/run", unrelated);\n');
+  fs.writeFileSync(path.join(cwd, "sink.ts"), "export function handler(req) { eval(req); }\n");
   goalRun(cwd, "确认命令执行链是否成立");
   const goal = recordGoal(cwd, { text: "确认入口到命令执行的完整链", impact: "rce-arbitrary" });
   if (!goal.ok) return assert.fail(goal.errors.join("; "));
   const finding = recordFinding(cwd, { title: "claimed execution chain", category: "rce", impact: "rce-arbitrary",
-    file: "sink.c", line: 1, path: supportedGoalPath(cwd, [
-      { file: "entry.c", line: 1, detail: "route receives input" },
-      { file: "sink.c", line: 1, detail: "run_cmd executes input" },
-    ], "input") });
+    file: "sink.ts", line: 1, path: supportedGoalPath(cwd, [
+      { file: "routes.ts", line: 2, detail: "route registration" },
+      { file: "sink.ts", line: 1, detail: "handler executes request" },
+    ], "req") });
   if (!finding.ok) return assert.fail(finding.errors.join("; "));
   const disconnected = loadSec(cwd).snapshot;
   assert.equal(goalStates(disconnected, [goal.value], cwd)[0]!.met, false);
   assert.match(closestToGoal(disconnected, goal.value, cwd)!.gaps.join("; "), /源码关系未证实/);
-  fs.writeFileSync(path.join(cwd, "entry.c"), "void run_cmd(char *); void route(char *input) { run_cmd(input); }\n");
+  fs.writeFileSync(path.join(cwd, "routes.ts"), 'import { handler } from "./sink";\napp.get("/run", handler);\n');
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   const connected = loadSec(cwd).snapshot.findings.find((item) => item.id === finding.value.id)!.path!;
   assert.equal(updateFinding(cwd, finding.value.id, { path: [{ ...connected[0]!, toNext: {
@@ -5941,10 +5944,10 @@ test("a goal stays open when two real evidenced locations have no call or data h
     "a cross-request storage assertion needs independent producer and consumer proof");
   assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /写入到读取/);
   assert.equal(updateFinding(cwd, finding.value.id, { path: connected }).ok, true);
-  fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { log(cmd); }\n");
+  fs.writeFileSync(path.join(cwd, "sink.ts"), "export function handler(req) { log(req); }\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
     "a matching impact label cannot replace a terminal execution operation");
-  fs.writeFileSync(path.join(cwd, "sink.c"), "void run_cmd(char *cmd) { db.exec(cmd); }\n");
+  fs.writeFileSync(path.join(cwd, "sink.ts"), "export function handler(req) { db.exec(req); }\n");
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
     "a database exec method is not arbitrary code execution");
 });
@@ -6027,6 +6030,72 @@ test("non-public goal scope also verifies cited source coordinates", () => {
   assert.equal(recordResearch(cwd, { coverage: [{ axis: "entry", status: "assessed",
     evidenceIds: [fake.value.id], note: "entry review" }] }).ok, true);
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /entry 引用的项目文件或行号未核实/);
+  fs.writeFileSync(path.join(cwd, "missing-route.py"), "def route(): pass\n");
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /entry 引用的项目文件或行号未核实/,
+    "creating a file later cannot retroactively validate an unstamped observation");
+  const fresh = recordObservation(cwd, { text: fake.value.text, location: { file: "missing-route.py", line: 1 } });
+  assert.equal(fresh.ok, true);
+  if (!fresh.ok) return;
+  assert.notEqual(fresh.value.id, fake.value.id);
+  assert.equal(recordResearch(cwd, { coverage: [{ axis: "entry", status: "assessed",
+    evidenceIds: [fresh.value.id], note: "entry source reviewed after creation" }] }).ok, true);
+  assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /entry 引用的项目文件或行号未核实/);
+});
+
+test("changed guard source reopens coverage until fresh evidence is recorded", () => {
+  const cwd = seeded();
+  goalRun(cwd, "核对认证前执行风险");
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(recordGoal(cwd, { text: "确认认证前可达的命令执行", impact: "rce-arbitrary", preAuth: true }).ok, true);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  assessGoalAxes(cwd);
+  const initial = loadSec(cwd).snapshot.loop!.research!.coverage!.find((item) => item.axis === "auth")!;
+  assert.ok(initial.sourceFingerprints?.length);
+  tickLoop(cwd, loadSec(cwd).snapshot);
+  fs.writeFileSync(path.join(cwd, "src/auth/session.c"), "int check_auth(void) { return 0; }\n");
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /auth 来源源码已变化或缺少指纹/);
+  const oldObservation = loadSec(cwd).snapshot.observations.find((item) => item.id === initial.evidenceIds[0])!;
+  const reobserved = recordObservation(cwd, { text: oldObservation.text,
+    location: { file: "src/auth/session.c", line: 1 } });
+  assert.equal(reobserved.ok, true);
+  if (!reobserved.ok) return;
+  assert.notEqual(reobserved.value.id, oldObservation.id, "same words must become fresh evidence after source changes");
+  const stale = recordResearch(cwd, { coverage: [{ axis: "auth", status: "assessed",
+    evidenceIds: initial.evidenceIds, note: "reuse old guard review" }] });
+  assert.equal(stale.ok, false);
+  assert.match(stale.ok ? "" : stale.errors.join("; "), /record fresh located evidence/);
+  const observed = recordObservation(cwd, { text: "认证函数返回值改为零，原有认证边界结论必须重新评估",
+    location: { file: "src/auth/session.c", line: 1 } });
+  assert.equal(observed.ok, true);
+  if (!observed.ok) return;
+  assert.equal(recordResearch(cwd, { coverage: [{ axis: "auth", status: "assessed",
+    evidenceIds: [observed.value.id], note: "guard rechecked after source change" }] }).ok, true);
+  assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /auth 来源源码已变化或缺少指纹/);
+});
+
+test("surface and finding evidence also become stale when cited source changes", () => {
+  const cwd = seeded();
+  goalRun(cwd, "核对源码入口与危险操作");
+  assert.equal(recordGoal(cwd, { text: "确认命令执行路径是否成立", impact: "rce-arbitrary" }).ok, true);
+  const entry = recordSurface(cwd, { title: "request dispatcher", kind: "entrypoint",
+    file: "src/http/router.c", line: 1 });
+  const sink = recordFinding(cwd, { title: "execution operation", category: "rce", impact: "rce-arbitrary",
+    file: "src/util/shell.c", line: 1 });
+  assert.equal(entry.ok && sink.ok, true);
+  if (!entry.ok || !sink.ok) return;
+  assert.equal(updateSurface(cwd, entry.value.id, { status: "examined" }).ok, true);
+  assert.equal(recordResearch(cwd, { coverage: [
+    { axis: "entry", status: "assessed", evidenceIds: [entry.value.id], note: "route reviewed" },
+    { axis: "sink", status: "assessed", evidenceIds: [sink.value.id], note: "sink reviewed" },
+  ] }).ok, true);
+  const snapshot = loadSec(cwd).snapshot;
+  assert.ok(snapshot.surfaces[0]?.sourceFingerprints?.length);
+  assert.ok(snapshot.findings[0]?.sourceFingerprints?.length);
+  fs.writeFileSync(path.join(cwd, "src/http/router.c"), "void dispatch(char *x) { log(x); }\n");
+  fs.writeFileSync(path.join(cwd, "src/util/shell.c"), "void run_cmd(char *c) { log(c); }\n");
+  const gaps = goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; ");
+  assert.match(gaps, /entry 引用的项目文件或行号未核实/);
+  assert.match(gaps, /sink 引用的项目文件或行号未核实/);
 });
 
 test("source scan records broader route and execution forms plus skipped format samples", () => {
@@ -6092,7 +6161,7 @@ test("different intermediate capabilities close only when their produced value r
     const cwd = tmpProject();
     const file = "chain.py";
     const write = (produced: string) => fs.writeFileSync(path.join(cwd, file),
-      `${sample.imported}\ndef handle(data):\n    ${produced}\n    eval(value)\n`);
+      `from flask import Flask\nfrom flask import request\n${sample.imported}\napp = Flask(__name__)\n@app.get("/chain")\ndef handle():\n    data = request.args.get("data")\n    ${produced}\n    eval(value)\n`);
     write(sample.produced);
     goalRun(cwd, "追查中间能力到代码执行的链条");
     const goal = recordGoal(cwd, { text: `通过 ${sample.impact} 到达代码执行`, impact: "rce-arbitrary",
@@ -6100,22 +6169,22 @@ test("different intermediate capabilities close only when their produced value r
     assert.equal(goal.ok, true);
     if (!goal.ok) continue;
     const intermediate = recordFinding(cwd, { title: `${sample.impact} effect`, category: sample.impact,
-      impact: sample.impact, file, line: 3 });
+      impact: sample.impact, file, line: 8 });
     const sink = recordFinding(cwd, { title: "execution effect", category: "rce-sink", impact: "other",
-      file, line: 4 });
+      file, line: 9 });
     assert.equal(intermediate.ok && sink.ok, true);
     if (!intermediate.ok || !sink.ok) continue;
     const steps = supportedGoalPath(cwd, [
-      { file, line: 2, detail: "input parameter" },
-      { file, line: 3, detail: `${sample.impact} returns a value` },
-      { file, line: 4, detail: "returned value reaches execution" },
+      { file, line: 7, detail: "Flask request field" },
+      { file, line: 8, detail: `${sample.impact} returns a value` },
+      { file, line: 9, detail: "returned value reaches execution" },
     ], "data");
     steps[0]!.toNext!.kind = "flow";
     steps[1]!.toNext!.kind = "flow";
     steps[1]!.toNext!.carrier = "value";
     steps[1]!.toNext!.transfer = { product: sample.product, object: "value", consumption: "argument" };
     const combined = recordFinding(cwd, { title: `${sample.impact} to execution`, category: "rce",
-      impact: "rce-arbitrary", file, line: 4,
+      impact: "rce-arbitrary", file, line: 9,
       chainOf: [intermediate.value.id, sink.value.id], path: steps });
     assert.equal(combined.ok, true);
     assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true,
@@ -6125,7 +6194,7 @@ test("different intermediate capabilities close only when their produced value r
       `${sample.impact} may occur on the same line without producing the consumed value`);
     if (sample.impact === "ssrf") {
       fs.writeFileSync(path.join(cwd, file),
-        `${sample.imported}\ndef handle(requests, data):\n    ${sample.produced}\n    eval(value)\n`);
+        `from flask import Flask\nfrom flask import request\nrequests = FakeClient()\napp = Flask(__name__)\n@app.get("/chain")\ndef handle():\n    data = request.args.get("data")\n    ${sample.produced}\n    eval(value)\n`);
       assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false,
         "a shadowed requests object cannot prove a network response product");
     }
@@ -6162,27 +6231,28 @@ test("an unsupported terminal impact cannot be accepted from a labeled path", ()
 
 test("a direct DOM XSS effect can satisfy an XSS goal through a checked local path", () => {
   const cwd = tmpProject();
-  fs.writeFileSync(path.join(cwd, "view.js"), "function show(input) {\n document.body.innerHTML = input;\n}\n");
+  fs.writeFileSync(path.join(cwd, "view.js"),
+    'function show() {\n const input = location.hash.slice(1);\n document.body.innerHTML = input;\n}\nwindow.addEventListener("hashchange", show);\n');
   goalRun(cwd, "审计客户端 XSS");
   const goal = recordGoal(cwd, { text: "确认可控内容进入 DOM HTML", impact: "xss" });
   assert.equal(goal.ok, true);
   if (!goal.ok) return;
   const steps = supportedGoalPath(cwd, [
-    { file: "view.js", line: 1, detail: "untrusted input" },
-    { file: "view.js", line: 2, detail: "DOM HTML assignment" },
+    { file: "view.js", line: 2, detail: "URL hash input" },
+    { file: "view.js", line: 3, detail: "DOM HTML assignment" },
   ], "input");
   steps[0]!.toNext!.kind = "flow";
   assert.equal(recordFinding(cwd, { title: "DOM HTML injection", category: "xss", impact: "xss",
-    file: "view.js", line: 2, path: steps }).ok, true);
+    file: "view.js", line: 3, path: steps }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
 });
 
 test("file-read and XXE goals require their respective performed terminal effects", () => {
   for (const sample of [
-    { impact: "file-read", body: 'def read(path):\n    return open(path, "r").read()\n',
-      from: 1, to: 2, carrier: "path" },
-    { impact: "xxe", body: 'from lxml import etree\ndef parse(data):\n    etree.fromstring(data, parser=etree.XMLParser(resolve_entities=True, load_dtd=True, no_network=False))\n',
-      from: 2, to: 3, carrier: "data" },
+    { impact: "file-read", body: 'from flask import Flask\nfrom flask import request\napp = Flask(__name__)\n@app.get("/read")\ndef read():\n    path = request.args.get("path")\n    return open(path, "r").read()\n',
+      from: 6, to: 7, carrier: "path" },
+    { impact: "xxe", body: 'from flask import Flask\nfrom flask import request\nfrom lxml import etree\napp = Flask(__name__)\n@app.post("/xml")\ndef parse():\n    data = request.get_data()\n    etree.fromstring(data, parser=etree.XMLParser(resolve_entities=True, load_dtd=True, no_network=False))\n',
+      from: 7, to: 8, carrier: "data" },
   ]) {
     const cwd = tmpProject();
     fs.writeFileSync(path.join(cwd, "effect.py"), sample.body);
@@ -6829,7 +6899,8 @@ test("a repeated research direction pauses after four empty rounds with the unme
   assert.equal(updateSurface(cwd, entry.value.id, { status: "examined" }).ok, true);
   assessGoalAxes(cwd);
   disposeGoalCandidates(cwd);
-  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true,
+    goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "));
   tickLoop(cwd, loadSec(cwd).snapshot);
   let result;
   for (let round = 1; round <= 4; round++) {
@@ -8802,11 +8873,21 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   recordResearch(cwd, { coverage: [{ axis: "baseline", status: "assessed", evidenceIds: [baseline.value.id], note: "version 1.2.3 matches source" }] });
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value])[0]!.met, false,
     "a source-backed goal cannot be accepted without its project root");
-  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import handle\napp = Flask(__name__)\n@app.route('/run')\ndef route(value): handle(value)\n");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import handle\napp = Flask(__name__)\n@app.route('/run/<value>')\ndef route(value): handle(value)\n");
   fs.writeFileSync(path.join(cwd, "sink.py"), Array.from({ length: 10 }, (_, i) =>
     i === 9 ? "def handle(value): exec(value)" : `# line ${i + 1}`).join("\n"));
   fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
   fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
+  const deployedNow = recordObservation(cwd, { text: "The currently readable deployment file confirms a public listener",
+    location: { file: "deploy.conf", line: 3 } });
+  const baselineNow = recordObservation(cwd, { text: "The currently readable manifest ties version 1.2.3 to this fixture",
+    location: { file: "manifest.yml", line: 4 } });
+  assert.equal(deployedNow.ok && baselineNow.ok, true);
+  if (!deployedNow.ok || !baselineNow.ok) return;
+  assert.equal(recordResearch(cwd, { coverage: [
+    { axis: "deployment", status: "assessed", evidenceIds: [deployedNow.value.id], note: "public listener checked" },
+    { axis: "baseline", status: "assessed", evidenceIds: [baselineNow.value.id], note: "source version checked" },
+  ] }).ok, true);
   assert.equal(recordObservation(cwd, { text: "Interpreter sink is reached by the public request path in this fixture",
     location: { file: "sink.py", line: 10 }, candidateKind: "sink", candidateDisposition: "reachable" }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true,
@@ -8831,7 +8912,8 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true,
     closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)?.gaps.join("; "));
   disposeGoalCandidates(cwd);
-  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true);
+  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true,
+    goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "));
   const validPath = loadSec(cwd).snapshot.findings.find((finding) => finding.id === direct.value.id)!.path!;
   updateFinding(cwd, direct.value.id, { path: [{ ...validPath[0]!, file: "../outside.py" }, validPath[1]!] });
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /公网调用链引用的项目文件或行号未核实/);
@@ -8849,7 +8931,7 @@ test("public exposure as a static premise does not require a live host or deploy
   assert.equal(goal.ok, true);
   if (!goal.ok) return;
   assert.equal(goal.value.exposureMode, "assumed");
-  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import sink\napp = Flask(__name__)\n@app.route('/run')\ndef route(value): sink(value)\n");
+  fs.writeFileSync(path.join(cwd, "routes.py"), "from flask import Flask\nfrom sink import sink\napp = Flask(__name__)\n@app.route('/run/<value>')\ndef route(value): sink(value)\n");
   fs.writeFileSync(path.join(cwd, "sink.py"), "def sink(value): exec(value)\n");
   const pathSteps = supportedGoalPath(cwd, [
     { file: "routes.py", line: 5, detail: "request handler calls sink" },

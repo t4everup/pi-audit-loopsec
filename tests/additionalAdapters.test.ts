@@ -3,7 +3,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
+import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
 import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.ts";
 import { verifyStaticAnonymousEntry } from "../extensions/loop-sec/authBoundary.ts";
 
@@ -14,6 +14,14 @@ function fixture(extension: string, lines: string[]): { root: string; file: stri
   write();
   return { root, file, write };
 }
+
+test("dynamic route registration is a review candidate but not accepted as proven input", () => {
+  const { root, file } = fixture("ts", ["function register(method, handler) {",
+    ' app[method]("/dynamic", handler);', "}"]);
+  assert.ok(sourceCandidateInventory(root, ["rce-arbitrary"]).candidates.some((item) =>
+    item.kind === "entry" && item.file === file && item.line === 2));
+  assert.equal(verifyStaticAttackerInput(root, { file, line: 2 }, "handler").status, "unknown");
+});
 
 test("Kotlin Spring mapping follows a direct method call and executed process; guards stay unknown", () => {
   const lines = [
@@ -71,7 +79,7 @@ test("single-file Express anonymity is rejected when global or route middleware 
 });
 
 test("Python anonymous route requires a unique Flask app binding", () => {
-  const lines = ["from flask import Flask", "app = Flask(__name__)", '@app.route("/run")',
+  const lines = ["from flask import Flask, request", "app = Flask(__name__)", '@app.route("/run")',
     "def run(value): return value"];
   const { root, file, write } = fixture("py", lines);
   assert.equal(verifyStaticAnonymousEntry(root, { file, line: 4 }).status, "supported");

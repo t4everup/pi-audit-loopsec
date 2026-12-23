@@ -55,7 +55,7 @@ import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, res
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
-import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry,
+import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry,
   verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
 import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
@@ -454,6 +454,12 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
       ],
     };
   }
+  const findingFiles = [...new Set([input.file, ...(input.path ?? []).map((step) => step.file)]
+    .filter((file): file is string => typeof file === "string" && !!file))];
+  const findingSourceFingerprints = findingFiles.flatMap((file) => {
+    const fingerprint = sourceFileFingerprint(projectRoot, file);
+    return fingerprint ? [{ file, fingerprint }] : [];
+  });
   const finding: SecFinding = {
     id: nextFindingId(snapshot),
     at,
@@ -467,6 +473,7 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
     ...(typeof input.file === "string" && input.file
       ? { location: { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } }
       : {}),
+    ...(findingSourceFingerprints.length > 0 ? { sourceFingerprints: findingSourceFingerprints } : {}),
     ...(typeof input.evidence === "string" && input.evidence ? { evidence: input.evidence } : {}),
     ...(typeof input.reasoning === "string" && input.reasoning ? { reasoning: input.reasoning } : {}),
     ...(typeof input.poc === "string" && input.poc ? { poc: input.poc } : {}),
@@ -999,6 +1006,12 @@ export function recordObservation(
       candidateContextFingerprints.some((item) => !item.fingerprint))) {
     return { ok: false, errors: ["candidateBasis must cite existing project lines and all candidate context files must be readable"] };
   }
+  const observationFiles = [...new Set(validated.value.location
+    ? [validated.value.location.file] : validated.value.files ?? [])];
+  const sourceFingerprints = observationFiles.flatMap((file) => {
+    const fingerprint = sourceFileFingerprint(projectRoot, file);
+    return fingerprint ? [{ file, fingerprint }] : [];
+  });
   const snapshot = loadSec(projectRoot).snapshot;
 
   // A DUPLICATE OBSERVATION IS NOT PROGRESS.
@@ -1019,6 +1032,7 @@ export function recordObservation(
       o.candidateKind === validated.value.candidateKind &&
       o.candidateCapability === validated.value.candidateCapability &&
       o.candidateFingerprint === candidateFingerprint &&
+      JSON.stringify(o.sourceFingerprints ?? []) === JSON.stringify(sourceFingerprints) &&
       JSON.stringify(o.candidateBasis ?? []) === JSON.stringify(validated.value.candidateBasis ?? []) &&
       JSON.stringify(o.candidateContextFingerprints ?? []) === JSON.stringify(candidateContextFingerprints),
   );
@@ -1040,6 +1054,7 @@ export function recordObservation(
     text: validated.value.text,
     ...(validated.value.location ? { location: validated.value.location } : {}),
     ...(validated.value.files && validated.value.files.length > 0 ? { files: [...validated.value.files] } : {}),
+    ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(validated.value.how ? { how: validated.value.how } : {}),
     ...(validated.value.surfaceId ? { surfaceId: validated.value.surfaceId } : {}),
     ...(validated.value.findingId ? { findingId: validated.value.findingId } : {}),
@@ -1427,6 +1442,12 @@ function verifyIntermediateHandoff(projectRoot: string, from: SecFindingStep, to
 function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: string): string[] {
   if (!locatedChain(f)) return ["缺少从入口到结果的可定位完整路径"];
   const gaps: string[] = [];
+  if (projectRoot) {
+    const first = f.path![0]!;
+    const entry = verifyStaticAttackerInput(projectRoot,
+      { file: first.file!, line: first.line! }, first.toNext?.carrier ?? "");
+    if (entry.status !== "supported") gaps.push(`攻击者输入来源未证实：${entry.reason}`);
+  }
   const at = (location: { file?: string; line?: number } | undefined, step: SecFindingStep): boolean =>
     Boolean(location?.file && location.line && location.file === step.file && location.line === step.line &&
       (!projectRoot || sourceCoordinateExists(projectRoot, location.file, location.line)));
@@ -1488,6 +1509,10 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
     const last = f.path!.at(-1)!;
     const terminal = verifyTerminalImpact(projectRoot, { file: last.file!, line: last.line! }, f.impact, terminalReceived);
     if (terminal.status !== "supported") gaps.push(`终点能力未证实：${terminal.reason}`);
+    else if (f.impact === "file-read") {
+      const disclosure = verifyFileReadDisclosure(projectRoot, { file: last.file!, line: last.line! });
+      if (disclosure.status !== "supported") gaps.push(`读取内容返回给请求者未证实：${disclosure.reason}`);
+    }
   }
   return gaps;
 }
@@ -1855,10 +1880,36 @@ export function recordResearch(
   const open = patch.open !== undefined ? cleanLines(patch.open, RESEARCH_LIMITS.open) : [...prev.open];
   const model = patch.model !== undefined ? cleanLines(patch.model, RESEARCH_LIMITS.model) : [...prev.model];
   const coverage = [...(prev.coverage ?? [])];
+  const coverageRefreshErrors: string[] = [];
   for (const item of patch.coverage ?? []) {
     const index = coverage.findIndex((previous) => previous.axis === item.axis);
-    if (index >= 0) coverage[index] = item;
-    else coverage.push(item);
+    const old = index >= 0 ? coverage[index] : undefined;
+    const oldNeedsRefresh = Boolean(old && (old.status === "assessed" || old.status === "excluded") &&
+      ((old.sourceFingerprints?.length ?? 0) === 0 ||
+        old.sourceFingerprints!.some((stamp) => sourceFileFingerprint(projectRoot, stamp.file) !== stamp.fingerprint)));
+    if (oldNeedsRefresh &&
+        (item.status === "assessed" || item.status === "excluded") &&
+        !item.evidenceIds.some((id) => (snapshot.observations.find((observation) => observation.id === id)?.round ??
+          snapshot.findings.find((finding) => finding.id === id)?.round ??
+          snapshot.surfaces.find((surface) => surface.id === id)?.round) === loop.round)) {
+      coverageRefreshErrors.push(`${item.axis} source changed; record fresh located evidence before reassessing it`);
+    }
+    if ((item.status === "assessed" || item.status === "excluded") &&
+        item.evidenceIds.some((id) => {
+          const observation = snapshot.observations.find((entry) => entry.id === id);
+          return observation?.sourceFingerprints?.some((stamp) =>
+            sourceFileFingerprint(projectRoot, stamp.file) !== stamp.fingerprint);
+        })) {
+      coverageRefreshErrors.push(`${item.axis} cites an observation from changed source; record it again after review`);
+    }
+    const files = [...new Set(item.evidenceIds.flatMap((id) => evidenceSourceFiles(snapshot, id)))];
+    const sourceFingerprints = files.flatMap((file) => {
+      const fingerprint = sourceFileFingerprint(projectRoot, file);
+      return fingerprint ? [{ file, fingerprint }] : [];
+    });
+    const stamped = { ...item, ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}) };
+    if (index >= 0) coverage[index] = stamped;
+    else coverage.push(stamped);
   }
   const threads = [...(prev.threads ?? [])];
   for (const item of patch.threads ?? []) {
@@ -1870,6 +1921,7 @@ export function recordResearch(
   const activeThread = requestedActive && threads.some((thread) => thread.id === requestedActive && thread.status === "open")
     ? requestedActive : undefined;
   const structuredErrors = [
+    ...coverageRefreshErrors,
     ...checkedCoverage(snapshot, coverage),
     ...checkedThreads(snapshot, prev.threads ?? [], threads, requestedActive),
   ];
@@ -2278,22 +2330,46 @@ function sourceCoordinateExists(projectRoot: string, file: string, line?: number
 
 function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: string): boolean {
   const observation = snapshot.observations.find((item) => item.id === id);
-  if (observation) return observation.location
-    ? sourceCoordinateExists(projectRoot, observation.location.file, observation.location.line)
-    : (observation.files?.length ?? 0) > 0 && observation.files!.every((file) => sourceCoordinateExists(projectRoot, file));
+  if (observation) {
+    const files = [...new Set(observation.location ? [observation.location.file] : observation.files ?? [])];
+    const stamps = observation.sourceFingerprints ?? [];
+    return files.length > 0 && stamps.length === files.length && files.every((file) =>
+      stamps.some((stamp) => stamp.file === file && sourceFileFingerprint(projectRoot, file) === stamp.fingerprint)) &&
+      (observation.location
+        ? sourceCoordinateExists(projectRoot, observation.location.file, observation.location.line)
+        : files.every((file) => sourceCoordinateExists(projectRoot, file)));
+  }
   const finding = snapshot.findings.find((item) => item.id === id);
-  if (finding) return finding.location
-    ? sourceCoordinateExists(projectRoot, finding.location.file, finding.location.line)
-    : (finding.path?.length ?? 0) > 0 && finding.path!.every((step) =>
-      step.file && step.line && sourceCoordinateExists(projectRoot, step.file, step.line));
+  if (finding) {
+    const files = [...new Set(evidenceSourceFiles(snapshot, id))];
+    const stamps = finding.sourceFingerprints ?? [];
+    return files.length > 0 && stamps.length === files.length && files.every((file) =>
+      stamps.some((stamp) => stamp.file === file && sourceFileFingerprint(projectRoot, file) === stamp.fingerprint)) &&
+      (finding.location
+        ? sourceCoordinateExists(projectRoot, finding.location.file, finding.location.line)
+        : (finding.path?.length ?? 0) > 0 && finding.path!.every((step) =>
+          step.file && step.line && sourceCoordinateExists(projectRoot, step.file, step.line)));
+  }
   const surface = snapshot.surfaces.find((item) => item.id === id);
-  return Boolean(surface?.location && sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
+  return Boolean(surface?.location && surface.sourceFingerprints?.some((stamp) =>
+    stamp.file === surface.location!.file && sourceFileFingerprint(projectRoot, stamp.file) === stamp.fingerprint) &&
+    sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
 }
 
 function evidenceSourceFile(snapshot: TreeSnapshot, id: string): string | undefined {
   return snapshot.observations.find((item) => item.id === id)?.location?.file ??
     snapshot.findings.find((item) => item.id === id)?.location?.file ??
     snapshot.surfaces.find((item) => item.id === id)?.location?.file;
+}
+
+function evidenceSourceFiles(snapshot: TreeSnapshot, id: string): string[] {
+  const observation = snapshot.observations.find((item) => item.id === id);
+  if (observation) return observation.location ? [observation.location.file] : observation.files ?? [];
+  const finding = snapshot.findings.find((item) => item.id === id);
+  if (finding) return [...new Set([finding.location?.file, ...(finding.path ?? []).map((step) => step.file)]
+    .filter((file): file is string => Boolean(file)))];
+  const surface = snapshot.surfaces.find((item) => item.id === id);
+  return surface?.location ? [surface.location.file] : [];
 }
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
@@ -2411,6 +2487,15 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
       if (item && (item.status === "assessed" || item.status === "excluded") &&
           item.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id))) {
         gaps.push(`${axis} 引用的项目文件或行号未核实`);
+      }
+      if (item && (item.status === "assessed" || item.status === "excluded")) {
+        const files = [...new Set(item.evidenceIds.flatMap((id) => evidenceSourceFiles(snapshot, id)))];
+        const stamps = item.sourceFingerprints ?? [];
+        if (files.length === 0 || stamps.length !== files.length ||
+            files.some((file) => !stamps.some((stamp) => stamp.file === file &&
+              sourceFileFingerprint(projectRoot, file) === stamp.fingerprint))) {
+          gaps.push(`${axis} 来源源码已变化或缺少指纹，需重新核查`);
+        }
       }
     }
   }
@@ -2900,6 +2985,7 @@ export function renderSecGoalBrief(
   lines.push("  - `impact` —— 攻击者得到什么（`rce-arbitrary` / `auth-bypass` / `file-read` …）");
   lines.push("  - `preAuth` —— 从不认证的位置算起吗");
   lines.push("  - `via` —— 明确指定的中间能力必须出现在同一条有证据的组合链里");
+  lines.push("  - 首跳必须有可独立核验的外部输入来源；只写一个函数参数不等于攻击者可控");
   lines.push("  - 没有 `assumptions`（[假设] 的跳不算）、没有 `blockers`（被门挡住的不算达成）");
   lines.push("  - 若目标设定公网可达，需有源码中可定位的路由与入口到终点路径；仅实际部署验证模式还需部署可达性和版本基线");
   lines.push("  - 若目标允许认证绕过，需把认证前绕过发现与后续终点连接成一条链");
@@ -2990,7 +3076,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, co
         source.pending.filter((item) => item.kind === kind).slice(0, 1));
       if (sample.length > 0) lines.push(`  源码候选：${sample.map((item) => `${item.kind} ${item.file}:${item.line}`).join("；")}`);
     }
-    lines.push("  未证实的跳仍须逐跳核验；完整记录按需读取。");
+    lines.push("  攻击者输入来源和未证实的跳均须独立核验；完整记录按需读取。");
     return lines.join("\n");
   }
   const actionableSourceWork = goalHasActionableSourceWork(snapshot, projectRoot);
@@ -3022,7 +3108,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, co
           (g.publicReach ? (goalExposureMode(g, snapshot) === "verified" ? "、公网入口逐跳路径及部署/版本证据" : "、静态公网前提下的入口逐跳路径") : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
           (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
-          "、入口到结果的可定位 path，且每一跳有两端证据、精确传递变量及源码独立核验" +
+          "、攻击者输入来源到结果的可定位 path，且每一跳有两端证据、精确传递变量及源码独立核验" +
           "、**无 assumptions**、**无 blockers**" +
           (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
       );
@@ -3531,6 +3617,7 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
     requires = safe;
   }
 
+  const surfaceSourceFingerprint = input.file ? sourceFileFingerprint(projectRoot, input.file) : undefined;
   const surface: SecSurface = {
     id: newId,
     at,
@@ -3539,6 +3626,9 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
     title,
     ...(typeof input.file === "string" && input.file
       ? { location: { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } }
+      : {}),
+    ...(typeof input.file === "string" && input.file && surfaceSourceFingerprint
+      ? { sourceFingerprints: [{ file: input.file, fingerprint: surfaceSourceFingerprint }] }
       : {}),
     ...(input.categories && input.categories.length > 0 ? { categories: [...input.categories] } : {}),
     ...(requires.length > 0 ? { requires } : {}),

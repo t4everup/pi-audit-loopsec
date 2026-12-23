@@ -44,6 +44,7 @@ export interface SourceInventory {
 }
 
 const ENTRY = /\b(?:app|router|server|fastify|Route)\s*(?:\.|::)\s*(?:get|post|put|patch|delete|all|use|route|resource)\s*\(|\baxum::Router::new\s*\(\s*\)\s*\.route\s*\(|\bapp\s*\.\s*Map(?:Get|Post|Put|Patch|Delete)\s*\(|@\s*(?:GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping|app\.(?:get|post|put|patch|delete|route)|router\.(?:get|post|put|patch|delete))\s*\(|\b(?:HandleFunc|add_url_rule|evhttp_set_cb|mg_set_request_handler)\s*\(|#\[Route\s*\(/i;
+const DYNAMIC_ENTRY = /\b(?:app|router)\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*\(|\b(?:registerRoute|addRoute|register_route)\s*\(/i;
 const RCE = /(?<![\w.])(?:system|popen|exec|eval|spawn|execFile|ProcessBuilder|shell_exec|passthru|proc_open)\s*\(|\b(?:Runtime\.getRuntime\(\)\.exec|os\.system|child_process\.(?:exec|spawn)|subprocess\.(?:run|Popen|call)|exec\.Command|Process\.Start|vm\.runInNewContext|Kernel\.system|std::process::Command::new|Command::new)\s*\(/i;
 const SSRF = /\b(?:fetch|urlopen|requests\.(?:get|post|request)|axios\.(?:get|post|request)|http\.(?:Get|Post|NewRequest)|client\.Do|HttpClient\(\)\.GetAsync|curl_exec|openConnection|reqwest::get|Net::HTTP\.get)\s*\(/i;
 const FILE_READ = /\b(?:readFileSync|readFile|FileInputStream|fopen|open|Files\.read\w*)\s*\(/i;
@@ -181,7 +182,7 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       const browserOnly = /^(?:public|static)\//i.test(relative);
       const browserLikely = hasServerTree && /^src\/(?:components|pages(?!\/api(?:\/|$))|utils|hooks|contexts?)\//i.test(relative);
       const migration = /(?:^|\/)(?:migration|migrations)\//i.test(relative);
-      if (ENTRY.test(code) || (relative.endsWith(".rs") && /^\s*\.route\s*\(/.test(code) &&
+      if (ENTRY.test(code) || DYNAMIC_ENTRY.test(code) || (relative.endsWith(".rs") && /^\s*\.route\s*\(/.test(code) &&
           codeLines.slice(Math.max(0, index - 40), index).some((prior) => /\bRouter::new\s*\(/.test(prior))) ||
           (relative.endsWith(".kt") && /\bbind\s+(?:GET|POST|PUT|PATCH|DELETE)\s+to\b/.test(code) &&
           /^\s*["'][^"']+["']\s+bind\b/.test(line)) ||

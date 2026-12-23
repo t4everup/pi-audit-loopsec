@@ -1090,6 +1090,15 @@ function normalizeLocation(value: unknown): Evidence["location"] {
  * errored. Every field of `SecFinding` therefore appears below, and there is a
  * round-trip test for the class rather than for one field.
  */
+function normalizeSourceFingerprints(value: unknown): { file: string; fingerprint: string }[] {
+  return Array.isArray(value) ? value.flatMap((item: unknown) => {
+    const entry = item as Record<string, unknown> | null;
+    return entry && typeof entry.file === "string" && typeof entry.fingerprint === "string" &&
+      /^[a-f0-9]{64}$/.test(entry.fingerprint)
+      ? [{ file: entry.file, fingerprint: entry.fingerprint }] : [];
+  }) : [];
+}
+
 function normalizeFinding(value: unknown): SecFinding | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
@@ -1113,6 +1122,7 @@ function normalizeFinding(value: unknown): SecFinding | null {
     typeof o.severity === "string" && (SEVERITIES as readonly string[]).includes(o.severity)
       ? (o.severity as Severity)
       : undefined;
+  const sourceFingerprints = normalizeSourceFingerprints(o.sourceFingerprints);
   return {
     id: o.id,
     at: typeof o.at === "string" ? o.at : "",
@@ -1124,6 +1134,7 @@ function normalizeFinding(value: unknown): SecFinding | null {
     ...(typeof o.publicReach === "boolean" ? { publicReach: o.publicReach } : {}),
     ...(o.authPath === "direct" || o.authPath === "bypass" ? { authPath: o.authPath } : {}),
     ...(location ? { location } : {}),
+    ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(evidence ? { evidence } : {}),
     ...(typeof o.reasoning === "string" && o.reasoning ? { reasoning: o.reasoning } : {}),
     ...(typeof o.poc === "string" && o.poc ? { poc: o.poc } : {}),
@@ -1310,6 +1321,13 @@ function normalizeObservation(value: unknown): SecObservation | null {
         /^[a-f0-9]{64}$/.test(value.fingerprint)
         ? [{ file: value.file, fingerprint: value.fingerprint }] : [];
     }) : [];
+  const sourceFingerprints = Array.isArray(o.sourceFingerprints)
+    ? o.sourceFingerprints.flatMap((item: unknown) => {
+      const value = item as Record<string, unknown> | null;
+      return value && typeof value.file === "string" && typeof value.fingerprint === "string" &&
+        /^[a-f0-9]{64}$/.test(value.fingerprint)
+        ? [{ file: value.file, fingerprint: value.fingerprint }] : [];
+    }) : [];
   return {
     id,
     at: typeof o.at === "string" ? o.at : "",
@@ -1317,6 +1335,7 @@ function normalizeObservation(value: unknown): SecObservation | null {
     text,
     ...(location ? { location } : {}),
     ...(files.length > 0 ? { files } : {}),
+    ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(typeof o.how === "string" && o.how ? { how: o.how } : {}),
     ...(typeof o.surfaceId === "string" && o.surfaceId ? { surfaceId: o.surfaceId } : {}),
     ...(typeof o.findingId === "string" && o.findingId ? { findingId: o.findingId } : {}),
@@ -1384,7 +1403,14 @@ function normalizeResearch(value: unknown): SecResearch | null {
     const item = value as Record<string, unknown>;
     if (!(["entry", "auth", "flow", "sink", "deployment", "baseline"] as unknown[]).includes(item.axis)) return [];
     if (!(["open", "assessed", "excluded", "blocked"] as unknown[]).includes(item.status)) return [];
-    return [{ axis: item.axis as "entry", status: item.status as "open", note: str(item.note) ?? "", evidenceIds: lines(item.evidenceIds, 20) }];
+    const sourceFingerprints = (Array.isArray(item.sourceFingerprints) ? item.sourceFingerprints : []).flatMap((value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const stamp = value as Record<string, unknown>;
+      return str(stamp.file) && str(stamp.fingerprint)
+        ? [{ file: str(stamp.file)!, fingerprint: str(stamp.fingerprint)! }] : [];
+    });
+    return [{ axis: item.axis as "entry", status: item.status as "open", note: str(item.note) ?? "", evidenceIds: lines(item.evidenceIds, 20),
+      ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}) }];
   });
   const threads = (Array.isArray(o.threads) ? o.threads : []).flatMap((value): NonNullable<SecResearch["threads"]> => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return [];
@@ -1447,6 +1473,7 @@ function normalizeSurface(value: unknown): SecSurface | null {
     : "other";
   const location = normalizeLocation(o.location);
   const categories = Array.isArray(o.categories) ? o.categories.filter((c): c is string => typeof c === "string" && !!c) : [];
+  const sourceFingerprints = normalizeSourceFingerprints(o.sourceFingerprints);
   return {
     id: o.id,
     at: typeof o.at === "string" ? o.at : "",
@@ -1454,6 +1481,7 @@ function normalizeSurface(value: unknown): SecSurface | null {
     kind,
     title: o.title,
     ...(location ? { location } : {}),
+    ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(categories.length > 0 ? { categories } : {}),
     ...(typeof o.digBonus === "number" && Number.isFinite(o.digBonus) && o.digBonus > 0
       ? { digBonus: Math.max(0, Math.floor(o.digBonus)) }

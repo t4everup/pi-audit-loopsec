@@ -4,7 +4,38 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { verifyDirectCallHop, verifyLocalFlowHop, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
+import { verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
+
+test("attacker input needs a framework or browser source rather than an arbitrary parameter", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-input-origin-"));
+  fs.writeFileSync(path.join(root, "api.py"),
+    'from flask import Flask, request\n\napp = Flask(__name__)\n@app.get("/read")\ndef read():\n    path = request.args.get("path")\n    return open(path, "r").read()\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 6 }, "path").status, "supported");
+  assert.equal(verifyFileReadDisclosure(root, { file: "api.py", line: 7 }).status, "supported");
+  fs.writeFileSync(path.join(root, "api.py"), 'def read(path):\n    return open(path, "r").read()\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 1 }, "path").status, "unknown");
+  assert.equal(verifyFileReadDisclosure(root, { file: "api.py", line: 2 }).status, "unknown");
+  fs.writeFileSync(path.join(root, "api.py"),
+    'from flask import Flask\napp = Flask(__name__)\n@app.get("/read")\ndef read(path):\n    return open(path, "r").read()\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 4 }, "path").status, "unknown",
+    "a handler parameter must be bound by the route path");
+  fs.writeFileSync(path.join(root, "api.py"),
+    'from flask import Flask\napp = Flask(__name__)\n@app.get("/read/<path>")\ndef read(path):\n    return open(path, "r").read()\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 4 }, "path").status, "supported");
+  fs.writeFileSync(path.join(root, "api.py"),
+    'from flask import Flask\napp = Flask(__name__)\n@app.get("/read/<path>")\ndef other(path): return path\ndef read(path):\n    return open(path, "r").read()\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 5 }, "path").status, "unknown",
+    "a previous function's decorator cannot register the next function");
+  assert.equal(verifyFileReadDisclosure(root, { file: "api.py", line: 6 }).status, "unknown");
+  fs.writeFileSync(path.join(root, "view.js"),
+    'function show() {\n const input = location.hash.slice(1);\n document.body.innerHTML = input;\n}\nwindow.addEventListener("hashchange", show);\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "view.js", line: 2 }, "input").status, "supported");
+  fs.writeFileSync(path.join(root, "view.js"),
+    'function show() {\n const input = location.hash.slice(1);\n document.body.innerHTML = input;\n}\nfunction never() { window.addEventListener("hashchange", show); }\n');
+  assert.equal(verifyStaticAttackerInput(root, { file: "view.js", line: 2 }, "input").status, "unknown");
+  fs.writeFileSync(path.join(root, "view.js"), "function show(input) { document.body.innerHTML = input; }\n");
+  assert.equal(verifyStaticAttackerInput(root, { file: "view.js", line: 1 }, "input").status, "unknown");
+});
 
 test("same-function flow only accepts an uninterrupted assignment and terminal use", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-flow-"));

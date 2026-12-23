@@ -147,7 +147,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
             }),
             {
               description:
-                "The CHAIN, one step per hop, from entrypoint to result. Each transition needs independent evidence IDs at both ends. When a capability produces a value for the next hop, record transfer.product, the exact transfer.object variable or artifact, and transfer.consumption. Storage and later-event edges also need a located trigger when required; only recognized source-verified forms close a goal.",
+                "The CHAIN, one step per hop, from an independently checked external input to result. An arbitrary function parameter is not proof of attacker control. Each transition needs independent evidence IDs at both ends. When a capability produces a value for the next hop, record transfer.product, the exact transfer.object variable or artifact, and transfer.consumption. Storage and later-event edges also need a located trigger when required; only recognized source-verified forms close a goal.",
             },
           ),
         ),
@@ -1031,7 +1031,7 @@ pi.registerTool(
               status: Type.Union([Type.Literal("open"), Type.Literal("assessed"), Type.Literal("excluded"), Type.Literal("blocked")]),
               evidenceIds: Type.Array(Type.String()),
               note: Type.String(),
-            }), { description: "UPSERT coverage by axis. Each assessed axis needs its own located O-, F-, or examined S- evidence ID. If no source file has an independent path verifier, blocked may cite an observation in a source file without one; this becomes a tool blind spot. Review every verifiable source first." })),
+            }), { description: "UPSERT coverage by axis. Each assessed axis needs its own located O-, F-, or examined S- evidence ID. Cited source files are fingerprinted; after a guard or configuration change, record fresh evidence before reassessing. If no source file has an independent path verifier, blocked may cite an observation in a source file without one; this becomes a tool blind spot. Review every verifiable source first." })),
             threads: Type.Optional(Type.Array(Type.Object({
               id: Type.String({ description: "Stable T-number, e.g. T-0001." }),
               hypothesis: Type.String(),
