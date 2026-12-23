@@ -67,7 +67,9 @@ import {
   sameFileNeighbours,
   recordResearch,
   evidenceCounts,
+  examineSurfaceWithFinding,
   findingEvidenceState,
+  findingGoalFeedback,
   recordSurface,
   recallRecords,
   showRecord,
@@ -395,6 +397,28 @@ test("a finding against a surface item EXAMINES that item", () => {
   assert.equal(item.status, "examined");
   assert.equal(item.findingId, "F-0001");
   assert.equal(nextOpenSurface(loadSec(cwd).snapshot)!.id, "S-0002");
+});
+
+test("one located finding can examine a second matching surface without a duplicate finding", () => {
+  const cwd = seeded();
+  fs.writeFileSync(path.join(cwd, "app.py"), "def run(cmd):\n    exec(cmd)\n");
+  const matching = recordSurface(cwd, { title: "execution sink", kind: "sink", file: "app.py", line: 2 });
+  const unrelated = recordSurface(cwd, { title: "entry", kind: "entrypoint", file: "app.py", line: 1 });
+  const finding = recordFinding(cwd, { title: "command execution", category: "rce", impact: "rce-arbitrary",
+    file: "app.py", line: 2 });
+  assert.equal(matching.ok && unrelated.ok && finding.ok, true);
+  if (!matching.ok || !unrelated.ok || !finding.ok) return;
+  assert.equal(examineSurfaceWithFinding(cwd, unrelated.value.id, finding.value.id).ok, false);
+  const linked = examineSurfaceWithFinding(cwd, matching.value.id, finding.value.id);
+  assert.equal(linked.ok, true);
+  if (linked.ok) {
+    assert.equal(linked.value.status, "examined");
+    assert.equal(linked.value.findingId, finding.value.id);
+  }
+  assert.equal(loadSec(cwd).snapshot.findings.length, 1);
+  fs.writeFileSync(path.join(cwd, "app.py"), "def run(cmd):\n    exec('fixed')\n");
+  assert.equal(examineSurfaceWithFinding(cwd, matching.value.id, finding.value.id).ok, false,
+    "a stale finding cannot settle a source surface after code changes");
 });
 
 test("progress counts examined items, and a cleared one is examined", () => {
@@ -8907,6 +8931,8 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
     axis, status: "assessed" as const, evidenceIds: [broad.value.id], note: `${axis} reviewed`,
   })) });
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot).gaps.join("; "), /缺少独立证据/);
+  assert.doesNotMatch(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /缺少独立证据/,
+    "a source-verified goal already proves the four path axes without duplicate coverage notes");
   assessGoalAxes(cwd);
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true,
@@ -9004,6 +9030,36 @@ test("a cross-file JavaScript route stays open when middleware assembly is not i
   assert.match(closestToGoal(loadSec(cwd).snapshot, goal.value, cwd)!.gaps.join("; "), /认证前入口未证实/);
 });
 
+test("a Flask request-field step can close a static anonymous RCE goal", () => {
+  const cwd = seeded();
+  goalRun(cwd, "静态审计 Flask 认证前命令执行");
+  const goal = recordGoal(cwd, { text: "确认公网可达的认证前命令执行", impact: "rce-arbitrary",
+    preAuth: true, publicReach: true, authPath: "direct", exposureMode: "assumed" });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  fs.writeFileSync(path.join(cwd, "app.py"), ['from flask import Flask, request', 'import subprocess',
+    '', 'app = Flask(__name__)', '', '@app.get("/run")', 'def run():',
+    '    cmd = request.args.get("cmd", "")', '    subprocess.run(cmd, shell=True)', '    return "done"'].join("\n"));
+  const steps = supportedGoalPath(cwd, [
+    { file: "app.py", line: 8, detail: "request field assigned to cmd" },
+    { file: "app.py", line: 9, detail: "cmd reaches shell execution" },
+  ], "cmd");
+  steps[0]!.toNext!.kind = "flow";
+  const finding = recordFinding(cwd, { title: "Anonymous shell execution", category: "rce",
+    file: "app.py", line: 9, impact: "rce-arbitrary", preAuth: true, publicReach: true,
+    authPath: "direct", path: steps });
+  assert.equal(finding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  if (!finding.ok) return;
+  assert.match(findingGoalFeedback(cwd, finding.value.id).join(" "), /已通过目标/);
+  steps[0]!.line = 6;
+  steps[0]!.toNext!.kind = "call";
+  steps[0]!.toNext!.carrier = "GET \/run";
+  assert.equal(updateFinding(cwd, finding.value.id, { path: steps }).ok, true);
+  assert.match(findingGoalFeedback(cwd, finding.value.id).join(" "), /尚未达成目标/);
+  assert.match(findingGoalFeedback(cwd, finding.value.id).join(" "), /app\.py:6 的实际源码：@app\.get/);
+});
+
 test("a file handoff closes a goal only when its artifact and later trigger are independently evidenced", () => {
   const cwd = seeded();
   goalRun(cwd, "确认文件写入后读取执行的链路");
@@ -9054,6 +9110,50 @@ test("a file handoff closes a goal only when its artifact and later trigger are 
   steps[3]!.toNext!.carrier = "code";
   steps[2]!.toNext!.transfer!.object = "/tmp/unrelated";
   assert.equal(updateFinding(cwd, finding.value.id, { path: steps }).ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
+});
+
+test("a goal chain accepts an exact imported nextTick file consumer across JS modules", () => {
+  const cwd = seeded();
+  goalRun(cwd, "确认跨模块文件写入后执行的链路");
+  const goal = recordGoal(cwd, { text: "确认文件写入到代码执行链", impact: "rce-arbitrary", via: ["file-write"] });
+  assert.equal(goal.ok, true);
+  if (!goal.ok) return;
+  fs.writeFileSync(path.join(cwd, "routes.ts"), 'import { handler } from "./writer";\nrouter.get("/run", handler);\n');
+  fs.writeFileSync(path.join(cwd, "writer.ts"), ['import * as fs from "node:fs";',
+    'import { consume } from "./consumer";', "export function handler(input) {",
+    ' fs.writeFileSync("/tmp/loopsec-cross-file", input);', " process.nextTick(consume);", "}"].join("\n"));
+  fs.writeFileSync(path.join(cwd, "consumer.ts"), ['import * as fs from "node:fs";',
+    "export function consume() {", ' const code = fs.readFileSync("/tmp/loopsec-cross-file", "utf8");',
+    " eval(code);", "}"].join("\n"));
+  const write = recordFinding(cwd, { title: "write", category: "file-write", impact: "file-write",
+    file: "writer.ts", line: 4 });
+  const sink = recordFinding(cwd, { title: "execution", category: "rce-sink", impact: "other",
+    file: "consumer.ts", line: 4 });
+  assert.equal(write.ok && sink.ok, true);
+  if (!write.ok || !sink.ok) return;
+  const steps = supportedGoalPath(cwd, [
+    { file: "routes.ts", line: 2, detail: "route" },
+    { file: "writer.ts", line: 3, detail: "handler" },
+    { file: "writer.ts", line: 4, detail: "write" },
+    { file: "consumer.ts", line: 3, detail: "read" },
+    { file: "consumer.ts", line: 4, detail: "execute" },
+  ], "input");
+  const trigger = recordObservation(cwd, { text: "write schedules imported consumer", location: { file: "writer.ts", line: 5 } });
+  assert.equal(trigger.ok, true);
+  if (!trigger.ok) return;
+  steps[1]!.toNext!.kind = "flow";
+  steps[2]!.toNext!.kind = "storage";
+  steps[2]!.toNext!.transfer = { product: "file-content", object: "/tmp/loopsec-cross-file",
+    consumption: "file-read", trigger: { file: "writer.ts", line: 5 } };
+  steps[2]!.toNext!.evidenceIds.push(trigger.value.id);
+  steps[3]!.toNext!.kind = "flow";
+  steps[3]!.toNext!.carrier = "code";
+  const finding = recordFinding(cwd, { title: "Cross-module file-backed execution", category: "rce",
+    file: "consumer.ts", line: 4, impact: "rce-arbitrary", chainOf: [write.value.id, sink.value.id], path: steps });
+  assert.equal(finding.ok, true);
+  assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
+  fs.writeFileSync(path.join(cwd, "writer.ts"), fs.readFileSync(path.join(cwd, "writer.ts"), "utf8").replace('from "./consumer"', 'from "./unrelated"'));
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, false);
 });
 

@@ -2173,6 +2173,26 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
   return scored[0] ?? null;
 }
 
+/** Immediate source-check feedback for a newly recorded or corrected goal finding. */
+export function findingGoalFeedback(projectRoot: string, findingId: string): string[] {
+  const snapshot = loadSec(projectRoot).snapshot;
+  const goals = snapshot.loop?.goals;
+  if (!goals?.length) return [];
+  return goals.flatMap((goal) => {
+    const state = goalStates(snapshot, [goal], projectRoot)[0];
+    if (state?.matched.includes(findingId)) return [`${goal.id}: ${findingId} 已通过目标的源码与路径核验。`];
+    const nearest = closestToGoal(snapshot, goal, projectRoot);
+    if (nearest?.finding.id !== findingId) return [];
+    const first = nearest.finding.path?.[0];
+    const firstLine = first?.file && first.line && sourceCoordinateExists(projectRoot, first.file, first.line)
+      ? splitLines(fs.readFileSync(path.resolve(projectRoot, first.file), "utf8"))[first.line - 1]
+      : undefined;
+    return [`${goal.id}: ${findingId} 尚未达成目标；${nearest.gaps.slice(0, 4).join("；") || "仍有待核实条件"}。`,
+      ...(firstLine ? [`路径起点 ${first!.file}:${first!.line} 的实际源码：${clip(firstLine.trim(), 160)}`] : []),
+      "请按未证实原因修正 path 或证据。请求字段的赋值语句可以作为攻击者输入起点；路由注册另作入口证据。"];
+  });
+}
+
 /**
  * The one-paragraph version of "what did this run do", for the moment it STOPS.
  *
@@ -2451,9 +2471,15 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
       gaps.push(`${axis} 缺少可定位证据`);
     }
   }
+  // An accepted goal path already independently verifies attacker input, entry, auth,
+  // each handoff and the terminal against source. Requiring a different observation
+  // ID for every coverage axis after that only rewards duplicate notes about the
+  // same lines. Unmet goals still need distinct coverage evidence for negative claims.
+  const sourceVerifiedGoal = Boolean(projectRoot && goalStates(snapshot, loop.goals, projectRoot).some((state) => state.met));
   for (const axis of required) {
     const item = coverage.find((entry) => entry.axis === axis);
     if (!item || item.status !== "assessed") continue;
+    if (sourceVerifiedGoal && (axis === "entry" || axis === "auth" || axis === "flow" || axis === "sink")) continue;
     const otherIds = new Set(coverage.filter((entry) => entry.axis !== axis).flatMap((entry) => entry.evidenceIds));
     if (!item.evidenceIds.some((id) => !otherIds.has(id))) gaps.push(`${axis} 缺少独立证据`);
   }
@@ -4100,6 +4126,24 @@ export function updateSurface(
   }
   const written = loadSec(projectRoot).snapshot.surfaces.find((s) => s.id === id)!;
   return { ok: true, value: written, warnings: [...dependencyWarnings, ...classWarnings] };
+}
+
+/** Close an already investigated surface by reusing a located finding, without duplicating it. */
+export function examineSurfaceWithFinding(projectRoot: string, surfaceId: string, findingId: string,
+  extra: SecSurfacePatch = {}): Result<SecSurface> {
+  const snapshot = loadSec(projectRoot).snapshot;
+  const surface = snapshot.surfaces.find((item) => item.id === surfaceId);
+  const finding = snapshot.findings.find((item) => item.id === findingId);
+  if (!surface?.location || !finding) {
+    return { ok: false, errors: ["surface and finding must exist with a located surface"] };
+  }
+  const anchor = [finding.location, ...(finding.path ?? [])].some((item) =>
+    item?.file === surface.location!.file && item.line === surface.location!.line);
+  if (!anchor) return { ok: false, errors: ["finding does not cite this surface's source location"] };
+  const stamped = finding.sourceFingerprints?.some((item) => item.file === surface.location!.file &&
+    sourceFileFingerprint(projectRoot, item.file) === item.fingerprint);
+  if (!stamped) return { ok: false, errors: ["finding's source evidence is missing or stale"] };
+  return updateSurface(projectRoot, surfaceId, { ...extra, status: "examined", findingId });
 }
 
 /** Local mirror of the store's patch application, for the pre-write check only. */

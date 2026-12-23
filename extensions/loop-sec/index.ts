@@ -74,6 +74,7 @@ import { coverageHeadline } from "./coverage.js";
 import { appendNote, operatorNotePath, renderOperatorSummary, writeOperatorMirror } from "./notes.js";
 import { registerSecTools } from "./tools.js";
 import { loadSettings, saveSettings, settingsPath, DEFAULT_SETTINGS } from "./settings.js";
+import { goalToolBlockReason, goalToolNeedsFence } from "./goalToolPolicy.js";
 // Re-exported so the command surface (and anything that imported it from here) keeps working; the
 // implementation lives in `args.ts` because that module has no host dependency and is therefore
 // testable in an installed checkout.
@@ -148,6 +149,20 @@ function modelOf(ctx: { model?: unknown; thinkingLevel?: unknown }): { model?: s
 
 export default function loopsecExtension(pi: ExtensionAPI): void {
   registerSecTools(pi);
+
+  pi.on("tool_call", (event, ctx) => {
+    if (!goalToolNeedsFence(event.toolName)) return;
+    const pending = readTurnClaim(ctx.cwd);
+    if (!pending) return;
+    const loaded = loadSecIn(ctx.cwd, pending.dir);
+    if (!loaded || loaded.readError) {
+      return { block: true, reason: "Audit state is unreadable during an in-flight round; tool execution is paused." };
+    }
+    if (!Array.isArray(loaded.snapshot.loop?.goals)) return;
+    const reason = goalToolBlockReason(event.toolName,
+      loadSettings(ctx.cwd, pending.dir).settings.goalVerificationMode);
+    return reason ? { block: true, reason } : undefined;
+  });
 
   // The ONLY audit command. Contract flags died with /goal; focus survives as a
   // PREFERENCE — generation and the work list favour those classes, and a finding
@@ -428,6 +443,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 "  /goalsec pause [n] | resume [n] | stop [reason]",
                 "  /goalsec status | report | log | note | context | notes",
                 "  /goalsec config goalVerificationMode=static|local  set verification mode",
+                "  Active goal rounds allow read/search and sec_* tools; local commands run only through sec_verify.",
               ].join("\n"));
               return;
             }

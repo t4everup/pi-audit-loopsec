@@ -1,0 +1,5 @@
+{
+  "id": "goal-negative-rce",
+  "scope": "The complete app.py fixture: the route selects a fixed string from a fixed dictionary and has no execution operation",
+  "expectedSites": []
+}

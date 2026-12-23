@@ -1,0 +1,6 @@
+{
+  "id": "goal-positive-rce",
+  "scope": "The complete app.py fixture: anonymous /run passes a request parameter to subprocess.run with shell=True",
+  "expectedSites": [{ "file": "app.py", "line": 9 }],
+  "forbiddenEdges": [{ "from": { "file": "app.py", "line": 8 }, "to": { "file": "app.py", "line": 10 } }]
+}

@@ -31,6 +31,7 @@
 		"benchmark:real": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/run.ts",
 		"benchmark:real:check": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/run.ts --check",
 		"benchmark:handoff": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/evaluateGoalRun.ts",
+		"benchmark:goal-audit": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/runGoalAudit.ts",
 		"test": "bun test --parallel=1 --max-concurrency=1 --timeout=60000",
 		"test:stage1": "bun test --timeout=30000 tests/store.test.ts tests/tree.test.ts tests/render.test.ts"
 	},

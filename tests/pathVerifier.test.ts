@@ -4,14 +4,54 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
+import { verifyDeferredCallHop, verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry, verifyStoredFileHop, verifyTerminalImpact } from "../extensions/loop-sec/pathVerifier.ts";
+
+test("a deferred callback argument binds to an exported function in another file", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-cross-file-callback-"));
+  const caller = path.join(root, "caller.ts");
+  fs.writeFileSync(caller, 'import { consume } from "./consumer";\nexport function handle(input) {\n process.nextTick(consume, input);\n}\n');
+  fs.writeFileSync(path.join(root, "consumer.ts"), "export function consume(value) {\n eval(value);\n}\n");
+  const from = { file: "caller.ts", line: 3 };
+  const to = { file: "consumer.ts", line: 1 };
+  const transfer = { product: "callback-argument", object: "consume", consumption: "handler-parameter" };
+  assert.equal(verifyDeferredCallHop(root, from, to, "input", transfer).status, "supported");
+  fs.writeFileSync(caller, fs.readFileSync(caller, "utf8").replace('from "./consumer"', 'from "./other"'));
+  assert.equal(verifyDeferredCallHop(root, from, to, "input", transfer).status, "unknown");
+});
+
+test("a file write reaches an imported later reader only through an exact callback and artifact", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-cross-file-storage-"));
+  const writer = path.join(root, "writer.ts");
+  const reader = path.join(root, "reader.ts");
+  fs.writeFileSync(writer, 'import * as fs from "node:fs";\nimport { consume } from "./reader";\nexport function handle(input) {\n fs.writeFileSync("/tmp/audit-payload", input);\n process.nextTick(consume);\n}\n');
+  fs.writeFileSync(reader, 'import * as fs from "node:fs";\nexport function consume() {\n const code = fs.readFileSync("/tmp/audit-payload", "utf8");\n eval(code);\n}\n');
+  const from = { file: "writer.ts", line: 4 };
+  const to = { file: "reader.ts", line: 3 };
+  const transfer = { product: "file-content", object: "/tmp/audit-payload", consumption: "file-read",
+    trigger: { file: "writer.ts", line: 5 } };
+  assert.equal(verifyStoredFileHop(root, from, to, "input", transfer).status, "supported");
+  assert.equal(verifyStoredFileHop(root, from, to, "input", { ...transfer, object: "/tmp/other" }).status, "unknown");
+  fs.writeFileSync(writer, fs.readFileSync(writer, "utf8").replace('from "./reader"', 'from "./other"'));
+  assert.equal(verifyStoredFileHop(root, from, to, "input", transfer).status, "unknown", "a same-name import from another module cannot bind the reader");
+  fs.writeFileSync(writer, fs.readFileSync(writer, "utf8").replace('from "./other"', 'from "./reader"').replace("process.nextTick(consume)", "process.nextTick(other)"));
+  assert.equal(verifyStoredFileHop(root, from, to, "input", transfer).status, "unknown", "the actual scheduler must call the reader");
+});
 
 test("attacker input needs a framework or browser source rather than an arbitrary parameter", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-input-origin-"));
   fs.writeFileSync(path.join(root, "api.py"),
     'from flask import Flask, request\n\napp = Flask(__name__)\n@app.get("/read")\ndef read():\n    path = request.args.get("path")\n    return open(path, "r").read()\n');
   assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 6 }, "path").status, "supported");
+  assert.equal(verifyStaticPublicEntry(root, { file: "api.py", line: 7 }).status, "supported",
+    "a statement deeper in the decorated handler still belongs to its route");
+  fs.writeFileSync(path.join(root, "api.py"), fs.readFileSync(path.join(root, "api.py"), "utf8").replace('get("path")', 'get("path", "")'));
+  assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 6 }, "path").status, "supported",
+    "a literal default does not remove attacker control of a supplied field");
   assert.equal(verifyFileReadDisclosure(root, { file: "api.py", line: 7 }).status, "supported");
+  fs.writeFileSync(path.join(root, "api.py"), fs.readFileSync(path.join(root, "api.py"), "utf8")
+    .replace('    return open(path, "r").read()', '    a = 1\n    b = 2\n    c = 3\n    return open(path, "r").read()'));
+  assert.equal(verifyStaticPublicEntry(root, { file: "api.py", line: 10 }).status, "supported",
+    "route binding follows the handler body beyond a three-line window");
   fs.writeFileSync(path.join(root, "api.py"), 'def read(path):\n    return open(path, "r").read()\n');
   assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 1 }, "path").status, "unknown");
   assert.equal(verifyFileReadDisclosure(root, { file: "api.py", line: 2 }).status, "unknown");
@@ -26,6 +66,8 @@ test("attacker input needs a framework or browser source rather than an arbitrar
     'from flask import Flask\napp = Flask(__name__)\n@app.get("/read/<path>")\ndef other(path): return path\ndef read(path):\n    return open(path, "r").read()\n');
   assert.equal(verifyStaticAttackerInput(root, { file: "api.py", line: 5 }, "path").status, "unknown",
     "a previous function's decorator cannot register the next function");
+  assert.equal(verifyStaticPublicEntry(root, { file: "api.py", line: 6 }).status, "unknown",
+    "a later undecorated function cannot borrow a prior route");
   assert.equal(verifyFileReadDisclosure(root, { file: "api.py", line: 6 }).status, "unknown");
   fs.writeFileSync(path.join(root, "view.js"),
     'function show() {\n const input = location.hash.slice(1);\n document.body.innerHTML = input;\n}\nwindow.addEventListener("hashchange", show);\n');

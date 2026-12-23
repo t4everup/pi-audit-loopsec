@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, findingsInState, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 
@@ -96,6 +96,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
         "Use sec_update to correct a finding you already recorded rather than recording a second one.",
         "Give the CHAIN as `path` — one step per hop with a file:line on each. For a /goalsec result, each step except the last needs `toNext`: kind=call|flow|storage|trigger, status=supported, an exact carrier, an explanation, and independent observation or component-finding IDs located at both ends. For storage/trigger also record `transfer` with product, object, consumption and any later trigger file:line. Only source-checked transitions can close a goal; unrecognized forms remain leads.",
+        "Start a goal path at the statement that actually binds attacker-controlled input, then trace that exact value. Record route registration separately as entry evidence when it is not itself a value handoff; a decorator followed by an assignment is not automatically a flow edge.",
         "ASK THE COMBINATION QUESTION EVERY TIME: does what you just found, together with something ALREADY recorded, reach somewhere neither reaches alone? If so, record the chain as its own finding with chainOf=[...] — it is usually the heaviest finding the run produces, and the report cannot state it unless you record it.",
       ],
       parameters: Type.Object({
@@ -275,10 +276,9 @@ export function registerSecTools(pi: ExtensionAPI): void {
           [
             `Recorded ${f.id}: [${f.severity ?? "unrated"}] ${f.category} — ${f.title}${where}`,
             "",
-            "NOTE: this mode has no verification tier, no falsification attempt and no challenge round.",
-            "The finding is recorded as your claim plus the artifact you attached, and nothing more.",
-            "If it matters, re-run the objective under /loop, where it gets all three.",
+            "The finding is recorded with its artifact; goal acceptance is recomputed from source and path evidence.",
             ...contractLines,
+            ...findingGoalFeedback(root, f.id),
             ...nearLines,
           ].join("\n"),
           { findingId: f.id, total: loadSec(root).snapshot.findings.length },
@@ -529,10 +529,11 @@ export function registerSecTools(pi: ExtensionAPI): void {
       name: "sec_update",
       label: "Correct a /loopSEC finding",
       description:
-        "Change a field of a finding you already recorded — a severity you can now judge, a preAuth you have determined, a poc, or a better title. A field you omit is KEPT, not cleared. Also the two ways a PURSUIT ends: pass `blockers=[]` when the gate opened, or `pursuitClosed` with the reason when it cannot be opened. The artifact requirement holds: a finding may not be left with neither a location nor an evidence excerpt.",
+        "Change a field of a finding you already recorded — a severity you can now judge, a preAuth you have determined, a poc, or a better title. A field you omit is KEPT, not cleared. For a second surface already covered by a finding, call sec_update with id=S-xxxx and findingId=F-xxxx; the finding must cite that surface's current source location. Also the two ways a PURSUIT ends: pass `blockers=[]` when the gate opened, or `pursuitClosed` with the reason when it cannot be opened. The artifact requirement holds: a finding may not be left with neither a location nor an evidence excerpt.",
       promptSnippet: "sec_update — correct a finding, or close the pursuit of its gate",
       parameters: Type.Object({
-        id: Type.String({ description: "The finding id, e.g. F-0003." }),
+        id: Type.String({ description: "Finding or surface id, e.g. F-0003 or S-0002." }),
+        findingId: Type.Optional(Type.String({ description: "With id=S-xxxx, link an existing F-xxxx finding at the surface's source location and mark that surface examined." })),
         title: Type.Optional(Type.String()),
         category: Type.Optional(Type.String()),
         severity: Type.Optional(Type.Union(SEVERITIES.map((s) => Type.Literal(s)))),
@@ -605,22 +606,26 @@ export function registerSecTools(pi: ExtensionAPI): void {
           if (Array.isArray(params.requires)) surfacePatch.requires = params.requires;
           if (typeof params.priority === "number") surfacePatch.priority = params.priority;
           if (typeof params.title === "string" && params.title.trim()) surfacePatch.title = params.title;
-          if (Object.keys(surfacePatch).length === 0) {
-            return text(`REJECTED: nothing to change on ${params.id}. Surface items accept: requires, priority, title.`);
+          if (Object.keys(surfacePatch).length === 0 && !params.findingId) {
+            return text(`REJECTED: nothing to change on ${params.id}. Surface items accept: requires, priority, title, findingId.`);
           }
-          const updated = updateSurface(root, params.id, surfacePatch as never);
+          const updated = params.findingId
+            ? examineSurfaceWithFinding(root, params.id, params.findingId, surfacePatch as never)
+            : updateSurface(root, params.id, surfacePatch as never);
           if (!updated.ok) {
             return text(`Update REJECTED — nothing changed:\n${updated.errors.map((e) => `  - ${e}`).join("\n")}`);
           }
           const sv = updated.value;
           return text(
-            `${sv.id} updated: ${sv.title}` +
+            `${sv.id} ${params.findingId ? `examined by ${params.findingId}` : "updated"}: ${sv.title}` +
               (sv.requires && sv.requires.length > 0
                 ? `\n  requires (unanswered): ${sv.requires.join(", ")}`
                 : "\n  no dependencies"),
             { surfaceId: sv.id },
           );
         }
+
+        if (params.findingId) return text("REJECTED: findingId is only for a surface id=S-xxxx.");
 
         const patch: SecFindingPatch = {};
         if (params.title) patch.title = params.title;
@@ -661,7 +666,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
           return text(`Update REJECTED — nothing changed:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
         }
         const f = result.value;
-        return text(`${f.id} updated: [${f.severity ?? "unrated"}] ${f.category} — ${f.title}`, { findingId: f.id });
+        return text([`${f.id} updated: [${f.severity ?? "unrated"}] ${f.category} — ${f.title}`,
+          ...findingGoalFeedback(root, f.id)].join("\n"), { findingId: f.id });
       },
     }),
   );

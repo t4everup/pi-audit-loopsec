@@ -260,10 +260,15 @@ function pythonAnonymous(projectRoot: string, point: PathPoint): HopVerification
   const sources = languageSources(projectRoot, "python");
   if (!sources) return UNKNOWN("Python 项目级认证包装扫描未完成");
   const route = sources.find((source) => path.resolve(projectRoot, source.file) === path.resolve(projectRoot, point.file));
-  if (!route || !/^\s*(?:async\s+)?def\s+\w+\s*\(/.test(route.code[point.line - 1] ?? "")) {
+  const pointIndex = point.line - 1;
+  const handlerIndex = route?.code.findLastIndex((line, index) =>
+    index <= pointIndex && /^\s*(?:async\s+)?def\s+\w+\s*\(/.test(line)) ?? -1;
+  const handlerIndent = /^\s*/.exec(route?.code[handlerIndex] ?? "")?.[0].length ?? 0;
+  if (!route || handlerIndex < 0 || route.code.slice(handlerIndex + 1, pointIndex + 1).some((line) =>
+    line.trim() && (/^\s*/.exec(line)?.[0].length ?? 0) <= handlerIndent)) {
     return UNKNOWN("Python 路由处理函数无法唯一定位");
   }
-  const preceding = route.lines.slice(Math.max(0, point.line - 5), point.line - 1)
+  const preceding = route.lines.slice(Math.max(0, handlerIndex - 4), handlerIndex)
     .filter((line) => line.trim() && !/^\s*#/.test(line));
   const decorators = preceding.filter((line) => /^\s*@/.test(line));
   if (decorators.length !== 1 || preceding.at(-1) !== decorators[0] ||
@@ -280,7 +285,7 @@ function pythonAnonymous(projectRoot: string, point: PathPoint): HopVerification
   const appBindingAt = route.code.findIndex((line) => /^\s*app\s*=/.test(line));
   if (!/^\s*@\s*app\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/.test(decorators[0]!) ||
       flaskImports.length !== 1 ||
-      flaskImportAt >= appBindingAt || appBindingAt >= point.line - 2 ||
+      flaskImportAt >= appBindingAt || appBindingAt >= handlerIndex ||
       appBindings.length !== 1 || !/^\s*app\s*=\s*Flask\s*\(/.test(appBindings[0]!) ||
       route.code.some((line) => /^\s*(?:Flask\s*=|def\s+Flask\b|class\s+Flask\b)/.test(line))) {
     return UNKNOWN("Python app 路由缺少同文件的 Flask 实例绑定；其他框架装配仍需独立核验");

@@ -46,8 +46,9 @@ export interface HypothesisSettings {
    * WHAT THE GATE ACTUALLY GUARDS: `sec_verify` runs one shell command, and the command string is
    * written by the MODEL. It executes in the audited project, as the operator, once per verification —
    * bounded by `commandTimeoutMs` and `maxOutputChars`, and gated on an `expect` stated before the run.
-   * Turning it off does not stop the model from running anything (it has its own shell); it stops the
-   * AUDIT LOOP from doing it unattended and from recording the result as verification.
+   * In a /goalsec round the tool-call fence blocks the model's general shell and write tools;
+   * this setting controls whether the dedicated sec_verify probe may run after local mode is selected.
+   * Outside a /goalsec round, this setting only gates the audit probe, not Pi's own tools.
    *
    * Set it to `false` in a project's own `.pi-loopsec/settings.json` for a target that must not be
    * probed: a live production system, a shared database, anything where a PoC has side effects.

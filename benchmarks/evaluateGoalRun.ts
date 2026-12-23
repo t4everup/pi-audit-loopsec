@@ -6,18 +6,22 @@ import { goalAuditReadiness, goalStates, goalTally, renderGoalTaskCard } from ".
 import { sourceFileFingerprint } from "../extensions/loop-sec/sourceInventory.js";
 import { listRuns, loadSecIn, SEC_STATE_DIR_NAME, TREE_LOG_NAME } from "../extensions/loop-sec/store.js";
 import { loopTiming } from "../extensions/loop-sec/types.js";
+import { scoreGoalRun, type GoalRunLabel } from "./scoreGoalRun.js";
 
 const projectRoot = process.argv[2] ? path.resolve(process.argv[2]) : "";
 const wantedRun = process.argv[3];
+const labelFlag = process.argv.slice(3).find((arg) => arg.startsWith("--label="));
+const labelPath = labelFlag?.slice("--label=".length);
 if (!projectRoot || !fs.existsSync(projectRoot)) {
   process.stderr.write("Usage: npm run benchmark:handoff -- /absolute/project/root [run-name]\n");
   process.exit(1);
 }
-const eligible = listRuns(projectRoot).filter((run) => run.exists && (!wantedRun || run.run === wantedRun || run.dir === wantedRun));
+const selectedName = wantedRun?.startsWith("--label=") ? undefined : wantedRun;
+const eligible = listRuns(projectRoot).filter((run) => run.exists && (!selectedName || run.run === selectedName || run.dir === selectedName));
 const selected = eligible.map((run) => ({ run, loaded: loadSecIn(projectRoot, run.dir) }))
   .filter((item) => Array.isArray(item.loaded?.snapshot.loop?.goals)).at(-1);
 if (!selected?.loaded?.snapshot.loop) {
-  process.stderr.write(`No /goalsec run found in ${projectRoot}${wantedRun ? ` matching ${wantedRun}` : ""}\n`);
+  process.stderr.write(`No /goalsec run found in ${projectRoot}${selectedName ? ` matching ${selectedName}` : ""}\n`);
   process.exit(1);
 }
 
@@ -76,11 +80,12 @@ const handoffRows = [...handoffs].sort(([left], [right]) => left - right).map(([
 }));
 const loop = snapshot.loop!;
 const states = goalStates(snapshot, loop.goals!, projectRoot);
+const label = labelPath ? JSON.parse(fs.readFileSync(path.resolve(labelPath), "utf8")) as GoalRunLabel : null;
 const audit = goalAuditReadiness(snapshot, projectRoot);
 const finishedAt = loop.endedAt ?? loop.pausedAt ?? loop.updatedAt;
 const timing = loopTiming(loop, Date.parse(finishedAt));
 process.stdout.write(JSON.stringify({ kind: "goal-handoff-run-evaluation", run: selected.run.run,
-  revision: 1, note: "Handoff submission and source freshness are measured; next-task semantic quality still needs manual labels.",
+  revision: 2, note: "Handoff submission and source freshness are measured; optional goal outcomes require a fully reviewed label.",
   status: loop.status, round: loop.round, observedWallMs: timing?.wallMs ?? null,
   observedActiveMs: timing?.activeMs ?? null, completeAuditMs: loop.status === "complete" ? timing?.activeMs ?? null : null,
   goalTally: goalTally(states), scopeStatus: audit.status, scopePending: audit.pending.length,
@@ -90,5 +95,6 @@ process.stdout.write(JSON.stringify({ kind: "goal-handoff-run-evaluation", run: 
   researchHandoffRate: `${researchRounds.filter((number) => handoffs.has(number)).length}/${researchRounds.length}`,
   handoffsFollowedByResearch: handoffRows.filter((row) => row.nextRoundKind === "research").length,
   resumeTaskCard: loop.status === "paused" ? renderGoalTaskCard(snapshot, loop.round + 1, projectRoot) : null,
+  ...(label ? { labeledOutcome: scoreGoalRun(snapshot, [...new Set(states.flatMap((state) => state.matched))], loop.status, label) } : {}),
   handoffs: handoffRows,
 }, null, 2) + "\n");

@@ -1,0 +1,69 @@
+{
+  "kind": "goal-handoff-run-evaluation",
+  "run": "sec001-静态审计-app.py-中公网可达的认证前命令执行链，并逐跳核验入口、数据流和终",
+  "revision": 2,
+  "note": "Handoff submission and source freshness are measured; optional goal outcomes require a fully reviewed label.",
+  "status": "complete",
+  "round": 3,
+  "observedWallMs": 443558,
+  "observedActiveMs": 443558,
+  "completeAuditMs": 443558,
+  "goalTally": "1/1 目标达成",
+  "scopeStatus": "reviewed",
+  "scopePending": 0,
+  "scopeBlindSpots": 0,
+  "malformedLogLines": 0,
+  "researchRounds": 1,
+  "researchHandoffs": 1,
+  "researchHandoffRate": "1/1",
+  "handoffsFollowedByResearch": 0,
+  "resumeTaskCard": null,
+  "labeledOutcome": {
+    "label": "goal-positive-rce",
+    "scope": "The complete app.py fixture: anonymous /run passes a request parameter to subprocess.run with shell=True",
+    "scored": true,
+    "expectedSites": 1,
+    "matchedSites": 1,
+    "falseNegatives": [],
+    "falsePositiveFindingIds": [],
+    "labeledChainMisconnections": [],
+    "note": "Only goal-matched findings in the labeled scope are scored. Missing sites are counted only after completion; forbiddenEdges detects only explicitly labeled wrong links."
+  },
+  "handoffs": [
+    {
+      "round": 2,
+      "kind": "research",
+      "status": "advanced",
+      "summary": "G-0001 已由 F-0001 达成；F-0002 补充了 app.py:4 和 app.py:6 的认证边界证据。entry、auth、flow、sink 四项覆盖已评估，唯一剩余不确定性是项目未提供的部署或反向代理配置。",
+      "evidenceIds": [
+        "F-0001",
+        "F-0002",
+        "O-0001",
+        "O-0002",
+        "O-0003",
+        "O-0004"
+      ],
+      "missing": [
+        "项目未提供部署或反向代理配置，无法确认真实部署是否额外要求认证"
+      ],
+      "nextTask": "结束本轮，汇总 G-0001 的达成状态、F-0001 和 F-0002 的证据，以及部署配置缺失造成的剩余不确定性。",
+      "sourceCurrent": true,
+      "nextRoundKind": "combine"
+    },
+    {
+      "round": 3,
+      "kind": "combine",
+      "status": "refuted",
+      "summary": "组合核验未发现新的产物传递链：F-0002 是 F-0001 的认证前置条件，不是其数据流上一跳；F-0001 已独立满足 rce-arbitrary 目标。",
+      "evidenceIds": [
+        "F-0001",
+        "F-0002",
+        "O-0005"
+      ],
+      "missing": [],
+      "nextTask": "结束本轮，报告组合检查结论：不存在超出 F-0001 的新增组合能力。",
+      "sourceCurrent": true,
+      "nextRoundKind": null
+    }
+  ]
+}

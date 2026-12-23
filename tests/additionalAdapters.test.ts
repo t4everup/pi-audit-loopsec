@@ -92,6 +92,17 @@ test("Python anonymous route requires a unique Flask app binding", () => {
   assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "unknown");
 });
 
+test("Python anonymous check can bind a request-field step inside its route handler", () => {
+  const lines = ["from flask import Flask, request", "app = Flask(__name__)",
+    '@app.get("/run")', "def run():", '    cmd = request.args.get("cmd", "")', "    return cmd"];
+  const { root, file, write } = fixture("py", lines);
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 5 }).status, "supported");
+  lines.push("def other():", "    return 1");
+  write();
+  assert.equal(verifyStaticAnonymousEntry(root, { file, line: 8 }).status, "unknown",
+    "a following function cannot borrow the route decorator");
+});
+
 test("single-production-file http4k route is anonymous only with direct server wiring", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-http4k-auth-"));
   const file = "src/main/kotlin/App.kt";

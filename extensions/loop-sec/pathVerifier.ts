@@ -130,9 +130,11 @@ export function verifyStaticPublicEntry(projectRoot: string, point: PathPoint): 
   }
   if (route.test(line)) return { status: "supported", reason: "入口位于路由注册语句" };
   if (source.language === "python") {
-    const preceding = source.codeLines.slice(Math.max(0, index - 3), index + 1).join("\n");
-    if (/@\s*(?:app|router|blueprint)\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/i.test(preceding) &&
-        enclosingDefinition(source, index)) return { status: "supported", reason: "入口位于路由装饰器处理函数" };
+    const scope = enclosingDefinition(source, index);
+    const decorator = scope ? source.codeLines[scope.startLine - 1] ?? "" : "";
+    if (scope && /^\s*@\s*(?:app|router|blueprint)\s*\.\s*(?:route|get|post|put|patch|delete)\s*\(/i.test(decorator)) {
+      return { status: "supported", reason: "入口位于路由装饰器处理函数" };
+    }
     return { status: "unknown", reason: "未找到与入口处理函数相连的路由装饰器或注册语句" };
   }
   const nextApi = /(?:^|\/)pages\/api\//.test(point.file) && source.codeLines.some((item) => /\bexport\s+default\b/.test(item));
@@ -180,7 +182,7 @@ export function verifyStaticAttackerInput(projectRoot: string, point: PathPoint,
         flaskImportAt(source, "session") >= 0) {
       return { status: "supported", reason: "Flask 路由可接收请求并访问服务端 session", received: carrier };
     }
-    const field = new RegExp(`^\\s*${exactName(carrier)}\\s*=\\s*request\\.(?:args|form)\\.get\\(\\s*["'][^"']+["']\\s*\\)\\s*$`);
+    const field = new RegExp(`^\\s*${exactName(carrier)}\\s*=\\s*request\\.(?:args|form)\\.get\\(\\s*["'][^"']+["']\\s*(?:,\\s*(?:["'][^"']*["']|None|[0-9]+)\\s*)?\\)\\s*$`);
     const body = new RegExp(`^\\s*${exactName(carrier)}\\s*=\\s*request\\.get_data\\(\\s*\\)\\s*$`);
     if ((field.test(raw) || body.test(raw)) && /^\s*[A-Za-z_]\w*\s*=/.test(code) &&
         flaskImportAt(source, "request") >= 0 && !scope.params.includes("request") &&
@@ -590,16 +592,32 @@ function callbackUnshadowed(source: SourceFile, scope: Definition, point: PathPo
     !new RegExp(`(?:^|[;\\s])${exactName(name)}\\s*=(?!=)`).test(prefix);
 }
 
+function directNamedJsImport(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, target: SourceFile, name: string, startLine: number): boolean {
+  if (from.file === to.file) return true;
+  if (!/^\s*export\s+function\s+/.test(target.codeLines[startLine] ?? "")) return false;
+  return source.codeLines.some((line, index) => {
+    if (!/^\s*import\b/.test(line)) return false;
+    const imported = /^\s*import\s*\{\s*([A-Za-z_$][\w$]*)\s*\}\s*from\s*["']([^"']+)["']\s*;?\s*$/.exec(source.lines[index] ?? "");
+    if (!imported || imported[1] !== name || !imported[2]!.startsWith(".")) return false;
+    const resolved = path.resolve(projectRoot, path.dirname(from.file), imported[2]!);
+    const targetPath = path.resolve(projectRoot, to.file);
+    return resolved === targetPath || resolved === targetPath.slice(0, -path.extname(targetPath).length);
+  });
+}
+
 /** A bounded file handoff: synchronous write, identical literal path, actual read and proven order. */
 export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: PathPoint,
   carrier: string, transfer?: TransferDescriptor): HopVerification {
-  if (!SCRIPT_SOURCE.test(from.file) || from.file !== to.file || !SIMPLE_NAME.test(carrier) ||
+  if (!SCRIPT_SOURCE.test(from.file) || !SCRIPT_SOURCE.test(to.file) || !SIMPLE_NAME.test(carrier) ||
       transfer?.product !== "file-content" || transfer.consumption !== "file-read" || !transfer.object) {
-    return UNKNOWN_HOP("文件交接需要同文件 JS/TS、精确路径、产物与消费方式");
+    return UNKNOWN_HOP("文件交接需要 JS/TS、精确路径、产物与消费方式");
   }
   const source = readSource(projectRoot, from);
   const target = readSource(projectRoot, to);
-  if (!source || !target || !nodeFsBound(source)) return UNKNOWN_HOP("文件交接源码或 Node fs 绑定不可核验");
+  if (!source || !target || !nodeFsBound(source) || !nodeFsBound(target)) {
+    return UNKNOWN_HOP("文件交接源码或 Node fs 绑定不可核验");
+  }
   const writer = enclosingDefinition(source, from.line - 1);
   const reader = enclosingDefinition(target, to.line - 1);
   if (!writer || !reader) return UNKNOWN_HOP("写入和读取函数不可定位");
@@ -619,7 +637,7 @@ export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: Pa
       hasPriorExit(target, reader.startLine, to, read.index)) {
     return UNKNOWN_HOP("文件写入或读取前有未核实的守卫");
   }
-  if (writer.startLine === reader.startLine) {
+  if (from.file === to.file && writer.startLine === reader.startLine) {
     const between = source.codeLines.slice(from.line, to.line - 1).join("\n");
     if (transfer.trigger || from.line >= to.line ||
         /\b(?:return|throw|break|continue|await)\b/.test(between) || FILE_MUTATION.test(between)) {
@@ -633,20 +651,24 @@ export function verifyStoredFileHop(projectRoot: string, from: PathPoint, to: Pa
   const scheduleRaw = source.lines[trigger.line - 1] ?? "";
   const scheduleCode = source.codeLines[trigger.line - 1] ?? "";
   const between = source.codeLines.slice(from.line, trigger.line - 1).join("\n");
+  // Cross-file scheduling is accepted only for a direct named import/export. A matching
+  // function name elsewhere in the repository is not evidence of this callback binding.
+  const importedReader = directNamedJsImport(projectRoot, from, to, source, target, reader.name, reader.startLine);
   if (!globalNodeProcess(source) || !callbackUnshadowed(source, writer, trigger, reader.name) ||
+      !importedReader ||
       !new RegExp(`^\\s*process\\.nextTick\\s*\\(\\s*${exactName(reader.name)}\\s*\\)\\s*;?\\s*$`).test(scheduleRaw) ||
       !/^\s*process\.nextTick\s*\(/.test(scheduleCode) ||
-      source.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(reader.name)}\\s*\\(`).test(line)).length !== 1 ||
+      target.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(reader.name)}\\s*\\(`).test(line)).length !== 1 ||
       /\b(?:if|switch|while|for|return|throw|await)\b/.test(between) || FILE_MUTATION.test(between)) {
     return UNKNOWN_HOP("写入后触发的消费者函数或顺序未证实");
   }
-  return { status: "supported", reason: `${carrier} 同步写入 ${transfer.object}，随后 nextTick 调用读取函数 ${reader.name}`, received: read[1] };
+  return { status: "supported", reason: `${carrier} 同步写入 ${transfer.object}，随后 nextTick 调用${from.file === to.file ? "" : "导入的"}读取函数 ${reader.name}`, received: read[1] };
 }
 
 /** A concrete later-event handoff through Node's nextTick callback argument. */
 export function verifyDeferredCallHop(projectRoot: string, from: PathPoint, to: PathPoint,
   carrier: string, transfer?: TransferDescriptor): HopVerification {
-  if (!SCRIPT_SOURCE.test(from.file) || from.file !== to.file || !SIMPLE_NAME.test(carrier) ||
+  if (!SCRIPT_SOURCE.test(from.file) || !SCRIPT_SOURCE.test(to.file) || !SIMPLE_NAME.test(carrier) ||
       transfer?.product !== "callback-argument" || transfer.consumption !== "handler-parameter") {
     return UNKNOWN_HOP("事件交接需要可定位的回调参数和消费者");
   }
@@ -662,13 +684,14 @@ export function verifyDeferredCallHop(projectRoot: string, from: PathPoint, to: 
   const code = source.codeLines[from.line - 1] ?? "";
   const call = new RegExp(`^\\s*process\\.nextTick\\s*\\(\\s*${exactName(callee.name)}\\s*,\\s*${exactName(carrier)}\\s*\\)\\s*;?\\s*$`).exec(raw);
   if (!globalNodeProcess(source) || !callbackUnshadowed(source, caller, from, callee.name) ||
+      !directNamedJsImport(projectRoot, from, to, source, target, callee.name, callee.startLine) ||
       !call || !/^\s*process\.nextTick\s*\(/.test(code) ||
-      source.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(callee.name)}\\s*\\(`).test(line)).length !== 1 ||
+      target.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(callee.name)}\\s*\\(`).test(line)).length !== 1 ||
       hasGuardBefore(sourcePrefix(source, caller, from, 0), Number.MAX_SAFE_INTEGER) ||
       hasPriorExit(source, caller.startLine, from, 0)) {
     return UNKNOWN_HOP("nextTick 调度或调用前守卫未证实");
   }
-  return { status: "supported", reason: `${carrier} 经 nextTick 交给 ${callee.name} 的参数 ${callee.params[0]}`, received: callee.params[0] };
+  return { status: "supported", reason: `${carrier} 经 nextTick 交给${from.file === to.file ? "" : "导入的"} ${callee.name} 的参数 ${callee.params[0]}`, received: callee.params[0] };
 }
 
 /** Check known terminal capabilities against the actual callee body and received parameter. */
