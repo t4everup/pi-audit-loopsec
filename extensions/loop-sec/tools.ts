@@ -678,7 +678,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
       name: "sec_verify",
       label: "Run the claim and record what came back",
       description:
-        "Run one command against a recorded finding and record its exit code, output, and whether it matched the stated expectation. /goalsec uses static verification by default; the operator can set goalVerificationMode=local to enable this tool when allowCommandProbes=true.",
+        "Run one command against a recorded finding and record its exit code, output, and whether it matched the stated expectation. Available when allowCommandProbes=true; /goalsec does not restrict other Pi tools.",
       promptSnippet: "sec_verify — run it and record what actually came back",
       promptGuidelines: [
         "State `expect` BEFORE you run: what do you predict this shows? It is required, and the verdict is computed from it — not from your reading of the output.",

@@ -1,22 +1,15 @@
 /**
  * pi-audit-loopsec — extensions/loop-sec/settings.ts
  *
- * Project-level settings, at `<project>/.pi-hypothesis/settings.json`.
+ * Project-level settings, at `<project>/.pi-loopsec/settings.json`.
  *
  * -----------------------------------------------------------------------
- * Why there is a consent gate here at all
+ * Scope of the command-probe setting
  * -----------------------------------------------------------------------
  *
- * Stage 3 adds a `command` probe: the executor can run a bounded shell command
- * and capture its output as evidence. That is what makes "run the test suite"
- * and "send the request" possible — and it is also the only probe that can
- * change the world.
- *
- * So it is OFF by default, and the switch lives in a file only the HUMAN can
- * write: the `/loopsec config` command writes it, and no agent tool exposes
- * it. An agent cannot authorize itself to run commands; the user grants that
- * once, deliberately. The read-only probes (reading a location, grepping) need
- * no gate because they cannot mutate anything.
+ * allowCommandProbes controls only the extension's recorded sec_verify command
+ * probe. It is on by default. It does not restrict Pi's bash, edit, write, MCP
+ * or other tools during /goalsec; their availability is controlled by Pi.
  *
  * -----------------------------------------------------------------------
  * Write discipline
@@ -46,16 +39,13 @@ export interface HypothesisSettings {
    * WHAT THE GATE ACTUALLY GUARDS: `sec_verify` runs one shell command, and the command string is
    * written by the MODEL. It executes in the audited project, as the operator, once per verification —
    * bounded by `commandTimeoutMs` and `maxOutputChars`, and gated on an `expect` stated before the run.
-   * In a /goalsec round the tool-call fence blocks the model's general shell and write tools;
-   * this setting controls whether the dedicated sec_verify probe may run after local mode is selected.
-   * Outside a /goalsec round, this setting only gates the audit probe, not Pi's own tools.
+   * This setting gates only sec_verify, in both /loopsec and /goalsec.
+   * It does not gate Pi's own or other extensions' tools.
    *
    * Set it to `false` in a project's own `.pi-loopsec/settings.json` for a target that must not be
    * probed: a live production system, a shared database, anything where a PoC has side effects.
    */
   allowCommandProbes: boolean;
-  /** /goalsec stays static until the operator explicitly selects local command verification. */
-  goalVerificationMode: "static" | "local";
   /** Hard ceiling for one command probe, in milliseconds. */
   commandTimeoutMs: number;
   /** Hard cap on captured output per probe (characters, after truncation). */
@@ -217,7 +207,6 @@ export const DEFAULT_SETTINGS: HypothesisSettings = {
   // first-request JIT, a DB connect), and 20k characters because 8k truncated stack traces and
   // response bodies mid-line — the part that proved the finding was the part that got cut.
   allowCommandProbes: true,
-  goalVerificationMode: "static",
   commandTimeoutMs: 300_000,
   maxOutputChars: 20_000,
   maxGrepMatches: 50,
@@ -570,7 +559,6 @@ function applySettingsObject(o: Record<string, unknown>, settings: HypothesisSet
     }
   };
   str("reportLanguage", isReportLanguage);
-  str("goalVerificationMode", (v) => v === "static" || v === "local");
   // A language tag is a token, not free text: letters, digits, `+`, `-`, `#` and `.`
   // cover every tag a viewer understands (c, cpp, objective-c, c#, f#, sh).
   str("fenceLanguage", (v) => typeof v === "string" && /^[A-Za-z0-9+#.-]*$/.test(v));
@@ -629,9 +617,7 @@ export function saveSettings(
       // Validated against the setting's OWN domain, not just "is a string": a
       // typo like "cn" would otherwise be written and then silently fall back to
       // the default on every read, which looks like the setting is being ignored.
-      if (key === "goalVerificationMode" && value !== "static" && value !== "local") {
-        errors.push("goalVerificationMode must be static or local");
-      } else if (key === "reportLanguage" && !isReportLanguage(value)) {
+      if (key === "reportLanguage" && !isReportLanguage(value)) {
         errors.push(`reportLanguage must be one of: ${REPORT_LANGUAGES.join(", ")}`);
       } else {
         validated[key] = value as never;

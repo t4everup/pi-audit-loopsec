@@ -623,9 +623,6 @@ export function verifyFinding(
   at = nowIso(),
 ): Result<SecVerification> {
   const snapshot = loadSec(projectRoot).snapshot;
-  if (Array.isArray(snapshot.loop?.goals) && loadSettings(projectRoot).settings.goalVerificationMode !== "local") {
-    return { ok: false, errors: ["/goalsec is in static verification mode. The operator can set /goalsec config goalVerificationMode=local for local command verification."] };
-  }
   const finding = snapshot.findings.find((f) => f.id === id);
   if (!finding) {
     const known = snapshot.findings.map((f) => f.id).join(", ") || "(none yet)";
@@ -7342,8 +7339,7 @@ export function writeSecReport(
       // Read here for the same reason as the language: a caller that forgets them would print a depth
       // budget of 0/M and silently omit the `unproven` reason, making the report describe a judgement
       // the run did not make.
-      probesAllowed: (opts.probesAllowed ?? settings.allowCommandProbes) &&
-        (!Array.isArray(loop?.goals) || settings.goalVerificationMode === "local"),
+      probesAllowed: opts.probesAllowed ?? settings.allowCommandProbes,
       pursuitBudget: opts.pursuitBudget ?? settings.pursuitRounds,
     });
     // Only the append-and-truncate pair this project uses everywhere: no rename,

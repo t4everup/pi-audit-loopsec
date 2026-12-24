@@ -8835,19 +8835,18 @@ test("goalsec controls persist to the selected run while another run has a turn"
   assert.equal(readTurnClaim(cwd)?.dir, other.dir);
 });
 
-test("goalsec uses static verification until the operator selects local mode", () => {
+test("goalsec does not add a verification-mode gate to sec_verify", () => {
   const cwd = tmpProject();
   assert.equal(saveSettings(cwd, { allowCommandProbes: true, allowDestructiveProbes: true }).ok, true);
+  fs.writeFileSync(path.join(cwd, ".pi-loopsec", "settings.json"), JSON.stringify({
+    allowCommandProbes: true, allowDestructiveProbes: true, goalVerificationMode: "static",
+  }), "utf8");
   assert.equal(startLoop(cwd, loadSec(cwd).snapshot, {
     kind: "sec", objective: "Review existing records", goals: [],
   }).ok, true);
   const result = verifyFinding(cwd, "F-0001", { command: "echo fixture", expect: "prints fixture" });
   assert.equal(result.ok, false);
-  if (!result.ok) assert.match(result.errors.join("\n"), /static verification mode/);
-  assert.equal(saveSettings(cwd, { goalVerificationMode: "local" }).ok, true);
-  const enabled = verifyFinding(cwd, "F-0001", { command: "echo fixture", expect: "prints fixture" });
-  assert.equal(enabled.ok, false, "the finding does not exist, but the verification mode gate is open");
-  if (!enabled.ok) assert.match(enabled.errors.join("\n"), /not a finding/);
+  if (!result.ok) assert.match(result.errors.join("\n"), /not a finding/);
 });
 
 test("goalsec report distinguishes a blocked goal and localizes its tally", () => {

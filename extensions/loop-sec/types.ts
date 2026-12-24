@@ -1524,7 +1524,7 @@ export interface AuditLoopState {
   plateauWindow: number;
   stallRounds: number;
   /**
-   * How many rounds in a row made no `sec_*` tool call at all.
+   * How many rounds in a row made no tool call at all.
    *
    * ONE free pass, then it counts. A single silent round is most likely an interrupted turn and says
    * nothing about the project; a run that is silent again and again says something about the RUN, and
@@ -1761,7 +1761,7 @@ export interface RoundRecord {
    */
   findingCountAtStart?: number;
   /**
-   * How many `sec_*` tool calls had run when the round was prepared.
+   * How many tool calls had run when the round was prepared.
    *
    * THE ONLY OBSERVABLE SIGN OF A ROUND THAT NEVER RAN. The declared SDK (0.86.1) gives an
    * `agent_settled` event carrying nothing but its type, so the host cannot say "this turn was aborted" or

@@ -7,9 +7,9 @@ import * as path from "node:path";
 import loopsecExtension from "../extensions/loop-sec/index.ts";
 import { startLoop, tickLoop } from "../extensions/loop-sec/loop.ts";
 import { claimTurn, listRuns, loadSec } from "../extensions/loop-sec/store.ts";
-import { saveSettings } from "../extensions/loop-sec/settings.ts";
+import { secToolCallCount } from "../extensions/loop-sec/activity.ts";
 
-test("the installed tool hook fences an active goal turn and leaves read tools available", () => {
+test("an active goal turn allows every Pi tool and counts external tool calls", () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-tool-hook-"));
   process.env.PI_LOOPSC_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "loopsec-tool-hook-home-"));
   let hook: ((event: any, ctx: any) => unknown) | undefined;
@@ -25,11 +25,9 @@ test("the installed tool hook fences an active goal turn and leaves read tools a
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
   const run = listRuns(cwd).at(-1)!;
   assert.equal(claimTurn(cwd, { dir: run.dir, run: run.run }, 1).ok, true);
-  assert.equal((hook!(bash, { cwd }) as { block?: boolean })?.block, true);
-  assert.equal(hook!({ ...bash, toolName: "read" }, { cwd }), undefined);
-  assert.equal((hook!({ ...bash, toolName: "sec_verify" }, { cwd }) as { block?: boolean })?.block, true);
-  assert.equal(saveSettings(cwd, { goalVerificationMode: "local" }).ok, true);
-  assert.equal(hook!({ ...bash, toolName: "sec_verify" }, { cwd }), undefined);
-  assert.equal((hook!(bash, { cwd }) as { block?: boolean })?.block, true,
-    "local verification still cannot use the general shell");
+  const before = secToolCallCount();
+  for (const toolName of ["bash", "read", "write", "edit", "mcp", "subagent", "ida_query", "sec_verify"]) {
+    assert.equal(hook!({ ...bash, toolName }, { cwd }), undefined, `${toolName} must not be fenced`);
+  }
+  assert.equal(secToolCallCount() - before, 7, "external tool calls must count as round activity");
 });

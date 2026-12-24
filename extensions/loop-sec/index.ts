@@ -74,7 +74,7 @@ import { coverageHeadline } from "./coverage.js";
 import { appendNote, operatorNotePath, renderOperatorSummary, writeOperatorMirror } from "./notes.js";
 import { registerSecTools } from "./tools.js";
 import { loadSettings, saveSettings, settingsPath, DEFAULT_SETTINGS } from "./settings.js";
-import { goalToolBlockReason, goalToolNeedsFence } from "./goalToolPolicy.js";
+import { noteSecToolCall } from "./activity.js";
 // Re-exported so the command surface (and anything that imported it from here) keeps working; the
 // implementation lives in `args.ts` because that module has no host dependency and is therefore
 // testable in an installed checkout.
@@ -151,17 +151,14 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
   registerSecTools(pi);
 
   pi.on("tool_call", (event, ctx) => {
-    if (!goalToolNeedsFence(event.toolName)) return;
-    const pending = readTurnClaim(ctx.cwd);
-    if (!pending) return;
-    const loaded = loadSecIn(ctx.cwd, pending.dir);
-    if (!loaded || loaded.readError) {
-      return { block: true, reason: "Audit state is unreadable during an in-flight round; tool execution is paused." };
+    // A goal round can use every tool exposed by Pi. Count non-sec calls as activity too,
+    // otherwise a round spent on bash, MCP or a decompiler looks silent and can be paused.
+    // sec_* tools increment the same counter in their execute handlers.
+    try {
+      if (!event.toolName.startsWith("sec_") && readTurnClaim(ctx.cwd)) noteSecToolCall();
+    } catch {
+      // Activity tracking must never prevent a Pi tool from running.
     }
-    if (!Array.isArray(loaded.snapshot.loop?.goals)) return;
-    const reason = goalToolBlockReason(event.toolName,
-      loadSettings(ctx.cwd, pending.dir).settings.goalVerificationMode);
-    return reason ? { block: true, reason } : undefined;
   });
 
   // The ONLY audit command. Contract flags died with /goal; focus survives as a
@@ -374,7 +371,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                   live,
                   "",
                   goalMode
-                    ? "Goal verification is static by default. /goalsec config goalVerificationMode=local enables local command verification when allowCommandProbes=true."
+                    ? "/goalsec does not block Pi tools. allowCommandProbes controls only the dedicated sec_verify tool."
                     : "sec_verify runs the MODEL's command — bounded, and only with an `expect` stated first. Set allowCommandProbes=false in a project to forbid it there.",
                   ...(!goalMode && settings.allowCommandProbes
                     ? [
@@ -442,8 +439,8 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                 "  /goalsec ls | use <name>  list or select a goal run",
                 "  /goalsec pause [n] | resume [n] | stop [reason]",
                 "  /goalsec status | report | log | note | context | notes",
-                "  /goalsec config goalVerificationMode=static|local  set verification mode",
-                "  Active goal rounds allow read/search and sec_* tools; local commands run only through sec_verify.",
+                "  /goalsec config allowCommandProbes=true|false  control the dedicated sec_verify tool",
+                "  Active goal rounds can use every tool available in Pi, including bash and extension tools.",
               ].join("\n"));
               return;
             }
@@ -535,7 +532,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                     `Goals: ${goalTally(goalStates(snapshot, snapshot.loop.goals, cwd))}`,
                     `Scope: ${audit.status === "reviewed" ? "registered source scope reviewed" :
                       audit.status === "unreviewable" ? `tool blind spots: ${audit.blindSpots.join("; ")}` : audit.gaps.join("; ")}`,
-                    `Verification: ${loadSettings(cwd, goalDir).settings.goalVerificationMode}`,
+                    `sec_verify: ${loadSettings(cwd, goalDir).settings.allowCommandProbes ? "enabled" : "disabled by project settings"}`,
                   ];
                 })()
               : [];
@@ -1239,7 +1236,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
   // plateau", "/goalsec X" means "I want X, and I want to be told whether I got it". The report leads with
   // goals; the round count is metadata.
   pi.registerCommand("goalsec", {
-    description: `${GOAL_START_USAGE} · Goal-oriented audit; static verification by default. Run /goalsec to view status.`,
+    description: `${GOAL_START_USAGE} · Goal-oriented audit with all Pi tools available. Run /goalsec to view status.`,
     getArgumentCompletions: (prefix: string) => {
       return GOAL_VERBS
         .filter((v) => v.startsWith((prefix ?? "").trim()))

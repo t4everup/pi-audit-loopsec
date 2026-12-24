@@ -6,7 +6,14 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { listRuns, loadSecIn } from "../extensions/loop-sec/store.js";
-import { GOAL_AUDIT_TOOL_NAMES, GOAL_READ_TOOL_NAMES } from "../extensions/loop-sec/goalToolPolicy.js";
+// This isolated fixture runner loads only the audit extension. Its explicit --tools list
+// is a benchmark configuration, not a restriction imposed by /goalsec in normal Pi sessions.
+const BENCHMARK_TOOLS = [
+  "read", "grep", "find", "ls", "bash", "write", "edit",
+  "sec_recon", "sec_finding", "sec_surface", "sec_clear", "sec_dig", "sec_reopen",
+  "sec_update", "sec_verify", "sec_observe", "sec_recall", "sec_show",
+  "sec_escalate", "sec_research", "sec_goal", "sec_constraint",
+];
 
 const root = process.argv[2] ? path.resolve(process.argv[2]) : "";
 const objective = process.argv[3] ?? "";
@@ -36,7 +43,7 @@ for (const file of fs.readdirSync(extensionDir).filter((name) => name.endsWith("
 }
 const sourceDigest = extensionDigest.digest("hex").slice(0, 16);
 const child = spawn("pi", ["--mode", "rpc", "--no-session", "--model", model, "--no-extensions",
-  "--extension", extension, "--tools", [...GOAL_READ_TOOL_NAMES, ...GOAL_AUDIT_TOOL_NAMES].join(","), "--approve"],
+  "--extension", extension, "--tools", BENCHMARK_TOOLS.join(","), "--approve"],
 { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
 const started = Date.now();
 let stdout = "";

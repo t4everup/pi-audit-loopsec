@@ -158,7 +158,7 @@ assumptions and how many have no `impact` at all.
 /goalsec                   show the selected goal run's status
 /goalsec ls | use <name>    list or select a goal run
 /goalsec pause [n] | resume [n] | stop [reason] | report
-/goalsec config goalVerificationMode=static|local
+/goalsec config allowCommandProbes=true|false  control the dedicated sec_verify tool
 ```
 
 `start` requires an objective. `maxRounds=0` leaves the run uncapped. Use `resume` to continue an existing goal run. `stop` updates the selected run and regenerates its report.
@@ -166,7 +166,7 @@ assumptions and how many have no `impact` at all.
 A goal run has **no fixed pipeline**. `/loopsec` works recon → surface → analyze because a sweep has no
 better way to start; a researcher does, so a goal run's rounds are `research`: the model reads its own memory
 (recon, the surface, the findings, the exclusions — whatever it recorded), decides what is worth knowing next,
-and uses `sec_surface` / `sec_clear` / `sec_observe` as the question requires. Goal runs use static verification by default. During an active `/goalsec` round, Pi's `tool_call` hook permits read/search tools and the registered `sec_*` tools and blocks general shell, write, edit, and unrecognized custom tools. `goalVerificationMode=local` allows recorded command verification through `sec_verify` when `allowCommandProbes=true`; the general shell remains blocked in that round. Local mode executes the model's `sec_verify` command in the audited project under the current user, subject to the probe bounds. This is a Pi tool boundary, not an operating-system sandbox or a guarantee against effects inside an authorized probe. Two bounded
+and uses `sec_surface` / `sec_clear` / `sec_observe` as the question requires. During an active `/goalsec` round, the extension does not block Pi tools: the model can use bash, write/edit, MCP and other installed extension tools that Pi exposes. Pi's own tool availability and permissions still apply. `allowCommandProbes` controls only the dedicated `sec_verify` tool; it does not control Pi's other tools. `sec_verify` executes the model's command in the audited project under the current user, subject to its configured bounds. Existing `goalVerificationMode` entries in old settings files are ignored. Two bounded
 things still outrank it: a **breakthrough** (`pursue` — one step from the finish line), and a
 **combine** triggered by new findings or linked code facts. Open candidate chains are continued even when
 `activeThread` was omitted; the most evidence-backed open line is selected first.

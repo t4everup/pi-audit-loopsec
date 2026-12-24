@@ -8,10 +8,10 @@
 // with `Cannot find module` while passing in the development tree. The counter lives here instead:
 // this file imports nothing, so anything may import it.
 
-let secToolCalls = 0;
+let toolCalls = 0;
 
 /**
- * How many `sec_*` tool calls have run in this PROCESS.
+ * How many tool calls have run in this PROCESS.
  *
  * The round record stores this at prepare time, so a settle can ask "did the model touch anything at
  * all after the brief". The declared SDK reports nothing about how a turn ended
@@ -23,15 +23,15 @@ let secToolCalls = 0;
  * survived a restart would make the delta meaningless.
  */
 export function secToolCallCount(): number {
-  return secToolCalls;
+  return toolCalls;
 }
 
 /**
- * Record that a sec tool ran.
+ * Record that a tool ran or was attempted.
  *
- * Called by every tool's `execute`, and exported for the round tests, which drive `tickLoop`
- * directly and need to represent "the model acted this round".
+ * Called by each sec tool's execute handler and by the tool_call hook for other Pi tools.
+ * The name is retained for compatibility with existing round tests.
  */
 export function noteSecToolCall(): void {
-  secToolCalls++;
+  toolCalls++;
 }

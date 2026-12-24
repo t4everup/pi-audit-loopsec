@@ -1402,7 +1402,7 @@ export interface RoundOutcome {
   /** True when the round moved the audit forward in any way. */
   produced: boolean;
   /**
-   * The round made NO `sec_*` tool call at all.
+   * The round made NO tool call at all.
    *
    * `produced` answers "did the audit move"; the plateau asks "is the well dry". A round that never ran
    * answered neither — it examined nothing, so it is no evidence about the project, and counting it made
@@ -1430,7 +1430,7 @@ export function evaluateRound(
   snapshot: TreeSnapshot,
   record: RoundRecord,
   /**
-   * The round made no `sec_*` tool call at all — see `RoundRecord.toolCallsAtStart`.
+   * The round made no tool call at all — see `RoundRecord.toolCallsAtStart`.
    *
    * Passed in rather than derived here because the counter lives in the tool layer and this function is
    * pure. A silent round is not an empty one: it examined nothing, so it says nothing about the project.
@@ -2301,8 +2301,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   if (Array.isArray(current.goals)) {
     const states = goalStates(snapshot, current.goals, projectRoot);
     const pursuitBudget = pursuitRoundsOf(projectRoot);
-    const probeSettings = loadSettings(projectRoot).settings;
-    const probesAllowed = probeSettings.allowCommandProbes && probeSettings.goalVerificationMode === "local";
+    const probesAllowed = loadSettings(projectRoot).settings.allowCommandProbes;
     const pendingPursuit = nextPursuit(snapshot, (finding) =>
       pursuitBudget + (finding.pursuitBonus ?? 0), probesAllowed);
     const pendingCombine = shouldCombine(snapshot);
@@ -2648,9 +2647,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // A GRANTED BUDGET IS PART OF THE DECISION, not a footnote: `nextPursuit` filters on the budget, so a
     // finding the model escalated for has to be measured against its OWN effective budget.
     const budgetFor = (f: { pursuitBonus?: number }): number => pursuitBudget + (f.pursuitBonus ?? 0);
-    const probeSettings = loadSettings(projectRoot).settings;
-    const probesAllowed = probeSettings.allowCommandProbes &&
-      (!Array.isArray(snapshot.loop?.goals) || probeSettings.goalVerificationMode === "local");
+    const probesAllowed = loadSettings(projectRoot).settings.allowCommandProbes;
     // THE GLOBAL DEPTH GUARD. The per-finding budget bounds ONE finding; this bounds the run — see
     // `depthAllowed`. A grant exempts only its own candidate, not every finding in the run.
     const pursuitCandidate = (autonomous || reconPhaseOver(snapshot, reconRounds))
