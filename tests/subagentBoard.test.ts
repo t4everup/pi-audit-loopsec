@@ -4,14 +4,23 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { createAuditTask, boardSummary, postTaskProposal, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, taskOutboxPath, updateTask } from "../extensions/loop-sec/board.ts";
+import { createAuditTask, boardSummary, postTaskProposal as rawPostTaskProposal, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, taskOutboxPath, updateTask,
+  type ProposalInput } from "../extensions/loop-sec/board.ts";
 import { SubagentBridge } from "../extensions/loop-sec/subagentBridge.ts";
 import boardChild from "../extensions/loop-sec/board-child.ts";
 import { advanceRuns, startLoop } from "../extensions/loop-sec/loop.ts";
-import { recordGoal, recordObservation, writeSecReport } from "../extensions/loop-sec/sec.ts";
+import { goalStates, recordFinding, recordGoal, recordObservation, renderResearchBrief, renderSecPursuitBrief, writeSecReport } from "../extensions/loop-sec/sec.ts";
+import { runExecution } from "../extensions/loop-sec/execution.ts";
 import { loadSec, loadSecIn, readTurnClaim } from "../extensions/loop-sec/store.ts";
 import { saveSettings } from "../extensions/loop-sec/settings.ts";
 import { registerSecTools } from "../extensions/loop-sec/tools.ts";
+
+type TestProposalInput = Omit<ProposalInput, "claim" | "claimScope"> & Partial<Pick<ProposalInput, "claim" | "claimScope">>;
+function postTaskProposal(root: string, runDir: string, taskId: string, role: Parameters<typeof rawPostTaskProposal>[3],
+  input: TestProposalInput): ReturnType<typeof rawPostTaskProposal> {
+  return rawPostTaskProposal(root, runDir, taskId, role, { claim: "Synthetic fixture proposition", claimScope: "other",
+    ...(role === "exp-builder" ? { experimentClaim: "Harmless local fixture output" } : {}), ...input });
+}
 
 class MockBus {
   private handlers = new Map<string, Set<(value: unknown) => void>>();
@@ -19,6 +28,9 @@ class MockBus {
   model = "gpt-free/gpt-6.1-sol";
   error?: string;
   spawns = 0;
+  stops: string[] = [];
+  proofState: "observed" | "pending" | "unknown" = "unknown";
+  failNextStop = false;
   dropSpawnReply = false;
   on(channel: string, handler: (value: unknown) => void): () => void {
     const set = this.handlers.get(channel) ?? new Set();
@@ -36,10 +48,24 @@ class MockBus {
         assert.equal(request.params.options, undefined);
         if (this.dropSpawnReply) return;
       }
+      if (request.method === "stop") {
+        assert.equal(typeof request.params.id, "string");
+        assert.equal(request.params.ids, undefined);
+        this.stops.push(request.params.id as string);
+        if (this.failNextStop) {
+          this.failNextStop = false;
+          this.emit(`subagents:rpc:v1:reply:${request.requestId}`, { version: 1, requestId: request.requestId,
+            success: false, error: { code: "not_found", message: "async directory not ready" } });
+          return;
+        }
+      }
       const data = request.method === "spawn" ? { details: { runId: "child-1", state: "running" } }
         : request.method === "status" ? { details: { runId: "child-1", state: this.state, model: this.model,
+          toolCount: 4, turnCount: 3, totalTokens: { total: 1234 }, totalCost: { costUsd: 0 },
           ...(this.error ? { error: this.error } : {}),
+          ...(this.state === "stopped" ? { processTerminal: { state: this.proofState } } : {}),
           requestedModel: "gpt-free/gpt-6.1-sol", runtimeAcknowledgedExtensions: { version: 1, ids: ["pi-audit-loopsec-1"] } } }
+          : request.method === "stop" ? { runId: "child-1", state: "stopping" }
           : { methods: ["ping", "spawn", "status", "stop"], events: { asyncComplete: "subagent:async-complete" } };
       this.emit(`subagents:rpc:v1:reply:${request.requestId}`, { version: 1, requestId: request.requestId, success: true, data });
       return;
@@ -88,6 +114,10 @@ test("delegated task waits without spending plateau; child proposal remains unac
   const board = boardSummary(root, ".");
   if (!board.ok) return assert.fail(board.error);
   assert.equal((board.value.proposals as Array<{ review: unknown }>)[0]?.review, null);
+  const focused = boardSummary(root, ".", task.taskId, posted.value.proposalId);
+  if (!focused.ok) return assert.fail(focused.error);
+  assert.equal((focused.value.proposal as { proposalId: string }).proposalId, posted.value.proposalId);
+  assert.equal("evidence" in focused.value, false);
   const stallBefore = loadSec(root).snapshot.loop?.stallRounds;
   const settle = advanceRuns(root);
   assert.equal(settle.sent, undefined);
@@ -96,6 +126,7 @@ test("delegated task waits without spending plateau; child proposal remains unac
   bus.state = "completed";
   await bridge.reconcileAll(root, "parent-session");
   assert.equal(taskFor(root, ".", task.taskId)?.state, "completed");
+  assert.equal(taskFor(root, ".", task.taskId)?.childToolCount, 4);
   assert.ok(advanceRuns(root).sent);
   assert.equal(reviewProposal(root, ".", posted.value.proposalId, "accepted", [], "No formal evidence yet").ok, false);
   const observation = recordObservation(root, { text: "handler reads input[0]", location: { file: "service.c", line: 1 } });
@@ -110,6 +141,7 @@ test("delegated task waits without spending plateau; child proposal remains unac
   const report = writeSecReport(root, snapshot, snapshot.loop, { runDir: "." });
   if (!report.ok) return assert.fail(report.errors.join("; "));
   assert.match(fs.readFileSync(report.value, "utf8"), new RegExp(posted.value.proposalId));
+  assert.match(fs.readFileSync(report.value, "utf8"), /first proposal \d+s/);
   const logBytes = fs.statSync(path.join(root, ".pi-loopsec", "tree.jsonl")).size;
   await bridge.reconcileAll(root, "parent-session");
   assert.equal(fs.statSync(path.join(root, ".pi-loopsec", "tree.jsonl")).size, logBytes);
@@ -130,6 +162,10 @@ test("model mismatch blocks acceptance and changed target makes a proposal stale
   bus.model = "other/model";
   await bridge.reconcileAll(root, "parent-session");
   assert.equal(taskFor(root, ".", task.taskId)?.state, "blocked");
+  const located = recordObservation(root, { text: "Main checked the synthetic source", location: { file: "service.c", line: 1 } });
+  if (!located.ok) return assert.fail(located.errors.join("; "));
+  assert.equal(reviewProposal(root, ".", posted.value.proposalId, "accepted", [located.value.id],
+    "The child model did not match the allowed model").ok, false);
   const outbox = taskOutboxPath(root, ".", task.taskId)!;
   fs.appendFileSync(outbox, '{"partial":');
   assert.equal(readTaskProposals(root, ".", task.taskId).damaged, 1);
@@ -219,6 +255,12 @@ test("child-only board tools let B read A's unaccepted proposal without loading 
   const read = await registered.get("sec_board_read")!.execute("read", {});
   assert.match(read.content[0].text, new RegExp(posted.value.proposalId));
   assert.match(read.content[0].text, /"review":null/);
+  assert.equal(Object.hasOwn((registered.get("sec_board_post") as any).parameters.properties, "experimentOutcome"), false);
+  const checkpoint = await registered.get("sec_board_post")!.execute("post", {
+    claim: "The external caller is still unknown", claimScope: "external-entry", verdict: "unresolved", phase: "checkpoint",
+    summary: "One source line is known, but no request entry is located", locations: [{ file: "service.c", line: 1, claim: "local function" }],
+    missing: ["external caller"], nextQuestions: ["inspect wrapper"] });
+  assert.match(checkpoint.content[0].text, /Progress is saved/);
   delete process.env.PI_SUBAGENT_EXTENSION_BINDINGS;
   const invalid = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
   boardChild({ registerTool(tool: any) { invalid.set(tool.name, tool); }, on() {},
@@ -236,11 +278,38 @@ test("a stop RPC acknowledgement does not pretend that the child has terminated"
   if (!created.ok) return assert.fail(created.error);
   await bridge.spawn(root, "parent-session", created.value);
   await bridge.stopRunTasks(root, "parent-session", ".");
+  assert.deepEqual(bus.stops, ["child-1"]);
   assert.equal(taskFor(root, ".", created.value.taskId)?.state, "running");
   assert.match(taskFor(root, ".", created.value.taskId)?.note ?? "", /stop requested/);
   bus.state = "stopped";
   await bridge.reconcileAll(root, "parent-session");
   assert.equal(taskFor(root, ".", created.value.taskId)?.state, "stopped");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.terminalProof, "unknown");
+  assert.match(taskFor(root, ".", created.value.taskId)?.note ?? "", /not independently verified/);
+  bus.proofState = "observed";
+  await bridge.reconcileAll(root, "parent-session");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.terminalProof, "observed");
+});
+
+test("a queued stop request retries with the exact id once the async run becomes live", async () => {
+  const { root, goalId } = fixture();
+  const bus = new MockBus();
+  bus.failNextStop = true;
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const created = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Inspect the synthetic handler for a caller", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  await bridge.spawn(root, "parent-session", created.value);
+  await bridge.stopRunTasks(root, "parent-session", ".");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.stopAttemptCount, 1);
+  assert.equal(taskFor(root, ".", created.value.taskId)?.stopAcknowledgedAt, undefined);
+  await bridge.reconcileAll(root, "parent-session");
+  assert.deepEqual(bus.stops, ["child-1", "child-1"]);
+  assert.ok(taskFor(root, ".", created.value.taskId)?.stopAcknowledgedAt);
+  bus.state = "completed";
+  await bridge.reconcileAll(root, "parent-session");
+  await bridge.stopRunTasks(root, "parent-session", ".");
+  assert.equal(bus.stops.length, 2);
 });
 
 test("Pi sec_delegate and sec_tasks tool surface binds a task to the active run", async () => {
@@ -250,6 +319,11 @@ test("Pi sec_delegate and sec_tasks tool surface binds a task to the active run"
   const registered = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
   registerSecTools({ registerTool(tool: any) { registered.set(tool.name, tool); } } as never, bridge);
   const ctx = { cwd: root, sessionManager: { getSessionId: () => "parent-session" } };
+  const suggested = await registered.get("sec_delegate_suggest")!.execute("suggest", {}, undefined, undefined, ctx);
+  const taskCard = JSON.parse(suggested.content[0].text) as { goalId: string; suggestions: Array<{ role: string; targetFiles: string[]; evidenceIds: string[]; threadId?: string }> };
+  assert.equal(taskCard.goalId, goalId);
+  assert.ok(taskCard.suggestions.some((item) => item.role === "source-flow" && item.targetFiles.includes("service.c") &&
+    item.evidenceIds.length === 0 && item.threadId === undefined));
   const delegate = await registered.get("sec_delegate")!.execute("delegate", { role: "source-flow", goalId,
     question: "Locate the caller of the synthetic handler", targetFiles: ["service.c"] }, undefined, undefined, ctx);
   assert.match(delegate.content[0].text, /D-0001.*running/);
@@ -319,4 +393,165 @@ test("provider failure is recorded with a diagnostic and never retries the child
   assert.match(task?.note ?? "", /model_not_found/);
   await bridge.reconcileAll(root, "parent-session");
   assert.equal(bus.spawns, 1);
+});
+
+test("blackboard normalizes project-local absolute coordinates and separates generated artifacts", () => {
+  const { root, goalId } = fixture();
+  const outputDir = path.join(root, "poc-output");
+  fs.mkdirSync(outputDir);
+  fs.writeFileSync(path.join(outputDir, "run.log"), "fixture output\n");
+  const created = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Check the synthetic source coordinate", evidenceIds: [], targetFiles: [path.join(root, "service.c")],
+    constraints: [], outputDir });
+  if (!created.ok) return assert.fail(created.error);
+  assert.deepEqual(created.value.targetRef.files.map((item) => item.file), ["service.c"]);
+  assert.equal(updateTask(root, ".", created.value.taskId, { state: "running" }).ok, true);
+  const location = { file: path.join(root, "service.c"), line: 1, claim: "handler reads its parameter" };
+  const input = { verdict: "unresolved" as const, summary: "External caller is still unknown", locations: [location],
+    evidenceIds: [], missing: ["external caller"], nextQuestions: [], artifactPaths: ["run.log"] };
+  const posted = postTaskProposal(root, ".", created.value.taskId, "source-flow", input);
+  if (!posted.ok) return assert.fail(posted.error);
+  assert.equal(posted.value.locations[0]?.file, "service.c");
+  assert.deepEqual(posted.value.artifactPaths, [path.join(outputDir, "run.log")]);
+  const derived = postTaskProposal(root, ".", created.value.taskId, "source-flow",
+    { ...input, locations: [{ file: path.join(outputDir, "run.log"), line: 1, claim: "generated log" }], artifactPaths: [] });
+  assert.equal(derived.ok, false);
+  if (!derived.ok) assert.match(derived.error, /locations\[0\].*artifactPaths/);
+  const changedHash = postTaskProposal(root, ".", created.value.taskId, "source-flow",
+    { ...input, locations: [{ ...location, sha256: "0".repeat(64) }] });
+  assert.equal(changedHash.ok, false);
+  if (!changedHash.ok) assert.match(changedHash.error, /locations\[0\]\.sha256/);
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-outside-")), "outside.c");
+  fs.writeFileSync(outside, "int outside;\n");
+  fs.symlinkSync(outside, path.join(root, "outside-link.c"));
+  const escaped = postTaskProposal(root, ".", created.value.taskId, "source-flow",
+    { ...input, locations: [{ file: path.join(root, "outside-link.c"), line: 1, claim: "escape" }] });
+  assert.equal(escaped.ok, false);
+  if (!escaped.ok) assert.match(escaped.error, /locations\[0\]\.file.*escapes/);
+});
+
+test("main can accept a failed exp-builder's intact proposal only with fresh execution evidence", async () => {
+  const { root, goalId } = fixture();
+  const finding = recordFinding(root, { title: "Synthetic candidate only", category: "test-only", file: "service.c", line: 1,
+    evidence: "This fixture is not a remote vulnerability." });
+  if (!finding.ok) return assert.fail(finding.errors.join("; "));
+  const outputDir = path.join(root, "poc-output");
+  fs.mkdirSync(outputDir);
+  const script = path.join(outputDir, "test.sh");
+  fs.writeFileSync(script, "#!/bin/sh\nprintf 'fixture-output\\n'\n");
+  const created = createAuditTask(root, ".", "parent-session", { role: "exp-builder", goalId,
+    question: "Check a harmless local fixture output", evidenceIds: [finding.value.id], targetFiles: ["service.c"],
+    constraints: ["local fixture only"], testTarget: path.join(root, "service.c"), outputDir });
+  if (!created.ok) return assert.fail(created.error);
+  assert.equal(updateTask(root, ".", created.value.taskId, { state: "running" }).ok, true);
+  const posted = postTaskProposal(root, ".", created.value.taskId, "exp-builder", { verdict: "unresolved",
+    experimentOutcome: "reproduced", summary: "Only harmless local output was observed",
+    locations: [{ file: "service.c", line: 1, claim: "fixture source" }], evidenceIds: [finding.value.id],
+    missing: ["remote entry and execution effect"], nextQuestions: [], artifactPaths: [script] });
+  if (!posted.ok) return assert.fail(posted.error);
+  assert.equal(posted.value.artifactFingerprints?.length, 1);
+  assert.equal(updateTask(root, ".", created.value.taskId, { state: "failed", note: "child timed out after posting" }).ok, true);
+  const reviewBrief = renderResearchBrief(loadSec(root).snapshot, "Find pre-auth RCE", 3, { projectRoot: root });
+  assert.match(reviewBrief, /1 条提议待主审阅/);
+  assert.match(reviewBrief, new RegExp(posted.value.proposalId));
+  const observed = recordObservation(root, { text: "Main reread the fixture source", location: { file: "service.c", line: 1 } });
+  if (!observed.ok) return assert.fail(observed.errors.join("; "));
+  const withoutExecution = reviewProposal(root, ".", posted.value.proposalId, "accepted", [observed.value.id],
+    "Main reviewed the partial task and local artifact");
+  assert.equal(withoutExecution.ok, false);
+  if (!withoutExecution.ok) assert.match(withoutExecution.error, /main-recorded E-id/);
+  const run = await runExecution(root, { program: "/bin/echo", args: ["fixture-output"], purpose: "test",
+    inputFiles: ["service.c"] });
+  if (!run.ok) return assert.fail(run.error);
+  const accepted = reviewProposal(root, ".", posted.value.proposalId, "accepted", [observed.value.id, run.value.id],
+    "Main independently observed only the local output; the child task had timed out");
+  if (!accepted.ok) return assert.fail(accepted.error);
+  assert.equal(accepted.value.partialTask, true);
+  assert.equal(accepted.value.taskStateAtReview, "failed");
+  const snapshot = loadSec(root).snapshot;
+  assert.equal(goalStates(snapshot, snapshot.loop!.goals!, root)[0]?.met, false);
+  const report = writeSecReport(root, snapshot, snapshot.loop, { runDir: "." });
+  if (!report.ok) return assert.fail(report.errors.join("; "));
+  assert.match(fs.readFileSync(report.value, "utf8"), /partial task failed/);
+  fs.appendFileSync(script, "# altered\n");
+  const stale = reviewProposal(root, ".", posted.value.proposalId, "accepted", [observed.value.id, run.value.id],
+    "Review after generated script changed");
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.match(stale.error, /artifact changed/);
+});
+
+test("only exp-builder may assert an experiment outcome and every new verdict names its claim scope", () => {
+  const { root, goalId } = fixture();
+  const created = createAuditTask(root, ".", "parent-session", { role: "chain", goalId,
+    question: "Check the internal synthetic call edge", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  assert.equal(updateTask(root, ".", created.value.taskId, { state: "running" }).ok, true);
+  const input = { claim: "handler passes its argument to sink", claimScope: "internal-flow" as const,
+    verdict: "supported" as const, summary: "This is only an internal source call",
+    locations: [{ file: "service.c", line: 1, claim: "handler body" }], evidenceIds: [],
+    missing: ["external entry"], nextQuestions: [], artifactPaths: [] };
+  const roleViolation = rawPostTaskProposal(root, ".", created.value.taskId, "chain",
+    { ...input, experimentOutcome: "reproduced", experimentClaim: "local output" });
+  assert.equal(roleViolation.ok, false);
+  if (!roleViolation.ok) assert.match(roleViolation.error, /reserved for exp-builder/);
+  const premature = rawPostTaskProposal(root, ".", created.value.taskId, "chain", { ...input, phase: "checkpoint" });
+  assert.equal(premature.ok, false);
+  if (!premature.ok) assert.match(premature.error, /checkpoint proposals must remain unresolved/);
+  const checkpoint = rawPostTaskProposal(root, ".", created.value.taskId, "chain",
+    { ...input, phase: "checkpoint", verdict: "unresolved" });
+  if (!checkpoint.ok) return assert.fail(checkpoint.error);
+  assert.equal(checkpoint.value.phase, "checkpoint");
+  const posted = rawPostTaskProposal(root, ".", created.value.taskId, "chain", input);
+  if (!posted.ok) return assert.fail(posted.error);
+  const repeated = rawPostTaskProposal(root, ".", created.value.taskId, "chain", input);
+  if (!repeated.ok) return assert.fail(repeated.error);
+  assert.equal(repeated.value.proposalId, posted.value.proposalId);
+  assert.equal(posted.value.claimScope, "internal-flow");
+  assert.equal(posted.value.claim, input.claim);
+  const legacy = { ...posted.value, proposalId: "P-00000000-0000-4000-8000-000000000000",
+    claim: undefined, claimScope: undefined };
+  fs.appendFileSync(taskOutboxPath(root, ".", created.value.taskId)!, JSON.stringify(legacy) + "\n");
+  assert.equal(readTaskProposals(root, ".", created.value.taskId).proposals.length, 3);
+  const board = boardSummary(root, ".");
+  if (!board.ok) return assert.fail(board.error);
+  const old = (board.value.proposals as Array<{ proposalId: string; claimScope: string }>)
+    .find((item) => item.proposalId === legacy.proposalId);
+  assert.equal(old?.claimScope, "legacy-unspecified");
+});
+
+test("sec_delegate explains stale thread and unbound bash-style E-id references without weakening the evidence gate", async () => {
+  const { root, goalId } = fixture();
+  const input = { role: "source-flow" as const, goalId, question: "Locate the synthetic handler entry", targetFiles: ["service.c"],
+    evidenceIds: [] as string[], constraints: [] as string[] };
+  const thread = createAuditTask(root, ".", "parent-session", { ...input, threadId: "T-0001" });
+  assert.equal(thread.ok, false);
+  if (!thread.ok) assert.match(thread.error, /Omit threadId/);
+  const execution = await runExecution(root, { program: "/bin/echo", args: ["candidate"], purpose: "inspect" });
+  if (!execution.ok) return assert.fail(execution.error);
+  const evidence = createAuditTask(root, ".", "parent-session", { ...input, evidenceIds: [execution.value.id] });
+  assert.equal(evidence.ok, false);
+  if (!evidence.ok) {
+    assert.match(evidence.error, /inputFiles/);
+    assert.match(evidence.error, /omit evidenceIds/);
+  }
+  const independent = createAuditTask(root, ".", "parent-session", input);
+  assert.equal(independent.ok, true);
+});
+
+test("an active pursue round may delegate an independent gate check and names pending proposals", () => {
+  const { root, goalId } = fixture();
+  const finding = recordFinding(root, { title: "Synthetic source lead with a missing entry", category: "rce",
+    impact: "rce-arbitrary", severity: "high", file: "service.c", line: 1,
+    evidence: "The fixture has a local handler only", blockers: ["external request entry missing"] });
+  if (!finding.ok) return assert.fail(finding.errors.join("; "));
+  const next = advanceRuns(root);
+  assert.equal(next.sent?.round, 3);
+  const snapshot = loadSec(root).snapshot;
+  assert.equal(snapshot.roundRecords.at(-1)?.kind, "pursue");
+  const task = createAuditTask(root, ".", "parent-session", { role: "skeptic", goalId,
+    question: "Independently challenge the missing external entry", evidenceIds: [finding.value.id],
+    targetFiles: ["service.c"], constraints: [] });
+  if (!task.ok) return assert.fail(task.error);
+  assert.match(renderSecPursuitBrief(loadSec(root).snapshot, "Find pre-auth RCE", 3, finding.value,
+    { projectRoot: root }), /sec_delegate_suggest/);
 });

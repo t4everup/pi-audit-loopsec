@@ -10,9 +10,10 @@ import { readBinaryVerifications } from "./binaryPathVerifier.js";
 import { artifactHashMatches } from "./targetManifest.js";
 import { sourceFileFingerprint } from "./sourceInventory.js";
 import { loadSettings } from "./settings.js";
-import type { AuditAgentRole, AuditProposal, AuditProposalReview, AuditTask, AuditTaskState, TreeSnapshot } from "./types.js";
+import type { AuditAgentRole, AuditClaimScope, AuditProposal, AuditProposalReview, AuditTask, AuditTaskState, TreeSnapshot } from "./types.js";
 
 export const AUDIT_ROLES: readonly AuditAgentRole[] = ["source-flow", "reverse", "chain", "skeptic", "exp-builder"];
+export const AUDIT_CLAIM_SCOPES: readonly AuditClaimScope[] = ["internal-flow", "external-entry", "auth-boundary", "local-effect", "remote-effect", "other"];
 const ACTIVE_STATES: readonly AuditTaskState[] = ["queued", "launch_unknown", "running"];
 const MAX_PROPOSAL_BYTES = 32_768;
 const MAX_OUTBOX_BYTES = 2_000_000;
@@ -49,16 +50,31 @@ function safeRunDirectory(projectRoot: string, runDir: string): string | undefin
   } catch { return undefined; }
 }
 
-function currentFileHash(projectRoot: string, file: string): string | undefined {
+function projectFileStamp(projectRoot: string, file: string): BoardResult<{ file: string; absolute: string; sha256: string }> {
   try {
-    if (path.isAbsolute(file) || file.split(/[\\/]/).includes("..")) return undefined;
+    if (typeof file !== "string" || !file.trim() || file.split(/[\\/]/).includes("..")) {
+      return { ok: false, error: "path is empty or contains a parent traversal" };
+    }
     const root = fs.realpathSync(projectRoot);
     const absolute = fs.realpathSync(path.resolve(root, file));
-    if (!within(root, absolute)) return undefined;
+    if (!within(root, absolute)) return { ok: false, error: "resolved path escapes the target project" };
+    const relative = path.relative(root, absolute).split(path.sep).join("/");
+    if (!relative || [".pi-loopsec", ".pi-hypothesis", ".git"].includes(relative.split("/")[0]!)) {
+      return { ok: false, error: "audit state and repository metadata are not original target files" };
+    }
     const stat = fs.statSync(absolute);
-    if (!stat.isFile() || stat.size > 50_000_000) return undefined;
-    return createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
-  } catch { return undefined; }
+    if (!stat.isFile() || stat.size > 50_000_000) return { ok: false, error: "file is not a regular file or exceeds 50 MB" };
+    return { ok: true, value: { file: relative, absolute,
+      sha256: createHash("sha256").update(fs.readFileSync(absolute)).digest("hex") } };
+  } catch { return { ok: false, error: "file does not exist or is unreadable" }; }
+}
+
+function fingerprintMatches(file: string, sha256: string): boolean {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() && stat.size <= 50_000_000 &&
+      createHash("sha256").update(fs.readFileSync(file)).digest("hex") === sha256;
+  } catch { return false; }
 }
 
 function evidenceExists(projectRoot: string, runDir: string, snapshot: TreeSnapshot, id: string): boolean {
@@ -76,6 +92,19 @@ function evidenceExists(projectRoot: string, runDir: string, snapshot: TreeSnaps
   if (/^B-\d+$/.test(id)) return readBinaryVerifications(projectRoot, runDir).some((item) => item.id === id &&
     artifactHashMatches(projectRoot, item.claim.file, item.claim.sha256));
   return false;
+}
+
+function evidenceProblem(projectRoot: string, runDir: string, snapshot: TreeSnapshot, id: string): string {
+  if (/^E-\d+$/.test(id)) {
+    const execution = readExecutions(projectRoot, runDir).find((item) => item.id === id);
+    if (!execution) return `${id} is not in this run`;
+    if (execution.inputHashes.length === 0) return `${id} has no original target file hash; rerun sec_exec with inputFiles or omit this evidenceId`;
+    return `${id} has no input hash that still matches a current project file`;
+  }
+  if (/^B-\d+$/.test(id)) return `${id} is missing or its original binary hash changed`;
+  if (snapshot.observations.some((item) => item.id === id) || snapshot.findings.some((item) => item.id === id) ||
+      snapshot.surfaces.some((item) => item.id === id)) return `${id} has no current located source or artifact`;
+  return `${id} is not a known O/F/S/E/B record in this run`;
 }
 
 function evidenceFiles(projectRoot: string, runDir: string, snapshot: TreeSnapshot, id: string): string[] {
@@ -120,7 +149,8 @@ export function recordTask(projectRoot: string, runDir: string, task: AuditTask)
 }
 
 export function updateTask(projectRoot: string, runDir: string, taskId: string,
-  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "asyncDir" | "requestedModel" | "actualModel" | "childTokens" | "childCostUsd" | "note">>): BoardResult<AuditTask> {
+  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "asyncDir" | "requestedModel" | "actualModel" | "childTokens" | "childCostUsd" | "childToolCount" | "childTurnCount" |
+    "stopRequestedAt" | "stopAcknowledgedAt" | "stopAttemptCount" | "terminalProof" | "note">>): BoardResult<AuditTask> {
   const prior = taskFor(projectRoot, runDir, taskId);
   if (!prior || !safeRunDirectory(projectRoot, runDir)) return { ok: false, error: "task not found in the specified run" };
   if (patch.state && ["completed", "failed", "stale", "stopped"].includes(prior.state) &&
@@ -145,8 +175,8 @@ export function createAuditTask(projectRoot: string, runDir: string, ownerSessio
   const claim = readTurnClaim(projectRoot);
   if (!snapshot || !loop || loop.status !== "running" || !Array.isArray(loop.goals) ||
       claim?.dir !== runDir || loop.awaitingRound !== loop.round ||
-      !snapshot.roundRecords.some((record) => record.round === loop.round && record.kind === "research")) {
-    return { ok: false, error: "sec_delegate requires this run's active /goalsec research round" };
+      !snapshot.roundRecords.some((record) => record.round === loop.round && record.kind !== "goal")) {
+    return { ok: false, error: "sec_delegate requires this run's active /goalsec work round after goal declaration" };
   }
   if (loadSettings(projectRoot, runDir).settings.subagentMode !== "on") {
     return { ok: false, error: "sec_delegate is off; set /goalsec config subagentMode=on" };
@@ -155,7 +185,8 @@ export function createAuditTask(projectRoot: string, runDir: string, ownerSessio
     return { ok: false, error: "unknown role or goal in this run" };
   }
   if (input.threadId && !loop.research?.threads?.some((thread) => thread.id === input.threadId)) {
-    return { ok: false, error: "threadId is not in this run's research memory" };
+    const available = loop.research?.threads?.map((thread) => thread.id) ?? [];
+    return { ok: false, error: `threadId ${input.threadId} is not in this run's research memory; ${available.length ? `available: ${available.join(", ")}` : "there are no recorded threads"}. Omit threadId for an independent question.` };
   }
   const question = input.question?.trim() ?? "";
   if (question.length < 12 || question.length > 2_000 || !ownerSessionId ||
@@ -163,11 +194,17 @@ export function createAuditTask(projectRoot: string, runDir: string, ownerSessio
       !Array.isArray(input.constraints) || input.targetFiles.length < 1 || input.targetFiles.length > 12) {
     return { ok: false, error: "provide one concrete question, target files, session and bounded evidence/constraints" };
   }
-  if (input.evidenceIds.length > 16 || input.evidenceIds.some((id) => !evidenceExists(projectRoot, runDir, snapshot, id))) {
-    return { ok: false, error: "evidenceIds must cite current, located O/F/S/E/B records in this run" };
+  if (input.evidenceIds.length > 16) return { ok: false, error: "sec_delegate accepts at most 16 evidenceIds" };
+  const invalidEvidence = input.evidenceIds.filter((id) => !evidenceExists(projectRoot, runDir, snapshot, id));
+  if (invalidEvidence.length > 0) {
+    return { ok: false, error: `Invalid evidenceIds: ${invalidEvidence.slice(0, 4).map((id) =>
+      evidenceProblem(projectRoot, runDir, snapshot, id)).join("; ")}. A task can omit evidenceIds until current located evidence exists.` };
   }
-  const files = [...new Set(input.targetFiles)].map((file) => ({ file, sha256: currentFileHash(projectRoot, file) }));
-  if (files.some((item) => !item.sha256)) return { ok: false, error: "targetFiles must be readable files inside this project, at most 50 MB each" };
+  const stampedFiles = [...new Set(input.targetFiles)].map((file) => projectFileStamp(projectRoot, file));
+  const invalidTarget = stampedFiles.find((item) => !item.ok);
+  if (invalidTarget && !invalidTarget.ok) return { ok: false, error: `targetFiles: ${invalidTarget.error}` };
+  const files = [...new Map(stampedFiles.filter((item): item is { ok: true; value: { file: string; absolute: string; sha256: string } } => item.ok)
+    .map((item) => [item.value.file, { file: item.value.file, sha256: item.value.sha256 }])).values()];
   if (input.role === "exp-builder" && (!input.evidenceIds.some((id) => /^F-/.test(id)) ||
       !input.testTarget?.trim() || !input.outputDir?.trim())) {
     return { ok: false, error: "exp-builder needs an existing F-id, a specific test target and an output directory" };
@@ -212,8 +249,12 @@ function validProposal(value: unknown, task: AuditTask): value is AuditProposal 
   const proposal = value as Partial<AuditProposal>;
   return proposal.version === 1 && /^P-[0-9a-f-]{36}$/.test(proposal.proposalId ?? "") &&
     proposal.taskId === task.taskId && proposal.role === task.role &&
+    (proposal.claim === undefined || typeof proposal.claim === "string" && proposal.claim.length > 0) &&
+    (proposal.claimScope === undefined || AUDIT_CLAIM_SCOPES.includes(proposal.claimScope)) &&
     ["supported", "refuted", "unresolved", "blocked"].includes(proposal.verdict ?? "") &&
     (proposal.experimentOutcome === undefined || ["reproduced", "not-reproduced", "untested", "blocked"].includes(proposal.experimentOutcome)) &&
+    (proposal.experimentClaim === undefined || typeof proposal.experimentClaim === "string" && proposal.experimentClaim.length > 0) &&
+    (proposal.phase === undefined || proposal.phase === "checkpoint" || proposal.phase === "final") &&
     typeof proposal.summary === "string" && proposal.summary.length > 0 &&
     Array.isArray(proposal.locations) && proposal.locations.length <= 20 &&
     proposal.locations.every((item) => item && typeof item.file === "string" &&
@@ -224,6 +265,10 @@ function validProposal(value: unknown, task: AuditTask): value is AuditProposal 
     Array.isArray(proposal.missing) && proposal.missing.every((item) => typeof item === "string") &&
     Array.isArray(proposal.nextQuestions) && proposal.nextQuestions.every((item) => typeof item === "string") &&
     Array.isArray(proposal.artifactPaths) && proposal.artifactPaths.every((item) => typeof item === "string") &&
+    (proposal.artifactFingerprints === undefined || Array.isArray(proposal.artifactFingerprints) &&
+      proposal.artifactFingerprints.length === proposal.artifactPaths.length &&
+      proposal.artifactFingerprints.every((item, index) => item?.path === proposal.artifactPaths![index] &&
+        /^[a-f0-9]{64}$/.test(item.sha256))) &&
     typeof proposal.createdAt === "string";
 }
 
@@ -273,8 +318,12 @@ export function repairTaskOutbox(projectRoot: string, runDir: string, taskId: st
 }
 
 export interface ProposalInput {
+  claim: string;
+  claimScope: AuditClaimScope;
   verdict: AuditProposal["verdict"];
   experimentOutcome?: AuditProposal["experimentOutcome"];
+  experimentClaim?: string;
+  phase?: AuditProposal["phase"];
   summary: string;
   locations: { file: string; line?: number; address?: string; sha256?: string; claim: string }[];
   evidenceIds: string[];
@@ -300,44 +349,87 @@ export function postTaskProposal(projectRoot: string, runDir: string, taskId: st
       !Array.isArray(input.artifactPaths) || input.artifactPaths.length > 20) {
     return { ok: false, error: "proposal fields or bounds are invalid" };
   }
+  if (!input.claim?.trim() || input.claim.trim().length < 8 || input.claim.length > 1_000 ||
+      !AUDIT_CLAIM_SCOPES.includes(input.claimScope)) {
+    return { ok: false, error: "claim and claimScope must name one bounded proposition; verdict applies only to that claim" };
+  }
+  if (input.phase !== undefined && input.phase !== "checkpoint" && input.phase !== "final") {
+    return { ok: false, error: "phase must be checkpoint or final" };
+  }
+  if (input.phase === "checkpoint" && input.verdict !== "unresolved" && input.verdict !== "blocked") {
+    return { ok: false, error: "checkpoint proposals must remain unresolved or blocked until the final check" };
+  }
+  if (role !== "exp-builder" && (input.experimentOutcome !== undefined || input.experimentClaim !== undefined)) {
+    return { ok: false, error: "experimentOutcome and experimentClaim are reserved for exp-builder; this role should report only claim/verdict" };
+  }
   if (role === "exp-builder" && (!input.experimentOutcome ||
+      !input.experimentClaim?.trim() || input.experimentClaim.length > 1_000 ||
       (input.experimentOutcome === "not-reproduced" && input.verdict === "refuted"))) {
-    return { ok: false, error: "exp-builder must state its test outcome; a failed PoC alone cannot refute the source finding" };
+    return { ok: false, error: "exp-builder needs experimentOutcome plus the exact experimentClaim; a failed PoC alone cannot refute the source finding" };
   }
   if (input.evidenceIds.some((id) => !evidenceExists(projectRoot, runDir, snapshot, id))) {
     return { ok: false, error: "proposal cites an unknown or stale formal evidence ID" };
   }
   const locations: AuditProposal["locations"] = [];
-  for (const item of input.locations) {
+  for (const [index, item] of input.locations.entries()) {
     if (!item.file || !item.claim?.trim() || item.claim.length > 1_000 ||
         (item.line !== undefined && (!Number.isInteger(item.line) || item.line < 1)) ||
         (item.address !== undefined && !/^0x[0-9a-f]+$/i.test(item.address))) {
-      return { ok: false, error: "proposal contains an invalid location" };
+      return { ok: false, error: `locations[${index}] needs a file, claim and valid line/address` };
     }
-    const sha256 = currentFileHash(projectRoot, item.file);
-    if (!sha256 || (item.sha256 && item.sha256 !== sha256)) return { ok: false, error: "proposal location is outside the target or its hash changed" };
+    const stamped = projectFileStamp(projectRoot, item.file);
+    if (!stamped.ok) return { ok: false, error: `locations[${index}].file: ${stamped.error}` };
+    const { file, absolute, sha256 } = stamped.value;
+    if (task.outputDir) {
+      try {
+        if (within(fs.realpathSync(task.outputDir), absolute)) {
+          return { ok: false, error: `locations[${index}].file is a generated output; cite it in artifactPaths instead` };
+        }
+      } catch { /* The output directory may not exist yet. */ }
+    }
+    if (item.sha256 && item.sha256 !== sha256) return { ok: false, error: `locations[${index}].sha256 does not match the current original file` };
     if (item.line !== undefined) {
-      try { if (item.line > fs.readFileSync(path.resolve(projectRoot, item.file), "utf8").split("\n").length) return { ok: false, error: "proposal line is outside the file" }; }
-      catch { return { ok: false, error: "proposal source line is unreadable" }; }
+      try { if (item.line > fs.readFileSync(absolute, "utf8").split("\n").length) return { ok: false, error: `locations[${index}].line is outside the file` }; }
+      catch { return { ok: false, error: `locations[${index}].line could not be checked` }; }
     }
-    locations.push({ ...item, sha256 });
+    locations.push({ file, ...(item.line !== undefined ? { line: item.line } : {}),
+      ...(item.address ? { address: item.address } : {}), sha256, claim: item.claim.trim() });
   }
   const outputRoot = task.outputDir ? path.resolve(task.outputDir) : undefined;
-  for (const file of input.artifactPaths) {
+  const artifactPaths: string[] = [];
+  const artifactFingerprints: { path: string; sha256: string }[] = [];
+  for (const [index, file] of input.artifactPaths.entries()) {
     try {
-      if (!outputRoot || !within(fs.realpathSync(outputRoot), fs.realpathSync(file)) || !fs.statSync(file).isFile()) {
-        return { ok: false, error: "proposal artifact is outside the task output directory" };
+      const absolute = fs.realpathSync(path.isAbsolute(file) ? file : path.resolve(outputRoot!, file));
+      const stat = fs.statSync(absolute);
+      if (!outputRoot || !within(fs.realpathSync(outputRoot), absolute) || !stat.isFile()) {
+        return { ok: false, error: `artifactPaths[${index}] is outside the task output directory` };
       }
-    } catch { return { ok: false, error: "proposal artifact path does not exist" }; }
+      if (stat.size > 50_000_000) return { ok: false, error: `artifactPaths[${index}] exceeds the 50 MB fingerprint limit` };
+      artifactPaths.push(absolute);
+      artifactFingerprints.push({ path: absolute, sha256: createHash("sha256").update(fs.readFileSync(absolute)).digest("hex") });
+    } catch { return { ok: false, error: `artifactPaths[${index}] does not exist or is unreadable` }; }
   }
   const proposal: AuditProposal = { version: 1, proposalId: `P-${randomUUID()}`, taskId, role,
-    verdict: input.verdict, ...(input.experimentOutcome ? { experimentOutcome: input.experimentOutcome } : {}),
+    claim: input.claim.trim(), claimScope: input.claimScope, phase: input.phase ?? "final",
+    verdict: input.verdict, ...(input.experimentOutcome ? { experimentOutcome: input.experimentOutcome,
+      experimentClaim: input.experimentClaim!.trim() } : {}),
     summary: input.summary.trim(), locations,
     evidenceIds: [...new Set(input.evidenceIds)], missing: input.missing.slice(0, 12),
-    nextQuestions: input.nextQuestions.slice(0, 12), artifactPaths: input.artifactPaths, createdAt: nowIso() };
+    nextQuestions: input.nextQuestions.slice(0, 12), artifactPaths,
+    ...(artifactFingerprints.length > 0 ? { artifactFingerprints } : {}), createdAt: nowIso() };
   const encoded = JSON.stringify(proposal) + "\n";
   if (Buffer.byteLength(encoded) > MAX_PROPOSAL_BYTES) return { ok: false, error: "proposal exceeds 32 KiB" };
   const existing = readTaskProposals(projectRoot, runDir, taskId);
+  const duplicate = existing.proposals.find((item) => item.claim === proposal.claim && item.claimScope === proposal.claimScope &&
+    item.verdict === proposal.verdict && item.phase === proposal.phase && item.summary === proposal.summary &&
+    item.experimentOutcome === proposal.experimentOutcome && item.experimentClaim === proposal.experimentClaim &&
+    JSON.stringify(item.locations) === JSON.stringify(proposal.locations) &&
+    JSON.stringify(item.evidenceIds) === JSON.stringify(proposal.evidenceIds) &&
+    JSON.stringify(item.missing) === JSON.stringify(proposal.missing) &&
+    JSON.stringify(item.nextQuestions) === JSON.stringify(proposal.nextQuestions) &&
+    JSON.stringify(item.artifactPaths) === JSON.stringify(proposal.artifactPaths));
+  if (duplicate) return { ok: true, value: duplicate };
   if (existing.proposals.length >= MAX_PROPOSALS) return { ok: false, error: "task proposal limit reached" };
   try {
     fs.mkdirSync(path.dirname(outbox), { recursive: true });
@@ -367,9 +459,24 @@ export function reviewProposal(projectRoot: string, runDir: string, proposalId: 
     try { return !task.outputDir || !within(fs.realpathSync(task.outputDir), fs.realpathSync(file)); }
     catch { return true; }
   })) return { ok: false, error: "proposal artifact path is missing or outside the task output directory" };
-  if (decision === "accepted" && (task.state !== "completed" || formalEvidenceIds.length < 1 ||
+  if (proposal.artifactFingerprints?.some((item) => !fingerprintMatches(item.path, item.sha256))) {
+    return { ok: false, error: "generated proposal artifact changed since the child posted it" };
+  }
+  const partialTask = task.state !== "completed";
+  if (decision === "accepted" && (!["completed", "failed", "blocked", "stopped"].includes(task.state) ||
+      task.note?.startsWith("model mismatch") || formalEvidenceIds.length < 1 ||
       formalEvidenceIds.some((id) => !evidenceExists(projectRoot, runDir, snapshot, id)))) {
-    return { ok: false, error: "accept requires a completed task and matching formal O/F/S/E/B evidence in this run" };
+    return { ok: false, error: "accept requires a terminal non-stale task and matching formal O/F/S/E/B evidence in this run" };
+  }
+  if (decision === "accepted" && partialTask && task.role === "exp-builder" &&
+      !formalEvidenceIds.some((id) => {
+        if (!/^E-\d+$/.test(id)) return false;
+        const execution = readExecutions(projectRoot, runDir).find((item) => item.id === id);
+        return Boolean(execution && execution.output.trim() && !execution.outputTruncated && execution.programSha256 &&
+          execution.inputHashes.some((input) => task.targetRef.files.some((target) =>
+            target.file === input.file && target.sha256 === input.sha256 && artifactHashMatches(projectRoot, input.file, input.sha256))));
+      })) {
+    return { ok: false, error: "a partial exp-builder proposal needs a main-recorded E-id with complete output and a current original target hash" };
   }
   const relevantFiles = new Set([...task.targetRef.files.map((item) => item.file), ...proposal.locations.map((item) => item.file)]);
   if (decision === "accepted" && formalEvidenceIds.some((id) =>
@@ -385,7 +492,9 @@ export function reviewProposal(projectRoot: string, runDir: string, proposalId: 
   }
   const at = nowIso();
   const review: AuditProposalReview = { version: 1, proposalId, taskId: proposal.taskId, decision,
-    formalEvidenceIds: [...new Set(formalEvidenceIds)], reason: reason.trim(), at };
+    formalEvidenceIds: [...new Set(formalEvidenceIds)],
+    ...(decision === "accepted" ? { taskStateAtReview: task.state, partialTask } : {}),
+    reason: reason.trim(), at };
   return appendSecEventIn(projectRoot, runDir, { type: "audit_proposal_reviewed", at, review })
     ? { ok: true, value: review } : { ok: false, error: "review event could not be written" };
 }
@@ -412,6 +521,20 @@ export function boardSummary(projectRoot: string, runDir: string, focusTaskId?: 
     catch { return sum; }
   }, 0);
   const revision = `${treeBytes}:${outboxBytes}`;
+  if (focusProposalId) {
+    const proposal = proposals.find((item) => item.proposalId === focusProposalId)!;
+    const task = tasksInRun.find((item) => item.taskId === proposal.taskId)!;
+    const stale = !taskTargetFresh(projectRoot, task) ||
+      proposal.locations.some((item) => !artifactHashMatches(projectRoot, item.file, item.sha256)) ||
+      Boolean(proposal.artifactFingerprints?.some((item) => !fingerprintMatches(item.path, item.sha256)));
+    return { ok: true, value: { version: 1, runDir, revision,
+      task: { taskId: task.taskId, role: task.role, state: task.state, targetRef: task.targetRef,
+        actualModel: task.actualModel, note: task.note },
+      proposal: { ...proposal, claim: proposal.claim ?? proposal.summary.slice(0, 200),
+        claimScope: proposal.claimScope ?? "legacy-unspecified", stale,
+        review: reviewed.get(proposal.proposalId) ?? null },
+      note: "This is a child proposal. Re-read the original locations and link current formal evidence before accept/reject; task completion and goal satisfaction are separate." } };
+  }
   return { ok: true, value: { version: 1, runDir, revision, objective: loop.objective,
     outboxDamaged: outboxes.reduce((sum, item) => sum + item.damaged, 0),
     goals: loop.goals.map((goal) => ({ id: goal.id, text: goal.text, impact: goal.impact, state: goal.state })),
@@ -424,12 +547,16 @@ export function boardSummary(projectRoot: string, runDir: string, focusTaskId?: 
     tasks: tasks.map((item) => ({ ...item, requestId: undefined })),
     proposals: (focusProposalId ? proposals.filter((item) => item.proposalId === focusProposalId) : proposals.slice(-40))
       .map((item) => ({ ...(focusProposalId ? item : { proposalId: item.proposalId, taskId: item.taskId,
-        role: item.role, verdict: item.verdict, experimentOutcome: item.experimentOutcome,
+        role: item.role, claim: item.claim ?? item.summary.slice(0, 200), claimScope: item.claimScope ?? "legacy-unspecified",
+        verdict: item.verdict, phase: item.phase ?? "legacy-final", experimentOutcome: item.experimentOutcome,
+        experimentClaim: item.experimentClaim,
         summary: item.summary.slice(0, 300),
         locations: item.locations.slice(0, 3), evidenceIds: item.evidenceIds,
         missing: item.missing.slice(0, 3), nextQuestions: item.nextQuestions.slice(0, 3),
         createdAt: item.createdAt }),
+        claim: item.claim ?? item.summary.slice(0, 200), claimScope: item.claimScope ?? "legacy-unspecified",
         stale: !taskTargetFresh(projectRoot, tasksInRun.find((task) => task.taskId === item.taskId)!) ||
-          item.locations.some((loc) => !artifactHashMatches(projectRoot, loc.file, loc.sha256)),
+          item.locations.some((loc) => !artifactHashMatches(projectRoot, loc.file, loc.sha256)) ||
+          Boolean(item.artifactFingerprints?.some((stamp) => !fingerprintMatches(stamp.path, stamp.sha256))),
         review: reviewed.get(item.proposalId) ?? null })) } };
 }

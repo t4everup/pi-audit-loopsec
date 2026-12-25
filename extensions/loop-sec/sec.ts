@@ -68,7 +68,7 @@ import { mergeSourceScans } from "./sourceScan.js";
 import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
 import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
 import { binaryProofContainsAddress, readBinaryVerifications, type BinaryPathVerification } from "./binaryPathVerifier.js";
-import { boardSummary, tasksWaiting } from "./board.js";
+import { boardSummary, readTaskProposals, tasksWaiting } from "./board.js";
 import {
   allowDestructiveProbesOf,
   coverageEveryRoundsOf,
@@ -6059,6 +6059,17 @@ export function renderContinueBrief(
  * capabilities it has, and one question: what is the most valuable thing to find out next. A pipeline would
  * answer that question for it, and a pipeline is what this round exists to replace.
  */
+function unreviewedProposalHints(snapshot: TreeSnapshot, projectRoot: string):
+  { taskId: string; proposalId: string; claimScope: string; claim: string; taskState: string }[] {
+  const runDir = readActiveRun(projectRoot)?.dir ?? ".";
+  const reviewed = new Set(snapshot.proposalReviews.filter((item) => item.decision !== "reopened").map((item) => item.proposalId));
+  return snapshot.auditTasks.flatMap((task) => readTaskProposals(projectRoot, runDir, task.taskId).proposals
+    .filter((proposal) => !reviewed.has(proposal.proposalId))
+    .map((proposal) => ({ taskId: task.taskId, proposalId: proposal.proposalId,
+      claimScope: proposal.claimScope ?? "legacy-unspecified", claim: proposal.claim ?? proposal.summary,
+      taskState: task.state })));
+}
+
 export function renderResearchBrief(
   snapshot: TreeSnapshot,
   objective: string,
@@ -6112,11 +6123,16 @@ export function renderResearchBrief(
   }
   if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") {
     const pending = tasksWaiting(snapshot);
-    const unreviewed = snapshot.auditTasks.filter((task) => task.state === "completed");
-    lines.push(`子任务：${pending.length} 个在途，${unreviewed.length} 个已完成待主审阅。用 sec_tasks 读取提议；独立问题可用 sec_delegate 按需交给五角色，正式证据仍由本轮核对。`);
+    const unreviewedProposals = unreviewedProposalHints(snapshot, opts.projectRoot);
+    lines.push(`子任务：${pending.length} 个在途，${unreviewedProposals.length} 条提议待主审阅（含超时任务留下的完整提议）。用 sec_tasks 读取 P-id；独立问题可用 sec_delegate 按需交给五角色，正式证据仍由本轮核对。`);
+    for (const proposal of unreviewedProposals.slice(0, 3)) {
+      lines.push(`- 待审 ${proposal.proposalId} / ${proposal.taskId}（子任务 ${proposal.taskState}，${proposal.claimScope}）：${clip(proposal.claim, 130)}。先用 sec_tasks action=show taskId=${proposal.taskId} proposalId=${proposal.proposalId} 看详情，再核对原件并决定 accept/reject。`);
+    }
+    if (unreviewedProposals.length > 3) lines.push(`- 另有 ${unreviewedProposals.length - 3} 条待审提议，可用 sec_tasks action=list 查看。`);
     for (const task of snapshot.auditTasks.slice(-6)) {
       lines.push(`- ${task.taskId} ${task.role} ${task.state}${task.subagentRunId ? ` · 子运行 ${task.subagentRunId}` : ""}${task.note ? ` · ${clip(task.note, 90)}` : ""}`);
     }
+    if (snapshot.auditTasks.length === 0) lines.push("如果主会话已选一条核心调查线，而入口/认证或二进制路径还有可分离的缺口，可先用 sec_delegate_suggest 取得当前 G-id 与真实原件文件的可选任务卡，再决定是否委派；不必为使用子 agent 而委派。");
   }
   if (broadAuditObjective(objective)) {
     lines.push("这个目标要求全面审计：用 `sec_scope` 查看模块和漏洞类别清单，逐项以已定位的 O/F/S/E 证据标记 assessed 或 excluded；命中一条 finding 不等于整个范围完成。");
@@ -6160,7 +6176,7 @@ export function renderResearchBrief(
 
   if (compact) {
     lines.push("工具：读源码；sec_target 识别目标；sec_skill 按问题加载方法；sec_source_scan 补扫超预算目录；sec_exec 运行并留存工具证据；sec_binary_verify 核对 ELF 直连跳；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
-    if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("专项问题可用 sec_delegate 按需委派；用 sec_tasks 查看提议并在主会话核对正式证据后采纳。委派本身不算漏洞进展。");
+    if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("独立缺口可先用 sec_delegate_suggest 取可选任务卡，再用 sec_delegate 按需委派；用 sec_tasks 查看提议并在主会话核对正式证据后采纳。委派本身不算漏洞进展。");
   } else {
     lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
     lines.push("| 能力 | 现在用它值不值 |");
@@ -6173,7 +6189,7 @@ export function renderResearchBrief(
     lines.push("| `sec_skill` | 按当前语言和问题推荐已安装的 skill，只读取当下需要的一份并记录版本。 | ");
     lines.push("| `sec_source_scan` | 根目录扫描超预算时分目录继续，保留文件指纹；旧分片源码改变后需重扫。 | ");
     lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置和逐跳证据后再记录 finding。 | ");
-    if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("| `sec_delegate` / `sec_tasks` | 有归属地委派一个证据问题、查看提议；主会话核对后关联正式 O/F/S/E/B，任务完成不等于目标达成。 | ");
+    if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("| `sec_delegate_suggest` / `sec_delegate` / `sec_tasks` | 先看可选的具体问题，再有归属地委派、审阅提议；主会话核对后关联正式 O/F/S/E/B，任务完成不等于目标达成。 | ");
     lines.push(
       `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
     );
@@ -6268,6 +6284,14 @@ export function renderSecPursuitBrief(
   lines.push("");
   lines.push(`Objective: ${objective}`);
   lines.push("");
+  if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") {
+    const pending = unreviewedProposalHints(snapshot, opts.projectRoot);
+    if (pending.length > 0) {
+      lines.push(`已有 ${pending.length} 条子任务提议尚未由主会话审阅；如果与 ${finding.id} 的门相关，先复核原件并处置，避免重复派发同一问题。`);
+      for (const proposal of pending.slice(0, 2)) lines.push(`- ${proposal.proposalId} / ${proposal.taskId} [${proposal.claimScope}] ${clip(proposal.claim, 110)}；sec_tasks action=show taskId=${proposal.taskId} proposalId=${proposal.proposalId}`);
+    }
+    lines.push("本追索轮也可用 sec_delegate_suggest / sec_delegate 按需分查独立的一跳；主会话继续亲自核对核心证据。threadId 只引用已记录线程，未定位 E-id 可省略。", "");
+  }
   if (opts.lastRound) lines.push(opts.lastRound);
   const stall = renderStall(opts.loop ?? snapshot.loop);
   if (stall) lines.push(stall);
@@ -6811,13 +6835,17 @@ export function renderSecReport(
     const costMissing = snapshot.auditTasks.filter((task) => task.childCostUsd === undefined).length;
     lines.push(`- Child model cost: $${knownChildCost.toFixed(4)}${costMissing ? ` (${costMissing} task(s) unavailable; lower bound)` : ""}. maxCostCents currently covers the parent run only.`);
     for (const task of snapshot.auditTasks) {
-      lines.push(`- ${task.taskId} · ${task.role} · ${task.state}${task.subagentRunId ? ` · run ${task.subagentRunId}` : ""}${task.actualModel ? ` · model ${task.actualModel}` : ""}${task.note ? ` · ${clip(task.note, 160)}` : ""}`);
+      const first = projectRoot && opts.runDir ? readTaskProposals(projectRoot, opts.runDir, task.taskId).proposals[0] : undefined;
+      const firstMs = first ? Math.max(0, Date.parse(first.createdAt) - Date.parse(task.createdAt)) : undefined;
+      lines.push(`- ${task.taskId} · ${task.role} · ${task.state}${task.subagentRunId ? ` · run ${task.subagentRunId}` : ""}${task.actualModel ? ` · model ${task.actualModel}` : ""}${task.childTurnCount !== undefined ? ` · ${task.childTurnCount} turns` : ""}${task.childToolCount !== undefined ? ` · ${task.childToolCount} tools` : ""}${task.childTokens !== undefined ? ` · ${task.childTokens} tokens` : ""}${firstMs !== undefined ? ` · first proposal ${Math.round(firstMs / 1_000)}s` : " · no proposal"}${task.note ? ` · ${clip(task.note, 160)}` : ""}`);
     }
     if (projectRoot && opts.runDir) {
       const board = boardSummary(projectRoot, opts.runDir);
       if (board.ok) {
-        const proposals = board.value.proposals as Array<{ proposalId: string; taskId: string; verdict: string; review?: { decision?: string } }>;
-        for (const proposal of proposals) lines.push(`  - ${proposal.proposalId} (${proposal.taskId}) ${proposal.verdict} · ${proposal.review?.decision ?? "unaccepted"}`);
+        const proposals = board.value.proposals as Array<{ proposalId: string; taskId: string; verdict: string; phase?: string;
+          claim?: string; claimScope?: string; experimentOutcome?: string; experimentClaim?: string;
+          review?: { decision?: string; partialTask?: boolean; taskStateAtReview?: string } }>;
+        for (const proposal of proposals) lines.push(`  - ${proposal.proposalId} (${proposal.taskId}) ${proposal.phase ?? "legacy-final"} child claim [${proposal.claimScope ?? "legacy-unspecified"}]: ${clip(proposal.claim ?? "scope unspecified", 160)} → ${proposal.verdict} · ${proposal.review?.decision ?? "unaccepted"}${proposal.review?.partialTask ? ` (partial task ${proposal.review.taskStateAtReview}; independently reviewed evidence only)` : ""}${proposal.experimentOutcome ? ` · child experiment ${proposal.experimentOutcome}: ${clip(proposal.experimentClaim ?? "scope unspecified", 100)} (not a main-session reproduction verdict)` : ""}`);
       }
     }
     lines.push("");

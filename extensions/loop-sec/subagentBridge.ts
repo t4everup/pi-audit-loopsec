@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { boardSummary, readTaskProposals, taskFor, taskTargetFresh, updateTask } from "./board.js";
-import { listRuns, loadSecIn } from "./store.js";
+import { listRuns, loadSecIn, nowIso } from "./store.js";
 import { loadSettings } from "./settings.js";
 import { redactSecrets } from "./redaction.js";
 import type { AuditAgentRole, AuditTask, AuditTaskState } from "./types.js";
@@ -26,6 +26,10 @@ function modelName(value: unknown): string | undefined {
 function safeStatusError(value: unknown): string | undefined {
   return typeof value === "string" && value.trim()
     ? redactSecrets(value.replace(/\s+/g, " ")).text.slice(0, 400) : undefined;
+}
+function terminalProof(value: unknown): AuditTask["terminalProof"] {
+  const state = object(value).state;
+  return state === "observed" || state === "pending" || state === "unknown" ? state : "unavailable";
 }
 function details(data: unknown): Record<string, unknown> {
   const top = object(data);
@@ -124,6 +128,7 @@ export class SubagentBridge {
     const loop = loadSecIn(projectRoot, task.runDir)?.snapshot.loop;
     const goal = loop?.goals?.find((item) => item.id === task.goalId);
     const board = boardSummary(projectRoot, task.runDir, task.taskId);
+    const timeoutSeconds = Math.round(loadSettings(projectRoot, task.runDir).settings.subagentTimeoutMs / 1_000);
     return [
       `已授权 CTF 审计任务 ${task.taskId}。只回答一个问题：${task.question}`,
       `运行 ${task.runDir}；目标 ${task.goalId}: ${goal?.text ?? loop?.objective ?? "unknown"}；候选链 ${task.threadId ?? "none"}。`,
@@ -131,6 +136,9 @@ export class SubagentBridge {
       `现有证据 ID：${task.evidenceIds.join(", ") || "none"}。具体测试目标：${task.testTarget ?? "none"}。`,
       `边界：${task.constraints.join("; ") || "只分析任务列出的已授权目标"}。输出目录：${task.outputDir ?? "none"}。`,
       `先直接调用 sec_board_read 查看本运行已确认事实；只读取本任务 targetFiles，不浏览 .pi-loopsec 原始日志。完成时直接调用 sec_board_post 发布带文件行号或二进制地址的结构化提议。`,
+      `sec_board_post.locations.file 可以是项目内原件的绝对或相对路径，黑板会归一化；PoC 脚本与日志只放 artifactPaths，不要混进 locations。若工具拒绝，按返回的具体字段修正一次。`,
+      `sec_board_post 必填 claim（一条可核对的具体命题）和 claimScope；supported/refuted 只评价该命题，不自动评价整个 G-id。只有 exp-builder 填 experimentOutcome 与 experimentClaim，后者必须写清实际测试的局部效果。`,
+      `本任务墙钟上限约 ${timeoutSeconds} 秒。逆向或 PoC 若需要多步，先在第一条关键证据后以 phase=checkpoint、verdict=unresolved 发布现状与缺失事实；再只做最关键的一步。回答完问题立即以 phase=final 发布并结束，不必为了写长报告耗尽时间。`,
       `提议不能代替主会话的正式 sec_* 证据。不要写 .pi-loopsec/tree.jsonl，也不要启动完整 loop-sec 扩展。`,
       ...(task.role === "exp-builder" ? ["PoC 的 sec_board_post 必须填写 experimentOutcome；not-reproduced/untested 不能单独证伪源码漏洞。"] : []),
       `黑板可用：${board.ok ? "yes" : "no"}。无法核验时标记 unresolved/blocked 并写明缺失事实。`,
@@ -180,7 +188,9 @@ export class SubagentBridge {
       return taskFor(projectRoot, task.runDir, task.taskId) ?? task;
     }
     if (task.ownerSessionId !== sessionId ||
-        (!["queued", "launch_unknown", "running"].includes(task.state) && !(task.state === "blocked" && task.subagentRunId))) return task;
+        (!["queued", "launch_unknown", "running"].includes(task.state) &&
+          !(task.state === "blocked" && task.subagentRunId) &&
+          !(task.state === "stopped" && task.stopRequestedAt && task.terminalProof !== "observed"))) return task;
     const target = task.subagentRunId ?? `rpc-spawn-${task.requestId}`;
     const reply = await this.call("status", { id: target }, randomUUID(), 10_000);
     const data = object(reply.data);
@@ -196,6 +206,7 @@ export class SubagentBridge {
     const info = { ...artifact, ...details(reply.data), ...matched };
     const runId = str(info.runId) ?? str(info.id) ?? task.subagentRunId;
     const state = str(info.state) ?? str(info.status);
+    const proof = terminalProof(info.processTerminal);
     const actualModel = modelName(info.model) ?? modelName(Array.isArray(info.results) ? object(info.results[0]).model : undefined) ??
       modelName(Array.isArray(info.steps) ? object(info.steps[0]).model : undefined);
     const requestedModel = modelName(info.requestedModel);
@@ -211,19 +222,37 @@ export class SubagentBridge {
     const acknowledged = Array.isArray(extensionStatus.ids) && extensionStatus.ids.includes("pi-audit-loopsec-1");
     const proposals = readTaskProposals(projectRoot, task.runDir, task.taskId).proposals;
     if (nextState === "completed" && !acknowledged && proposals.length === 0) nextState = "blocked";
+    if (task.stopRequestedAt && !task.stopAcknowledgedAt && (task.stopAttemptCount ?? 0) < 3 &&
+        state === "running" && runId) {
+      const stopReply = await this.call("stop", { id: runId });
+      updateTask(projectRoot, task.runDir, task.taskId, {
+        stopAttemptCount: (task.stopAttemptCount ?? 0) + 1,
+        ...(stopReply.success ? { stopAcknowledgedAt: nowIso() } : {}),
+        note: stopReply.success ? "stop requested; waiting for terminal status and process proof"
+          : `stop retry failed: ${safeStatusError(stopReply.error?.message) ?? "unknown"}`,
+      });
+    }
     const tokens = typeof info.totalTokens === "number" ? info.totalTokens : object(info.totalTokens).total;
     const cost = typeof info.totalCost === "number" ? info.totalCost : object(info.totalCost).costUsd;
     const failure = safeStatusError(info.error);
+    const latest = taskFor(projectRoot, task.runDir, task.taskId) ?? task;
+    if (["completed", "failed", "stale", "stopped"].includes(latest.state) && nextState === "running") return latest;
     const patch: Partial<AuditTask> = { state: nextState,
       ...(runId ? { subagentRunId: runId } : {}),
       ...(str(info.asyncDir) ? { asyncDir: str(info.asyncDir) } : {}),
       ...(actualModel ? { actualModel } : {}), ...(requestedModel ? { requestedModel } : {}),
       ...(typeof tokens === "number" && Number.isFinite(tokens) ? { childTokens: tokens } : {}),
       ...(typeof cost === "number" && Number.isFinite(cost) ? { childCostUsd: cost } : {}),
+      ...(typeof info.toolCount === "number" && Number.isFinite(info.toolCount) ? { childToolCount: info.toolCount } : {}),
+      ...(typeof info.turnCount === "number" && Number.isFinite(info.turnCount) ? { childTurnCount: info.turnCount } : {}),
+      ...(state === "stopped" || proof !== "unavailable" ? { terminalProof: proof } : {}),
       note: nextState === "blocked" && expected && actualModel !== expected
         ? `model mismatch: expected ${expected}, actual ${actualModel ?? "unknown"}`
         : nextState === "blocked" && ["complete", "completed"].includes(state ?? "") && !acknowledged && proposals.length === 0
           ? "child completed without a blackboard proposal or runtime extension acknowledgement"
+        : state === "stopped" ? `child reports stopped; process terminal proof ${proof}${proof === "observed" ? "" : " (not independently verified)"}`
+        : latest.stopRequestedAt && ["running", "queued", "stopping"].includes(state ?? "")
+          ? `stop requested; child status ${state}; process terminal proof ${proof}`
         : ["failed", "blocked"].includes(nextState) && failure ? `pi-subagents ${state}: ${failure}`
         : state ? `pi-subagents status: ${state}` : "status returned no lifecycle state" };
     if (Object.entries(patch).every(([key, value]) => (task as unknown as Record<string, unknown>)[key] === value)) return task;
@@ -232,7 +261,8 @@ export class SubagentBridge {
   }
 
   private reconcileOrphanFromArtifact(projectRoot: string, task: AuditTask): void {
-    if (!["queued", "launch_unknown", "running", "blocked"].includes(task.state)) return;
+    if (!["queued", "launch_unknown", "running", "blocked"].includes(task.state) &&
+        !(task.state === "stopped" && task.terminalProof !== "observed")) return;
     const status = statusArtifact(task);
     const state = str(status.state);
     if (!state || !["complete", "completed", "failed", "paused", "stopped", "rejected"].includes(state)) return;
@@ -245,15 +275,18 @@ export class SubagentBridge {
     let next: AuditTaskState = ["complete", "completed"].includes(state) ? "completed"
       : state === "stopped" ? "stopped" : state === "failed" || state === "rejected" ? "failed" : "blocked";
     if (next === "completed" && (expected && actualModel !== expected || !acknowledged && proposals.length === 0)) next = "blocked";
-    if (next === "stopped" && object(status.processTerminal).status !== "observed") next = "blocked";
+    const proof = terminalProof(status.processTerminal);
     const tokens = typeof status.totalTokens === "number" ? status.totalTokens : object(status.totalTokens).total;
     const cost = typeof status.totalCost === "number" ? status.totalCost : object(status.totalCost).costUsd;
     const failure = safeStatusError(status.error);
     updateTask(projectRoot, task.runDir, task.taskId, { state: next,
+      ...(state === "stopped" || proof !== "unavailable" ? { terminalProof: proof } : {}),
       ...(actualModel ? { actualModel } : {}),
       ...(typeof tokens === "number" ? { childTokens: tokens } : {}),
       ...(typeof cost === "number" ? { childCostUsd: cost } : {}),
-      note: `recovered ${state} from original Pi session ${task.ownerSessionId}; no child was relaunched${failure ? `; ${failure}` : ""}` });
+      ...(typeof status.toolCount === "number" ? { childToolCount: status.toolCount } : {}),
+      ...(typeof status.turnCount === "number" ? { childTurnCount: status.turnCount } : {}),
+      note: `recovered ${state} from original Pi session ${task.ownerSessionId}; no child was relaunched${state === "stopped" ? `; process terminal proof ${proof}` : ""}${failure ? `; ${failure}` : ""}` });
   }
 
   async reconcileAll(projectRoot: string, sessionId: string): Promise<void> {
@@ -288,7 +321,8 @@ export class SubagentBridge {
             continue;
           }
           if (task.ownerSessionId === sessionId && (["queued", "launch_unknown", "running"].includes(task.state) ||
-              (task.state === "blocked" && Boolean(task.subagentRunId)))) {
+              (task.state === "blocked" && Boolean(task.subagentRunId)) ||
+              (task.state === "stopped" && Boolean(task.stopRequestedAt) && task.terminalProof !== "observed"))) {
             if (Date.now() >= this.rpcUnavailableUntil) await this.reconcileTask(projectRoot, sessionId, task);
           } else if (task.ownerSessionId !== sessionId) {
             this.reconcileOrphanFromArtifact(projectRoot, task);
@@ -304,11 +338,19 @@ export class SubagentBridge {
     const snapshot = loadSecIn(projectRoot, runDir)?.snapshot;
     for (const task of snapshot?.auditTasks ?? []) {
       if (task.ownerSessionId !== sessionId || !["queued", "launch_unknown", "running"].includes(task.state)) continue;
-      if (!task.subagentRunId) { updateTask(projectRoot, runDir, task.taskId,
-        { state: "launch_unknown", note: "stop requested before spawn identity could be confirmed" }); continue; }
-      const reply = await this.call("stop", { ids: [task.subagentRunId] });
-      updateTask(projectRoot, runDir, task.taskId, { note: reply.success
-        ? "stop requested; waiting for terminal status" : `stop failed: ${reply.error?.message ?? "unknown"}` });
+      const requestedAt = task.stopRequestedAt ?? nowIso();
+      if (!task.subagentRunId) {
+        updateTask(projectRoot, runDir, task.taskId, { state: "launch_unknown", stopRequestedAt: requestedAt,
+          note: "stop requested before spawn identity was known; reconcile the request alias before stopping" });
+        continue;
+      }
+      if (task.stopAcknowledgedAt) continue;
+      const reply = await this.call("stop", { id: task.subagentRunId });
+      updateTask(projectRoot, runDir, task.taskId, { stopRequestedAt: requestedAt,
+        stopAttemptCount: (task.stopAttemptCount ?? 0) + 1,
+        ...(reply.success ? { stopAcknowledgedAt: nowIso() } : {}),
+        note: reply.success ? "stop requested; waiting for terminal status and process proof"
+          : `stop request failed: ${safeStatusError(reply.error?.message) ?? "unknown"}; will reconcile before retry` });
     }
   }
 }

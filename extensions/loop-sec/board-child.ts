@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { AUDIT_ROLES, boardSummary, postTaskProposal, taskFor } from "./board.js";
-import type { AuditAgentRole } from "./types.js";
+import { AUDIT_CLAIM_SCOPES, AUDIT_ROLES, boardSummary, postTaskProposal, taskFor } from "./board.js";
+import type { AuditAgentRole, AuditProposal } from "./types.js";
 
 interface Binding { version: 1; projectRoot: string; runDir: string; taskId: string; role: AuditAgentRole; ownerSessionId: string }
 
@@ -46,25 +46,36 @@ export default function boardChild(pi: ExtensionAPI): void {
     label: "Post a located proposal for main-auditor review",
     description: "Append a structured proposal to this task's outbox. This does not create a formal finding or complete the goal.",
     parameters: Type.Object({
+      claim: Type.String({ description: "One exact proposition being checked; verdict applies only to this claim, not automatically to the entire goal." }),
+      claimScope: Type.Union(AUDIT_CLAIM_SCOPES.map((scope) => Type.Literal(scope))),
       verdict: Type.Union([Type.Literal("supported"), Type.Literal("refuted"), Type.Literal("unresolved"), Type.Literal("blocked")]),
-      experimentOutcome: Type.Optional(Type.Union([Type.Literal("reproduced"), Type.Literal("not-reproduced"),
-        Type.Literal("untested"), Type.Literal("blocked")])),
+      phase: Type.Optional(Type.Union([Type.Literal("checkpoint"), Type.Literal("final")],
+        { description: "checkpoint leaves the question open and preserves progress; final means the assigned question has been answered." })),
+      ...(binding?.role === "exp-builder" ? {
+        experimentOutcome: Type.Union([Type.Literal("reproduced"), Type.Literal("not-reproduced"),
+          Type.Literal("untested"), Type.Literal("blocked")]),
+        experimentClaim: Type.String({ description: "The exact local effect tested; it is not automatically the goal impact." }),
+      } : {}),
       summary: Type.String(),
-      locations: Type.Array(Type.Object({ file: Type.String(), line: Type.Optional(Type.Number()),
+      locations: Type.Array(Type.Object({ file: Type.String({ description: "Original target file, project-relative or absolute inside the target root; generated outputs belong in artifactPaths." }), line: Type.Optional(Type.Number()),
         address: Type.Optional(Type.String()), sha256: Type.Optional(Type.String()), claim: Type.String() })),
       evidenceIds: Type.Optional(Type.Array(Type.String())),
       missing: Type.Optional(Type.Array(Type.String())),
       nextQuestions: Type.Optional(Type.Array(Type.String())),
-      artifactPaths: Type.Optional(Type.Array(Type.String())),
+      artifactPaths: Type.Optional(Type.Array(Type.String({ description: "Existing generated script/log under the assigned task output directory, not an original evidence location." }))),
     }),
     async execute(_id, params) {
       if (!binding) return result("Blackboard task binding is missing or invalid; report this child task as blocked.");
+      const extra = params as typeof params & { experimentOutcome?: AuditProposal["experimentOutcome"]; experimentClaim?: string };
       const posted = postTaskProposal(binding.projectRoot, binding.runDir, binding.taskId, binding.role,
-        { verdict: params.verdict, experimentOutcome: params.experimentOutcome,
+        { claim: params.claim, claimScope: params.claimScope, verdict: params.verdict, phase: params.phase,
+          experimentOutcome: extra.experimentOutcome, experimentClaim: extra.experimentClaim,
           summary: params.summary, locations: params.locations,
           evidenceIds: params.evidenceIds ?? [], missing: params.missing ?? [],
           nextQuestions: params.nextQuestions ?? [], artifactPaths: params.artifactPaths ?? [] });
-      return result(posted.ok ? `${posted.value.proposalId} posted as an unaccepted proposal` : posted.error);
+      return result(posted.ok ? `${posted.value.proposalId} ${posted.value.phase} posted as an unaccepted proposal. ` +
+        (posted.value.phase === "final" ? "If this answers the assigned question, stop tool use and return a concise final result now."
+          : "Progress is saved; perform only the most important missing check, then post a final proposal or return unresolved.") : posted.error);
     },
   }));
   pi.on("session_start", () => { if (binding) pi.events.emit("subagent:acknowledge-extension", { id: "pi-audit-loopsec-1" }); });

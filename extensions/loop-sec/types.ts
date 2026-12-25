@@ -2703,6 +2703,7 @@ export interface TreeSnapshot {
 export type AuditAgentRole = "source-flow" | "reverse" | "chain" | "skeptic" | "exp-builder";
 export type AuditTaskState = "queued" | "launch_unknown" | "running" | "completed" | "failed" | "blocked" | "stale" | "stopped";
 export type AuditProposalVerdict = "supported" | "refuted" | "unresolved" | "blocked";
+export type AuditClaimScope = "internal-flow" | "external-entry" | "auth-boundary" | "local-effect" | "remote-effect" | "other";
 
 export interface AuditTask {
   version: 1;
@@ -2728,6 +2729,13 @@ export interface AuditTask {
   actualModel?: string;
   childTokens?: number;
   childCostUsd?: number;
+  childToolCount?: number;
+  childTurnCount?: number;
+  /** A stop request is an intent, not proof that the runner exited. */
+  stopRequestedAt?: string;
+  stopAcknowledgedAt?: string;
+  stopAttemptCount?: number;
+  terminalProof?: "observed" | "pending" | "unknown" | "unavailable";
   note?: string;
   createdAt: string;
   updatedAt: string;
@@ -2738,14 +2746,21 @@ export interface AuditProposal {
   proposalId: string;
   taskId: string;
   role: AuditAgentRole;
+  /** The exact proposition that verdict evaluates; optional only for pre-upgrade outbox records. */
+  claim?: string;
+  claimScope?: AuditClaimScope;
   verdict: AuditProposalVerdict;
   experimentOutcome?: "reproduced" | "not-reproduced" | "untested" | "blocked";
+  experimentClaim?: string;
+  phase?: "checkpoint" | "final";
   summary: string;
   locations: { file: string; line?: number; address?: string; sha256: string; claim: string }[];
   evidenceIds: string[];
   missing: string[];
   nextQuestions: string[];
   artifactPaths: string[];
+  /** Original bytes of generated files at proposal time; later edits invalidate adoption. */
+  artifactFingerprints?: { path: string; sha256: string }[];
   createdAt: string;
 }
 
@@ -2755,6 +2770,9 @@ export interface AuditProposalReview {
   taskId: string;
   decision: "accepted" | "rejected" | "reopened";
   formalEvidenceIds: string[];
+  /** Captured at review time; a partial child result is never a completed audit result. */
+  taskStateAtReview?: AuditTaskState;
+  partialTask?: boolean;
   reason: string;
   at: string;
 }

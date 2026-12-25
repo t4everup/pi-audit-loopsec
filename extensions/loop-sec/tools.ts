@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 import { readExecutions, runExecution } from "./execution.js";
@@ -36,6 +36,7 @@ import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathV
 import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, AUDIT_ROLES } from "./board.js";
 import { listRuns, loadSecIn, readActiveRun, readTurnClaim } from "./store.js";
 import type { SubagentBridge } from "./subagentBridge.js";
+import { loadSettings } from "./settings.js";
 
 // The activity counter lives in activity.ts, which imports nothing: a test that needs it must not
 // pull in the host SDK through this file. Third time this bit, so the seam is now structural.
@@ -71,13 +72,57 @@ function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["
 
 export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): void {
   pi.registerTool(defineTool({
+    name: "sec_delegate_suggest",
+    label: "Suggest bounded subagent questions from this goalsec run's current gaps",
+    description: "Read-only suggestions with existing goal IDs and current target files. The main auditor decides whether to delegate; no child is launched.",
+    promptSnippet: "sec_delegate_suggest — inspect optional role/task cards before a long independent investigation",
+    parameters: Type.Object({ goalId: Type.Optional(Type.String()) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const runDir = (readTurnClaim(root) ?? readActiveRun(root))?.dir;
+      if (!runDir) return text("No selected goalsec run");
+      const snapshot = loadSecIn(root, runDir)?.snapshot;
+      const loop = snapshot?.loop;
+      if (!snapshot || !loop || !Array.isArray(loop.goals)) return text("No goal run to inspect");
+      if (loadSettings(root, runDir).settings.subagentMode !== "on") return text("Set /goalsec config subagentMode=on to use audited delegation");
+      const goal = params.goalId ? loop.goals.find((item) => item.id === params.goalId)
+        : loop.goals.find((item) => item.state === "open") ?? loop.goals[0];
+      if (!goal) return text("No matching declared goal");
+      const inventory = goalSourceInventory(snapshot, root);
+      const sourceFiles = inventory.fileFingerprints.map((item) => item.file)
+        .filter((file) => !file.startsWith(".pi-loopsec/") && !file.startsWith(".pi-hypothesis/"))
+        .sort((a, b) => Number(/(?:entry|auth|route|controller|api)/i.test(b)) -
+          Number(/(?:entry|auth|route|controller|api)/i.test(a)) || a.localeCompare(b));
+      const manifest = readTargetManifest(root, runDir);
+      const binary = manifest?.artifacts.find((item) => item.kind === "elf" && item.priority <= 3 && item.sha256);
+      const suggestions: Array<Record<string, unknown>> = [];
+      if (sourceFiles.length > 0) suggestions.push({ role: "source-flow", goalId: goal.id,
+        question: `Independently trace external input and authentication in ${sourceFiles.slice(0, 3).join(", ")}; name the exact missing edge to ${goal.impact}.`,
+        targetFiles: sourceFiles.slice(0, 3), evidenceIds: [], constraints: ["Respect this run's recorded scope and test boundaries"],
+        why: "Source entry/auth checks can run independently of the main sink investigation" });
+      if (binary) suggestions.push({ role: "reverse", goalId: goal.id,
+        question: `Locate one goal-relevant direct call/argument hop in original ${binary.file}; give its address and original hash, or state the missing fact.`,
+        targetFiles: [binary.file], evidenceIds: [], constraints: ["Keep the original binary unchanged"],
+        why: "A binary address question can be separated from source entry/auth review" });
+      return text(JSON.stringify({ runDir, goalId: goal.id, suggestions,
+        note: "Suggestions are optional. Keep the main audit in the parent; edit one question before sec_delegate. Omit threadId unless already recorded and cite only current fingerprinted evidenceIds." }, null, 2));
+    },
+  }));
+  pi.registerTool(defineTool({
     name: "sec_delegate",
     label: "Delegate one goalsec evidence question to a configured subagent",
     description: "Create a run-bound task for one of the five configured Pi subagents. The main session remains the auditor; child output is an unaccepted proposal. This tool never overrides the role's model or blocks native Pi tools.",
     promptSnippet: "sec_delegate — ask one bounded evidence question of source-flow, reverse, chain, skeptic or exp-builder",
+    promptGuidelines: [
+      "Choose a role from the current evidence gap. Give one answerable question, not a whole-project audit or a fixed five-role pipeline.",
+      "For reverse/exp-builder, name one binary routine, call edge, guard, or local effect. The child can post an unresolved checkpoint before deeper work; a final proposal does not need a long prose report.",
+      "Task completion and proposal acceptance are separate; confirm original files and formal O/F/S/E/B evidence in the main run.",
+      "threadId is optional and must already exist in sec_research. Do not cite passive bash E-ids without current target inputHashes; rerun sec_exec with inputFiles or omit evidenceIds for a new independent question.",
+    ],
     parameters: Type.Object({
       role: Type.Union(AUDIT_ROLES.map((role) => Type.Literal(role))),
-      goalId: Type.String(), threadId: Type.Optional(Type.String()), question: Type.String(),
+      goalId: Type.String(), threadId: Type.Optional(Type.String()), question: Type.String({ description: "One concrete evidence question that a child can answer within its task timeout." }),
       evidenceIds: Type.Optional(Type.Array(Type.String())), targetFiles: Type.Array(Type.String()),
       constraints: Type.Optional(Type.Array(Type.String())), testTarget: Type.Optional(Type.String()),
       outputDir: Type.Optional(Type.String()), worktree: Type.Optional(Type.Boolean()),
@@ -86,7 +131,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       noteSecToolCall();
       if (!subagents) return text("pi-subagents bridge was not registered in this Pi session");
       const claim = readTurnClaim(ctx.cwd);
-      if (!claim) return text("sec_delegate needs an active /goalsec research turn");
+      if (!claim) return text("sec_delegate needs an active /goalsec work turn");
       const created = createAuditTask(ctx.cwd, claim.dir, ctx.sessionManager.getSessionId(),
         { role: params.role, goalId: params.goalId, threadId: params.threadId,
           question: params.question, evidenceIds: params.evidenceIds ?? [], targetFiles: params.targetFiles,
@@ -147,7 +192,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         const reviewed = reviewProposal(ctx.cwd, runDir, params.proposalId,
           action === "accept" ? "accepted" : action === "reject" ? "rejected" : "reopened",
           params.formalEvidenceIds ?? [], params.reason ?? "");
-        return text(reviewed.ok ? `${reviewed.value.proposalId} ${reviewed.value.decision}; formal evidence: ${reviewed.value.formalEvidenceIds.join(", ") || "none"}` : reviewed.error);
+        return text(reviewed.ok ? `${reviewed.value.proposalId} ${reviewed.value.decision}${reviewed.value.partialTask ? ` (partial child task: ${reviewed.value.taskStateAtReview}; child experiment claim is not a main-session reproduction verdict)` : ""}; formal evidence: ${reviewed.value.formalEvidenceIds.join(", ") || "none"}` : reviewed.error);
       }
       const board = boardSummary(ctx.cwd, runDir, params.taskId, params.proposalId);
       if (!board.ok) return text(board.error);
@@ -1643,6 +1688,7 @@ pi.registerTool(
 
 /** The tool names a /loopsec brief may name, for the brief builders in loop.ts. */
 export const SEC_TOOL_NAMES = [
+  "sec_delegate_suggest",
   "sec_delegate", "sec_tasks",
   "sec_binary_verify",
   "sec_artifact_scope",
