@@ -60,7 +60,7 @@ export interface HypothesisSettings {
   maxArtifactBytes: number;
   /** Optional model cost budget in US cents. 0 leaves cost uncapped. */
   maxCostCents: number;
-  /** Enables the audited sec_delegate bridge only; native Pi tools remain available. */
+  /** Enables the audited sec_delegate bridge by default; off disables only this bridge. */
   subagentMode: "off" | "on";
   maxActiveSubagents: number;
   maxSubagentTasksPerRun: number;
@@ -233,7 +233,7 @@ export const DEFAULT_SETTINGS: HypothesisSettings = {
   maxRoundToolCalls: 0,
   maxArtifactBytes: 0,
   maxCostCents: 0,
-  subagentMode: "off",
+  subagentMode: "on",
   maxActiveSubagents: 3,
   maxSubagentTasksPerRun: 24,
   subagentTimeoutMs: 1_800_000,

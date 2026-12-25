@@ -4054,10 +4054,25 @@ test("repeated SILENCE pauses the run instead of stopping it — the environment
   assert.equal(third.action, "paused", `got ${third.action}: ${third.reason}`);
   assert.match(third.reason, /没有任何工具调用/, "the reason names what happened");
   assert.match(third.reason, /额度|网络/, "and the likely causes");
-  assert.match(third.reason, /resume/, "and what to do");
+  assert.match(third.reason, /loopsec resume/, "and the correct command for a sweep run");
+  assert.doesNotMatch(third.reason, /没被分析过一轮/, "earlier evidence must not be denied");
   const stopped = loadSec(cwd).snapshot.loop!;
   assert.equal(stopped.status, "paused", "PAUSED, not stopped: nothing was concluded");
   assert.equal(stopped.awaitingRound, null);
+});
+
+test("silent goalsec pause preserves earlier work and names the goal command", () => {
+  const cwd = seeded();
+  goalRun(cwd);
+  let result: ReturnType<typeof tickLoop> | undefined;
+  for (let i = 0; i < 8; i++) {
+    result = tickLoop(cwd, loadSec(cwd).snapshot);
+    if (result.action === "paused") break;
+  }
+  assert.ok(result);
+  assert.equal(result?.action, "paused");
+  assert.match(result.reason, /goalsec resume/);
+  assert.doesNotMatch(result.reason, /没被分析过一轮/);
 });
 
 test("a round that PRODUCES resets the silent streak", () => {

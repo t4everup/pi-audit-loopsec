@@ -65,7 +65,7 @@ A successful binary E-id tied to the current original artifact hash may support 
 
 ### Optional pi-subagents board for `/goalsec`
 
-Install `pi-subagents` and configure the five roles `source-flow`, `reverse`, `chain`, `skeptic` and `exp-builder`. In this environment, their definitions and safe upgrade scripts are at `/home/ubuntu/ai/pi-ext/pi-subagents-config`. Each role keeps `extensions: []`, adds `sec_board_read, sec_board_post` to its `tools`, and sets `subagentOnlyExtensions` to the absolute path of the **installed Git package's** `extensions/loop-sec/board-child.ts`; reload Pi after changing the roles. Keep that child path on the same installed commit as the main `/goalsec` extension. In the audited project, run `/goalsec config subagentMode=on`. This enables `sec_delegate`; it does not restrict Pi's native subagent, bash, MCP or other tools. The role's configured `agentOverrides` and strict `modelScope` choose the child model; `sec_delegate` never passes a model override.
+Install `pi-subagents` and configure the five roles `source-flow`, `reverse`, `chain`, `skeptic` and `exp-builder`. In this environment, their definitions and safe upgrade scripts are at `/home/ubuntu/ai/pi-ext/pi-subagents-config`. Each role keeps `extensions: []`, adds `sec_board_read, sec_board_post` to its `tools`, and sets `subagentOnlyExtensions` to the absolute path of the **installed Git package's** `extensions/loop-sec/board-child.ts`; reload Pi after changing the roles. Keep that child path on the same installed commit as the main `/goalsec` extension. `subagentMode=on` is the default, so `sec_delegate` is available during a goal run without a separate config command; `/goalsec config subagentMode=off` explicitly disables only the audited bridge. Pi's native subagent, bash, MCP and other tools remain available. If pi-subagents RPC is unavailable, an attempted delegation reports a blocked task instead of launching a child. The role's configured `agentOverrides` and strict `modelScope` choose the child model; `sec_delegate` never passes a model override.
 
 During an active `/goalsec` work round after goal declaration, `sec_delegate_suggest` can show optional role/task cards with a current G-id and real target files. The main auditor may edit one and call `sec_delegate` with one `role`, `goalId`, concrete `question`, and `targetFiles`. Include only current, located O/F/S/E/B IDs; `threadId` is optional and must already exist. A passive bash E-id without original target `inputHashes` is not located evidence and may be omitted. For `exp-builder`, also provide an existing F-id and `testTarget`; `outputDir` defaults inside this run. The tool returns a D-id and a pi-subagents run ID when known. A lost spawn reply leaves the task `launch_unknown`; `sec_tasks action=reconcile` checks the saved request alias without launching a duplicate.
 
@@ -506,7 +506,7 @@ After `pauseOnSilentRounds` (default **3**, 0 disables) consecutive silent round
 
 ```text
 3 轮连续没有任何工具调用 —— 可能是模型额度用尽、网络/供应商故障，或者会话被中断。
-这不是对项目的任何结论（项目没被分析过一轮），所以运行被 PAUSE 而不是 STOP。
+这只说明最近 3 轮没有工具调用，不否定此前已记录的分析，也不能据此判断目标是否存在漏洞；运行被 PAUSE 而不是 STOP。
 修好之后 /loopsec resume 会从第 3 轮继续。
 ```
 
@@ -527,9 +527,10 @@ leads with `find` and gets through.
 ### Probe output is REDACTED, best-effort
 
 A probe's output routinely carries the target's own credentials. Values after
-`password|passwd|pwd|secret|token|api_key|apikey|access_key|private_key` (= or :),
-`Authorization: Bearer <jwt>` and bare JWTs are replaced with `***` **before anything is stored**; the
-original is never kept. It is called best-effort everywhere, including in the report, because it is: a
+`password|passwd|pwd|secret|token|api_key|apikey|access_key|private_key|SSHPASS` (= or :),
+`Authorization: Bearer <jwt>` and bare JWTs are replaced with `***` before the extension stores the
+recorded output or passive tool trace. Pi's own session log can still contain the original tool command.
+Redaction is best-effort everywhere, including in the report, because a
 blob with no key in front of it is not caught, and `SecVerification.redacted` records that something
 was replaced so a reader does not assume those are the exact bytes.
 

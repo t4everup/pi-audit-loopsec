@@ -346,3 +346,15 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 **验证结果**：从全新 `/tmp/goalsec-runtime-paths-xaup0uwr` 经新启动器进入真实 Pi RPC，探针确认主会话仍落在 `~/.pi/agent/sessions`，而子任务 async 根和 `TMPDIR` 均在启动目录；子运行会话路径、默认产物、外部目录/符号链接拒绝和项目内状态恢复的回归通过。提交 `b6b739e` 推送并更新 GitHub 包、安装本机启动器后，又在无敏感 `/tmp/goalsec-cwd-child-k0y9ir07` 发起真实 `source-flow`：`asyncDir` 位于 `<cwd>/.pi-loopsec/runtime/subagents/async-subagent-runs/<id>`，`sessionFile` 位于 `<cwd>/.pi-loopsec/blackboard/sessions/D-0001/<id>/run-0/session.jsonl`，child-only 扩展确认成功。该模型本次首轮推理在 120 秒超时、没有 P-id，**路径归属验证通过，但子任务成果未完成**。状态对账若 RPC 的空模型字段覆盖持久 status，现已回退读取项目内 status 的实际模型与错误，针对性回归通过。
 
 **边界**：这控制 goalsec/正常 pi-subagents 的默认运行文件，不是 OS 沙箱。Pi 的 `bash`、`write/edit` 或第三方工具若被明确要求写 `/tmp`、用户家目录或别的绝对路径，插件在保持工具自由的前提下不能强制改写；外部工具凭据、Pi 包缓存和主 Pi 会话继续使用各自的全局路径。报告和任务卡应引导新生成产物使用当前运行的 `artifacts/`，不能把“默认归档”宣传成任意命令的硬隔离。
+
+#### 2026-12-25 / A-020 / P1：Juniper 真实运行未委派子 agent 的诊断与整改
+
+**样本**：只读核对用户给出的 Pi 会话、`JunipercRPD25.2R1-S1_test` 工作目录及当前 Git 包代码。该次 `/goalsec` 在第 2 轮调用 `sec_delegate_suggest` 一次，工具明确回复需要 `subagentMode=on`；全程 `sec_delegate=0`、`subagent_agents=0`、D-id 任务数为 0。用户的 Pi `settings.json` 已配置 pi-subagents 角色和模型，但 goalsec 原先另有独立默认值 `subagentMode=off`；用户级、项目级和该运行级的 goalsec settings 文件均不存在。因此这是插件开关阻断，不能解释为该项目没有可拆分任务。此运行已记录 3 条 finding、24 条 observation，当前第 13 轮因连续 3 轮无工具调用而暂停；这些记录不等于认证前 RCE 已证实。
+
+**已整改**：`subagentMode` 默认改为 `on`，`off` 仍可显式关闭 `sec_delegate`，不改变 Pi 原生工具可用性。修正 goalsec/loopsec 共用 `kind=sec` 时的提示命令选择：有 `goals` 字段的运行提示 `/goalsec resume`，静默暂停只描述最近几轮无工具调用，不抹掉前 10 轮的已记录工作。扩充被动工具日志的脱敏规则，覆盖 `SSHPASS=...`，避免此类命令参数和回显继续以明文写进插件 `tool-events.jsonl`。README 同步说明默认值及 Pi 原生会话日志的边界。新增默认开关/显式关闭、委派、两类暂停提示和 `SSHPASS` 回归；仓库 27 个 Node 测试文件全通过。此环境未找到本地 `tsc`，`npx tsc` 因 npm 网络被沙箱拒绝，类型检查未完成。
+
+**此样本仍暴露的待整改项**：
+
+1. **P1 / 子任务卡目标源码识别**：修正后的只读 `sec_delegate_suggest` 已返回针对原始 `agentd` ELF 的 `reverse` 卡，同时把 `evidence_9500/analysis/*.py` 辅助探针/验证脚本推荐给 `source-flow`。当前 `goalSourceInventory.fileFingerprints` 只给“扫描到的源码”，没有“目标原始服务源码/审计辅助脚本”的来源标记。应给 target manifest 或源码清单增加可核验的来源/角色字段，让任务卡优先原始服务入口与认证实现；来源不明时标注待确认，不把辅助分析脚本直接写成服务入口任务。需要覆盖“仅二进制+分析脚本”和“真实源码也在 analysis 目录”两类测试，避免靠目录名一刀切。
+2. **P1 / 旧日志含未脱敏凭据**：现有 Pi 原生 session JSONL 和修复前的插件被动日志里有含 `SSHPASS` 的命令文本。代码整改只影响新写入的插件记录，不能宣称旧日志已清理或 Pi 原生 session 已脱敏。后续如处理历史日志，应先决定保全/脱敏流程并验证 JSONL 可恢复性；有效凭据需要由持有者轮换。不要把原始值复制进报告、提交或测试。
+3. **P2 / 真实目标自主委派复测**：更新 Git 包并在新 Pi 进程 `/reload` 后，于此运行使用 `/goalsec resume` 或开启干净运行，确认模型确实从 ELF 缺口自行选 `reverse`、产生 D-id、子端 P-id、主会话复核。默认开关可用和只读任务卡出现只证明“具备委派入口”，不能保证模型每个项目都一定委派，更不能把子提议直接当 RCE 证明。

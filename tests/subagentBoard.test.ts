@@ -12,7 +12,7 @@ import { advanceRuns, startLoop } from "../extensions/loop-sec/loop.ts";
 import { goalStates, recordFinding, recordGoal, recordObservation, renderResearchBrief, renderSecPursuitBrief, writeSecReport } from "../extensions/loop-sec/sec.ts";
 import { runExecution } from "../extensions/loop-sec/execution.ts";
 import { loadSec, loadSecIn, readTurnClaim } from "../extensions/loop-sec/store.ts";
-import { saveSettings } from "../extensions/loop-sec/settings.ts";
+import { loadSettings, saveSettings } from "../extensions/loop-sec/settings.ts";
 import { registerSecTools } from "../extensions/loop-sec/tools.ts";
 
 type TestProposalInput = Omit<ProposalInput, "claim" | "claimScope"> & Partial<Pick<ProposalInput, "claim" | "claimScope">>;
@@ -78,11 +78,11 @@ class MockBus {
   }
 }
 
-function fixture(maxRounds = 0): { root: string; goalId: string } {
+function fixture(maxRounds = 0, configureSubagents = true): { root: string; goalId: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-board-"));
   process.env.PI_LOOPSC_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-board-home-"));
   fs.writeFileSync(path.join(root, "service.c"), "int handler(char *input) { return input[0]; }\n");
-  assert.equal(saveSettings(root, { subagentMode: "on" }).ok, true);
+  if (configureSubagents) assert.equal(saveSettings(root, { subagentMode: "on" }).ok, true);
   assert.equal(startLoop(root, loadSec(root).snapshot, { kind: "sec", objective: "Find pre-auth RCE", goals: [], maxRounds }).ok, true);
   assert.ok(advanceRuns(root).sent);
   const goal = recordGoal(root, { text: "Find an unauthenticated code execution path", impact: "rce-arbitrary" });
@@ -91,6 +91,31 @@ function fixture(maxRounds = 0): { root: string; goalId: string } {
   assert.equal(loadSec(root).snapshot.roundRecords.at(-1)?.kind, "research");
   return { root, goalId: goal.value.id };
 }
+
+test("goalsec delegation is available by default and an explicit off still disables it", async () => {
+  const { root, goalId } = fixture(0, false);
+  assert.equal(loadSettings(root).settings.subagentMode, "on");
+  const bus = new MockBus();
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const registered = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
+  registerSecTools({ registerTool(tool: any) { registered.set(tool.name, tool); } } as never, bridge);
+  const ctx = { cwd: root, sessionManager: { getSessionId: () => "parent-session" } };
+  const suggested = await registered.get("sec_delegate_suggest")!.execute("suggest", {}, undefined, undefined, ctx);
+  const cards = JSON.parse(suggested.content[0].text) as { suggestions: Array<{ role: string; targetFiles: string[] }> };
+  assert.ok(cards.suggestions.some((card) => card.role === "source-flow" && card.targetFiles.includes("service.c")));
+  const delegated = await registered.get("sec_delegate")!.execute("delegate", { role: "source-flow", goalId,
+    question: "Locate the caller of the synthetic handler", targetFiles: ["service.c"] }, undefined, undefined, ctx);
+  assert.match(delegated.content[0].text, /D-0001.*running/);
+  assert.equal(bus.spawns, 1);
+
+  assert.equal(saveSettings(root, { subagentMode: "off" }).ok, true);
+  const disabled = await registered.get("sec_delegate_suggest")!.execute("suggest", {}, undefined, undefined, ctx);
+  assert.match(disabled.content[0].text, /subagentMode=on/);
+  const refused = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Check another caller", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.match(refused.error, /subagentMode=on/);
+});
 
 test("delegated task waits without spending plateau; child proposal remains unaccepted until main links formal evidence", async () => {
   const { root, goalId } = fixture();

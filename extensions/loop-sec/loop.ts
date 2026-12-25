@@ -177,6 +177,11 @@ import { type CoverageReport } from "./coverage.js";
 import { clip } from "./types.js";
 import { fenceFor } from "./reportText.js";
 
+/** /goalsec and /loopsec share kind=sec; the presence of goals distinguishes their commands. */
+function commandNameForRun(run: { kind: AuditLoopKind; goals?: SecGoal[] }): string {
+  return Array.isArray(run.goals) ? "goalsec" : loopCommandName(run.kind);
+}
+
 // -----------------------------------------------------------------
 // Configuration
 // -----------------------------------------------------------------
@@ -474,19 +479,19 @@ function describeStartRefusal(existing: AuditLoopState, opts: StartLoopOptions):
   const where = `at round ${existing.round} ("${clip(existing.objective, 60)}")`;
   if (existing.status === "running") {
     return (
-      `the /${loopCommandName(existing.kind)} audit is already RUNNING ${where}. ` +
-      `/${loopCommandName(existing.kind)} status to watch it, or /${loopCommandName(existing.kind)} pause to stop the clock.`
+      `the /${commandNameForRun(existing)} audit is already RUNNING ${where}. ` +
+      `/${commandNameForRun(existing)} status to watch it, or /${commandNameForRun(existing)} pause to stop the clock.`
     );
   }
   if (existing.kind !== opts.kind) {
     return (
-      `a PAUSED /${loopCommandName(existing.kind)} exists ${where}, so /${loopCommandName(opts.kind)} start would abandon it. ` +
-      `Resume it with /${loopCommandName(existing.kind)} resume, or end it with /${loopCommandName(existing.kind)} stop first.`
+      `a PAUSED /${commandNameForRun(existing)} exists ${where}, so /${commandNameForRun(opts)} start would abandon it. ` +
+      `Resume it with /${commandNameForRun(existing)} resume, or end it with /${commandNameForRun(existing)} stop first.`
     );
   }
   return (
-    `a PAUSED /${loopCommandName(existing.kind)} exists ${where} with a DIFFERENT objective, and resuming would silently keep that one. ` +
-    `Resume it with /${loopCommandName(existing.kind)} resume, or end it with /${loopCommandName(existing.kind)} stop and then start this one.`
+    `a PAUSED /${commandNameForRun(existing)} exists ${where} with a DIFFERENT objective, and resuming would silently keep that one. ` +
+    `Resume it with /${commandNameForRun(existing)} resume, or end it with /${commandNameForRun(existing)} stop and then start this one.`
   );
 }
 
@@ -1112,8 +1117,8 @@ export function pauseLoop(projectRoot: string, snapshot: TreeSnapshot, reason: s
       ok: false,
       errors: [
         loop.status === "paused"
-          ? `the /${loopCommandName(loop.kind)} audit is ALREADY PAUSED at round ${loop.round}. Resume it with /${loopCommandName(loop.kind)} resume.`
-          : `the /${loopCommandName(loop.kind)} audit is ${loop.status}, so there is no clock to stop. Start a new one with /${loopCommandName(loop.kind)} start.`,
+          ? `the /${commandNameForRun(loop)} audit is ALREADY PAUSED at round ${loop.round}. Resume it with /${commandNameForRun(loop)} resume.`
+          : `the /${commandNameForRun(loop)} audit is ${loop.status}, so there is no clock to stop. Start a new one with /${commandNameForRun(loop)} start.`,
       ],
     };
   }
@@ -1173,8 +1178,8 @@ export function pauseAfterRounds(
     return {
       ok: false,
       errors: [
-        `the /${loopCommandName(loop.kind)} audit is ${loop.status}, so there is nothing to run ${rounds} more round(s) OF.`,
-        `Resume it with a budget instead:  /${loopCommandName(loop.kind)} resume ${rounds}`,
+        `the /${commandNameForRun(loop)} audit is ${loop.status}, so there is nothing to run ${rounds} more round(s) OF.`,
+        `Resume it with a budget instead:  /${commandNameForRun(loop)} resume ${rounds}`,
       ],
     };
   }
@@ -1187,8 +1192,8 @@ export function pauseAfterRounds(
     loop: next,
     message:
       `Will pause after ${rounds} more round(s), at round ${until} (now at ${loop.round}).` +
-      `\n  /${loopCommandName(loop.kind)} pause            to pause now instead` +
-      `\n  /${loopCommandName(loop.kind)} pause <n>        to change the budget`,
+      `\n  /${commandNameForRun(loop)} pause            to pause now instead` +
+      `\n  /${commandNameForRun(loop)} pause <n>        to change the budget`,
   };
 }
 
@@ -1206,7 +1211,7 @@ export function resumeLoop(
   if (!loop) return { ok: false, errors: noLoopErrors(projectRoot, noLoopKind(snapshot, kindHint)) };
   if (loop.status === "complete") return { ok: false, errors: ["this run is already complete. Start a new run to continue."] };
   if (loop.status === "running") {
-    return { ok: false, errors: [`the /${loopCommandName(loop.kind)} audit is already RUNNING at round ${loop.round} — nothing to resume.`] };
+    return { ok: false, errors: [`the /${commandNameForRun(loop)} audit is already RUNNING at round ${loop.round} — nothing to resume.`] };
   }
 
   // The round cap is DURABLE, so resuming past it does nothing: the tick would
@@ -1223,8 +1228,8 @@ export function resumeLoop(
       ok: false,
       errors: [
         `the round cap (${loop.maxRounds}) is already reached at round ${loop.round}, so resuming would stop again immediately and send no round.`,
-        `Raise the cap in place:  /${loopCommandName(loop.kind)} resume maxRounds=${suggested}`,
-        `Or start a new one:      /${loopCommandName(loop.kind)} start "<objective>" maxRounds=${suggested}  (the tree and its hypotheses are kept either way)`,
+        `Raise the cap in place:  /${commandNameForRun(loop)} resume maxRounds=${suggested}`,
+        `Or start a new one:      /${commandNameForRun(loop)} start "<objective>" maxRounds=${suggested}  (the tree and its hypotheses are kept either way)`,
       ],
     };
   }
@@ -1313,7 +1318,7 @@ export function parkOnSendFailure(projectRoot: string, reason: string, at = nowI
 export function stopLoop(projectRoot: string, snapshot: TreeSnapshot, reason: string, at = nowIso(), kindHint?: AuditLoopKind, runDir?: string): LoopControlResult {
   const loop = snapshot.loop;
   if (!loop) return { ok: false, errors: noLoopErrors(projectRoot, noLoopKind(snapshot, kindHint)) };
-  if (loop.status === "stopped" || loop.status === "complete") return { ok: false, errors: [`the /${loopCommandName(loop.kind)} audit is already ${loop.status}`] };
+  if (loop.status === "stopped" || loop.status === "complete") return { ok: false, errors: [`the /${commandNameForRun(loop)} audit is already ${loop.status}`] };
   // `endedAt` freezes the clock. Without it a stopped loop's elapsed time would
   // keep growing every time the status was printed.
   // A STOPPED RUN HAS NO ROUND IN FLIGHT, so its turn claim is stale by definition. Releasing it here is
@@ -2417,8 +2422,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         ? `本次运行用的是 \`${current.model}\`${current.thinkingLevel ? `（思考 ${current.thinkingLevel}）` : ""}` +
           (smallTier ? " —— **这是 flash/小模型档位**，深度审计很可能超出它的能力，建议换一个强模型再 resume。" : "。")
         : "") +
-      `这不是对项目的任何结论（项目没被分析过一轮），所以运行被 PAUSE 而不是 STOP。` +
-      `修好之后 /${loopCommandName(current.kind)} resume 会从第 ${current.round} 轮继续。`;
+      `这只说明最近 ${current.silentStreak} 轮没有工具调用，不否定此前已记录的分析，也不能据此判断目标是否存在漏洞；运行被 PAUSE 而不是 STOP。` +
+      `修好之后 /${commandNameForRun(current)} resume 会从第 ${current.round} 轮继续。`;
     const paused: AuditLoopState = {
       ...current,
       status: "paused",
@@ -3009,7 +3014,7 @@ export function renderLoopStatus(snapshot: TreeSnapshot, nowMs = Date.now()): st
   lines.push(`  ${describeTiming(loopTiming(loop, nowMs), loop.round)}`);
   // A hidden widget is otherwise invisible state: the operator closed the panel
   // and has no way to tell whether it is still there.
-  if (loop.widgetHidden) lines.push(`  widget: HIDDEN — /${loopCommandName(loop.kind)} show to bring it back`);
+  if (loop.widgetHidden) lines.push(`  widget: HIDDEN — /${commandNameForRun(loop)} show to bring it back`);
   const waiting = inFlightAge(snapshot, loop, nowMs);
   if (waiting) lines.push(`  the round in flight has been waiting ${waiting} — a turn that is not moving is a stuck turn`);
   lines.push(`  started ${loop.startedAt}, updated ${loop.updatedAt}`);
@@ -3047,8 +3052,8 @@ export function dismissLoop(projectRoot: string, snapshot: TreeSnapshot, at = no
     errors: [],
     loop: next,
     message: stillGoing
-      ? `Widget hidden. The ${loop.kind} is still ${loop.status} at round ${loop.round} and keeps running — /${loopCommandName(loop.kind)} status still reports it, /${loopCommandName(loop.kind)} show brings the widget back.`
-      : `Widget hidden. The ${loop.kind} finished at round ${loop.round}; its report and the tree are untouched. /${loopCommandName(loop.kind)} show brings it back, /${loopCommandName(loop.kind)} start begins a new audit.`,
+      ? `Widget hidden. The ${loop.kind} is still ${loop.status} at round ${loop.round} and keeps running — /${commandNameForRun(loop)} status still reports it, /${commandNameForRun(loop)} show brings the widget back.`
+      : `Widget hidden. The ${loop.kind} finished at round ${loop.round}; its report and the tree are untouched. /${commandNameForRun(loop)} show brings it back, /${commandNameForRun(loop)} start begins a new audit.`,
   };
 }
 
