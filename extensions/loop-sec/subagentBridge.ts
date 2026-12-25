@@ -19,7 +19,7 @@ function object(value: unknown): Record<string, unknown> {
 }
 function str(value: unknown): string | undefined { return typeof value === "string" && value.trim() ? value : undefined; }
 function modelName(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return str(value);
   const row = object(value);
   return str(row.provider) && str(row.id) ? `${row.provider}/${row.id}` : str(row.id);
 }
@@ -220,7 +220,8 @@ export class SubagentBridge {
     const state = str(info.state) ?? str(info.status);
     const proof = terminalProof(info.processTerminal);
     const actualModel = modelName(info.model) ?? modelName(Array.isArray(info.results) ? object(info.results[0]).model : undefined) ??
-      modelName(Array.isArray(info.steps) ? object(info.steps[0]).model : undefined);
+      modelName(Array.isArray(info.steps) ? object(info.steps[0]).model : undefined) ??
+      modelName(Array.isArray(artifact.steps) ? object(artifact.steps[0]).model : undefined);
     const requestedModel = modelName(info.requestedModel);
     const expected = this.expectedModel(projectRoot, task.role);
     let nextState: AuditTaskState = task.state;
@@ -246,7 +247,7 @@ export class SubagentBridge {
     }
     const tokens = typeof info.totalTokens === "number" ? info.totalTokens : object(info.totalTokens).total;
     const cost = typeof info.totalCost === "number" ? info.totalCost : object(info.totalCost).costUsd;
-    const failure = safeStatusError(info.error);
+    const failure = safeStatusError(info.error) ?? safeStatusError(artifact.error);
     const latest = taskFor(projectRoot, task.runDir, task.taskId) ?? task;
     if (["completed", "failed", "stale", "stopped"].includes(latest.state) && nextState === "running") return latest;
     const patch: Partial<AuditTask> = { state: nextState,

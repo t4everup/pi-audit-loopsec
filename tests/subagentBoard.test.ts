@@ -27,6 +27,7 @@ class MockBus {
   state = "running";
   model = "gpt-free/gpt-6.1-sol";
   error?: string;
+  blankStatusDetails = false;
   spawns = 0;
   lastSpawnParams?: Record<string, unknown>;
   stops: string[] = [];
@@ -62,7 +63,8 @@ class MockBus {
         }
       }
       const data = request.method === "spawn" ? { details: { runId: "child-1", state: "running" } }
-        : request.method === "status" ? { details: { runId: "child-1", state: this.state, model: this.model,
+        : request.method === "status" ? { details: { runId: "child-1", state: this.state,
+          ...(this.blankStatusDetails ? { model: "", steps: [{}], error: "" } : { model: this.model }),
           toolCount: 4, turnCount: 3, totalTokens: { total: 1234 }, totalCost: { costUsd: 0 },
           ...(this.error ? { error: this.error } : {}),
           ...(this.state === "stopped" ? { processTerminal: { state: this.proofState } } : {}),
@@ -396,6 +398,28 @@ test("orphan recovery also reads pi-subagents status from this project's runtime
   assert.equal(updateTask(root, ".", created.value.taskId, { asyncDir: statusDir }).ok, true);
   await new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol").reconcileAll(root, "new-session");
   assert.equal(taskFor(root, ".", created.value.taskId)?.state, "completed");
+});
+
+test("current-session reconciliation keeps model and failure detail from the project-local status artifact", async () => {
+  const { root, goalId } = fixture();
+  const bus = new MockBus();
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const created = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Inspect the synthetic handler entry", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  await bridge.spawn(root, "parent-session", created.value);
+  const statusDir = path.join(root, ".pi-loopsec", "runtime", "subagents", "async-subagent-runs", "child-1");
+  fs.mkdirSync(statusDir, { recursive: true });
+  fs.writeFileSync(path.join(statusDir, "status.json"), JSON.stringify({ runId: "child-1", sessionId: "parent-session",
+    state: "failed", steps: [{ model: "gpt-free/gpt-6.1-sol" }], error: "Subagent timed out after 120000ms." }));
+  assert.equal(updateTask(root, ".", created.value.taskId, { asyncDir: statusDir }).ok, true);
+  bus.state = "failed";
+  bus.blankStatusDetails = true;
+  await bridge.reconcileAll(root, "parent-session");
+  const task = taskFor(root, ".", created.value.taskId);
+  assert.equal(task?.state, "failed");
+  assert.equal(task?.actualModel, "gpt-free/gpt-6.1-sol");
+  assert.match(task?.note ?? "", /timed out/);
 });
 
 test("provider failure is recorded with a diagnostic and never retries the child automatically", async () => {
