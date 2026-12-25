@@ -50,7 +50,7 @@ test("a compiled target remains in scope until a recorded analysis and binary ve
   if (!run.ok) return assert.fail(run.error);
   const after = goalAuditReadiness(loadSec(cwd).snapshot, cwd);
   assert.doesNotMatch(after.pending.join(" "), /编译产物尚无/);
-  assert.match(after.blindSpots.join(" "), /逐跳核验规则/);
+  assert.match(after.blindSpots.join(" "), /独立地址逐跳结果/);
 });
 
 test("report-time target lookup stays with the specified run", () => {

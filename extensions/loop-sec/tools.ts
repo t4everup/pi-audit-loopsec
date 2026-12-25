@@ -32,6 +32,7 @@ import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from ".
 import { recordSourceScan } from "./sourceScan.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
+import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
 
 // The activity counter lives in activity.ts, which imports nothing: a test that needs it must not
 // pull in the host SDK through this file. Third time this bit, so the seam is now structural.
@@ -54,9 +55,11 @@ function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["
       .map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : "unlocated"}`),
     ...readExecutions(root).filter((item) => item.round === round && item.exitCode === 0 && item.inputHashes.length > 0)
       .map((item) => `${item.id} ${item.inputHashes.map((file) => file.file).join(", ")}`),
+    ...readBinaryVerifications(root).filter((item) => item.round === round && item.status !== "unknown")
+      .map((item) => `${item.id} ${item.status} ${item.claim.file} ${item.claim.calls.map((hop) => hop.at).join("→")}`),
   ].slice(0, 12);
   return `Current-round evidence candidates (verify freshness): ${current.length ? current.join("; ") : "none recorded"}. ` +
-    "For advanced/refuted handoff cite at least one current-round O/F/examined S or fingerprinted binary E; " +
+    "For advanced/refuted handoff cite at least one current-round O/F/examined S, fingerprinted binary E or matching-status B; " +
     "for unresolved/blocked name the missing fact. Keep research.next and handoff.nextTask to one action.";
 }
 
@@ -64,6 +67,46 @@ function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["
 
 
 export function registerSecTools(pi: ExtensionAPI): void {
+  pi.registerTool(defineTool({
+    name: "sec_binary_verify",
+    label: "Independently verify direct binary call and argument hops",
+    description: "Check a proposed x86-64 ELF path against fresh radare2 disassembly and original SHA-256. Supports straight-line rdi forwarding through direct calls to an imported function or internal function address. Indirect calls, rewritten arguments, branches, unsupported architectures and external reachability remain unknown. A B-id is internal-path evidence, never an exploit verdict by itself.",
+    promptSnippet: "sec_binary_verify — verify direct x86-64 ELF address-to-address hops",
+    parameters: Type.Object({
+      id: Type.Optional(Type.String({ description: "Read a previously recorded B-id instead of running analysis." })),
+      file: Type.Optional(Type.String({ description: "Project-relative original ELF path from sec_target." })),
+      sha256: Type.Optional(Type.String({ description: "Original ELF SHA-256 from sec_target." })),
+      source: Type.Optional(Type.Object({ kind: Type.Union([Type.Literal("parameter"), Type.Literal("argv")]),
+        at: Type.String({ description: "Function entry for parameter mode, or mov rdi,[rsi+8] for argv mode." }),
+        carrier: Type.Literal("rdi") })),
+      calls: Type.Optional(Type.Array(Type.Object({ at: Type.String({ description: "Address of a direct call instruction." }),
+        target: Type.String({ description: "Exact direct target, including PLT import for final call." }),
+        carrier: Type.Literal("rdi") }))),
+      terminal: Type.Optional(Type.Union([
+        Type.Object({ importedFunction: Type.String({ description: "Exact imported symbol, such as system, strcpy or memcpy." }) }),
+        Type.Object({ functionAddress: Type.String({ description: "Hex address of the final internal function entry." }) }),
+      ])),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.id) {
+        const found = readBinaryVerifications(root).find((item) => item.id === params.id);
+        return found ? text(JSON.stringify(found, null, 2), { binaryVerificationId: found.id }) : text(`${params.id} not found in this run`);
+      }
+      if (!params.file || !params.sha256 || !params.source || !params.calls || !params.terminal) {
+        return text("file, sha256, source, calls and terminal are required when recording a binary verification.");
+      }
+      const result = await recordBinaryVerification(root, { file: params.file, sha256: params.sha256,
+        source: params.source, calls: params.calls, terminal: params.terminal }, signal);
+      if (!result.ok) return text(result.error);
+      const proof = result.value;
+      return text(`${proof.id} · ${proof.status} · ${proof.entryScope}\n${proof.note}\n` +
+        proof.hops.map((hop) => `${hop.from} → ${hop.to}: ${hop.status} — ${hop.reason}`).join("\n") +
+        "\nThis does not establish remote reachability, authentication bypass or an exploit effect.",
+        { binaryVerificationId: proof.id, status: proof.status });
+    },
+  }));
   pi.registerTool(defineTool({
     name: "sec_artifact_scope",
     label: "Review compiled artifact groups without dropping them from the inventory",
@@ -289,7 +332,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "Record a finding in a /loopSEC run. A finding must carry checkable evidence: source file+line, a manifest-checked binary artifactLocation, an evidence excerpt, or a chain of recorded findings.",
       promptSnippet: "sec_finding — record what you found (an artifact is required)",
       promptGuidelines: [
-        "Pass `file` + `line`, `artifactLocation`, or `evidence`. A compiled artifact address needs the original SHA-256 from sec_target; it remains a lead until the full attack path is verified.",
+        "Pass `file` + `line`, `artifactLocation`, or `evidence`. A compiled artifact address needs the original SHA-256 from sec_target. Attach binaryVerificationId from sec_binary_verify for a machine-checked internal direct-call path; external entry and authentication remain separate proof obligations.",
         "`severity` is your own judgement and nothing checks it here — record what you actually believe, and omit it if you cannot judge.",
         "`preAuth` is tri-state: true (reachable without authentication), false (needs one), or omitted. Omitting it means NOT ASSESSED, which the report prints as such and does NOT count as pre-auth.",
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
@@ -306,6 +349,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         artifactLocation: Type.Optional(Type.Object({ file: Type.String(), sha256: Type.String(),
           address: Type.String({ description: "Binary address or offset, e.g. 0x401000." }),
           symbol: Type.Optional(Type.String()) }, { description: "Compiled artifact coordinate. SHA-256 must match sec_target's original artifact manifest." })),
+        binaryVerificationId: Type.Optional(Type.String({ description: "B-id from sec_binary_verify for the same original ELF; an internal path proof is not a remote exploit verdict." })),
         evidence: Type.Optional(Type.String({ description: "The verbatim artifact. Give this or `file`." })),
         severity: Type.Optional(
           Type.Union(SEVERITIES.map((s) => Type.Literal(s)), {
@@ -396,6 +440,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
           ...(typeof params.line === "number" ? { line: params.line } : {}),
           ...(params.evidence ? { evidence: params.evidence } : {}),
           ...(params.artifactLocation ? { artifactLocation: params.artifactLocation } : {}),
+          ...(params.binaryVerificationId ? { binaryVerificationId: params.binaryVerificationId } : {}),
           ...(params.severity ? { severity: params.severity as Severity } : {}),
           ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
           ...(typeof params.publicReach === "boolean" ? { publicReach: params.publicReach } : {}),
@@ -765,6 +810,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         file: Type.Optional(Type.String()),
         line: Type.Optional(Type.Number()),
         artifactLocation: Type.Optional(Type.Object({ file: Type.String(), sha256: Type.String(), address: Type.String(), symbol: Type.Optional(Type.String()) })),
+        binaryVerificationId: Type.Optional(Type.String()),
         evidence: Type.Optional(Type.String()),
         reasoning: Type.Optional(Type.String()),
         poc: Type.Optional(Type.String()),
@@ -847,6 +893,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         if (typeof params.preAuth === "boolean") patch.preAuth = params.preAuth;
         if (params.file) patch.location = { file: params.file, line: typeof params.line === "number" ? params.line : 1 };
         if (params.artifactLocation) patch.artifactLocation = params.artifactLocation;
+        if (params.binaryVerificationId) patch.binaryVerificationId = params.binaryVerificationId;
         if (params.evidence) patch.evidence = params.evidence;
         if (params.reasoning) patch.reasoning = params.reasoning;
         if (params.poc) patch.poc = params.poc;
@@ -1506,6 +1553,7 @@ pi.registerTool(
 
 /** The tool names a /loopsec brief may name, for the brief builders in loop.ts. */
 export const SEC_TOOL_NAMES = [
+  "sec_binary_verify",
   "sec_artifact_scope",
   "sec_scope",
   "sec_source_scan",

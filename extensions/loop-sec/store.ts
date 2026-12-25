@@ -1146,6 +1146,8 @@ function normalizeFinding(value: unknown): SecFinding | null {
     ...(o.authPath === "direct" || o.authPath === "bypass" ? { authPath: o.authPath } : {}),
     ...(location ? { location } : {}),
     ...(artifactLocation ? { artifactLocation } : {}),
+    ...(typeof o.binaryVerificationId === "string" && /^B-\d+$/.test(o.binaryVerificationId)
+      ? { binaryVerificationId: o.binaryVerificationId } : {}),
     ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(Array.isArray(o.executionIds) ? { executionIds: o.executionIds.filter((id): id is string => typeof id === "string" && /^E-\d+$/.test(id)) } : {}),
     ...(evidence ? { evidence } : {}),
@@ -1632,6 +1634,7 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
   if (location) patch.location = location;
   const artifactLocation = normalizeArtifactLocation(o.artifactLocation);
   if (artifactLocation) patch.artifactLocation = artifactLocation;
+  if (typeof o.binaryVerificationId === "string" && /^B-\d+$/.test(o.binaryVerificationId)) patch.binaryVerificationId = o.binaryVerificationId;
   if (typeof o.evidence === "string" && o.evidence.trim()) patch.evidence = o.evidence;
   if (typeof o.reasoning === "string" && o.reasoning) patch.reasoning = o.reasoning;
   if (typeof o.poc === "string" && o.poc) patch.poc = o.poc;
@@ -1690,6 +1693,7 @@ function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFind
     ...(patch.authPath !== undefined ? { authPath: patch.authPath } : {}),
     ...(patch.location !== undefined ? { location: patch.location } : {}),
     ...(patch.artifactLocation !== undefined ? { artifactLocation: patch.artifactLocation } : {}),
+    ...(patch.binaryVerificationId !== undefined ? { binaryVerificationId: patch.binaryVerificationId } : {}),
     ...(patch.evidence !== undefined ? { evidence: patch.evidence } : {}),
     ...(patch.reasoning !== undefined ? { reasoning: patch.reasoning } : {}),
     ...(patch.poc !== undefined ? { poc: patch.poc } : {}),

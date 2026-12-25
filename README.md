@@ -2,8 +2,8 @@
 
 A source and compiled-target audit engine for [pi](https://github.com/earendil-works/pi-coding-agent).
 Point it at a project, give it an objective, and it tracks attack surface, evidence,
-research gaps and findings in a report you can open line by line. Compiled-target paths
-remain explicitly unreviewable when no independent binary verifier can prove them.
+research gaps and findings in a report you can open line by line. The binary verifier
+can check a bounded x86-64 ELF direct-call path; paths it cannot check stay explicit gaps.
 
 **Two audit commands: `/loopsec` and `/goalsec`.** The hypothesis modes (`/goal`, `/loop`, `/hypothesis`)
 and their tools were removed — an extension whose surface lists modes it no longer
@@ -55,9 +55,11 @@ acceptance checklist for a version that is safe to run unattended.
 
 Pi's own `bash` tool remains available. Its completed calls gain an E-id passively when the host provides a result; the E-id is appended to the model-visible result. `sec_verify` treats a passive bash record without a current project-file hash, executable identity, or complete output as inconclusive. `sec_exec` streams redacted output to `artifacts/E-xxxx/tool-output.txt`, returns a bounded head/tail summary, and records the byte counts. `maxExecutionOutputBytes` bounds the retained output file; it does not make a clipped result proof of a vulnerability.
 
-An original binary location can be recorded as `artifactLocation={file,sha256,address,symbol?}` after `sec_target` fingerprints it. Binary addresses remain source-check blind spots until an independent binary path verifier can establish the complete attack path. `sec_verify` now requires a predeclared checkable `expectOutput` to mark a command as reproduced; exit code alone is inconclusive. Existing exit-only verification records are re-evaluated as inconclusive when read. `maxActiveMs=0` keeps the active time budget uncapped; set it through `/goalsec config` to pause a long run after a chosen number of milliseconds.
+An original binary location can be recorded as `artifactLocation={file,sha256,address,symbol?}` after `sec_target` fingerprints it. `sec_binary_verify` checks the original x86-64 ELF against fresh radare2 disassembly. Give it a parameter entry or local `argv[1]` binding, one to eight exact direct-call addresses and targets, and a final imported symbol or internal function address. It checks straight-line `rdi` forwarding and writes a B-id with per-hop results and the backend hash. A finding can attach that B-id only if its address appears in the checked path of the same original artifact. Branches, indirect calls, register or memory transformations, unsupported architectures, external reachability, authentication, and exploit effects remain unproved. `sec_verify` requires a predeclared checkable `expectOutput` to mark a command as reproduced; exit code alone is inconclusive. Existing exit-only verification records are re-evaluated as inconclusive when read. `maxActiveMs=0` keeps the active time budget uncapped; set it through `/goalsec config` to pause a long run after a chosen number of milliseconds.
 
 A successful binary E-id tied to the current original artifact hash may support `sec_research` handoff and relevant coverage; it never establishes an address-to-address attack path on its own. `sec_target` ranks objective-named services ahead of runtime libraries. For a targeted objective, unexamined library/runtime artifacts are listed as **deferred, not reviewed**. `sec_artifact_scope` can record a hashed group disposition with a reason and supporting evidence; services and applications remain individually reviewable.
+
+`sec_binary_verify` records `supported`, `unknown`, or `refuted` for the proposed internal path. A supported B-id proves those exact hops, not every path in the binary and not a complete RCE goal. Use the normal Pi tools or `sec_exec` to obtain candidate addresses; the verifier re-reads the original ELF independently. A changed artifact hash invalidates the proof at report time.
 
 `maxArtifactBytes=0` likewise leaves per-run artifact storage uncapped. Set a positive byte budget to pause before another round once retained artifact files reach it; the plugin does not delete evidence.
 
@@ -76,6 +78,7 @@ For objectives explicitly asking for comprehensive coverage, `sec_scope` tracks 
 | `sec_recon` | the ONE recon pass; sets the ceiling of what the run can see |
 | `sec_surface` | enumerate the attack surface — a COORDINATE, never a claim |
 | `sec_finding` | record a finding — **must carry source `file:line`, a manifest-checked binary coordinate, or an evidence excerpt** |
+| `sec_binary_verify` | independently check bounded x86-64 ELF direct-call and `rdi` forwarding hops, recording a B-id |
 | `sec_clear` | mark an item examined and guarded. The reason must NAME the guard, `file`+`line` must point at it |
 | `sec_dig` | hand the SAME item another bounded round |
 | `sec_reopen` | withdraw a clearance: the guard does not actually hold |

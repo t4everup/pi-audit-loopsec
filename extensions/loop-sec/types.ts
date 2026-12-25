@@ -2020,6 +2020,8 @@ export interface SecFinding {
   location?: EvidenceLocation;
   /** Binary/decompiler coordinate tied to the original artifact hash. */
   artifactLocation?: ArtifactAddress;
+  /** Independent x86-64 address/call verification record; it does not prove remote entry. */
+  binaryVerificationId?: string;
   /** Source files as they were when the finding was recorded. */
   sourceFingerprints?: { file: string; fingerprint: string }[];
   /** Recorded local executions supporting this finding. Retrieve with sec_exec id=E-xxxx. */
@@ -2338,6 +2340,7 @@ export interface SecFindingPatch {
   authPath?: "direct" | "bypass";
   location?: EvidenceLocation;
   artifactLocation?: ArtifactAddress;
+  binaryVerificationId?: string;
   evidence?: string;
   reasoning?: string;
   poc?: string;

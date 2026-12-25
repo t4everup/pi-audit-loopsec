@@ -67,6 +67,7 @@ import { artifactHashMatches, readTargetManifest, targetManifestFresh } from "./
 import { mergeSourceScans } from "./sourceScan.js";
 import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
 import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
+import { binaryProofContainsAddress, readBinaryVerifications, type BinaryPathVerification } from "./binaryPathVerifier.js";
 import {
   allowDestructiveProbesOf,
   coverageEveryRoundsOf,
@@ -279,6 +280,7 @@ export interface FindingInput {
   file?: string;
   line?: number;
   artifactLocation?: ArtifactAddress;
+  binaryVerificationId?: string;
   evidence?: string;
   reasoning?: string;
   poc?: string;
@@ -334,6 +336,7 @@ export function validateFinding(input: FindingInput): Result<FindingInput> {
     typeof artifact.sha256 === "string" && /^[a-f0-9]{64}$/.test(artifact.sha256) &&
     typeof artifact.address === "string" && /^0x[0-9a-f]+$/i.test(artifact.address));
   if (artifact && !hasArtifactAddress) errors.push("artifactLocation requires a file, SHA-256 and hexadecimal address");
+  if (input.binaryVerificationId && !/^B-\d+$/.test(input.binaryVerificationId)) errors.push("binaryVerificationId must be a B-id from sec_binary_verify");
   if (input.executionIds && (!Array.isArray(input.executionIds) || input.executionIds.some((id) => typeof id !== "string" || !/^E-\d+$/.test(id)))) {
     errors.push("executionIds must contain E-xxxx ids");
   }
@@ -426,6 +429,14 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
       item.file === input.artifactLocation!.file && item.sha256 === input.artifactLocation!.sha256)) {
     return { ok: false, errors: ["artifactLocation must match an original artifact in the current target manifest; run sec_target to refresh"] };
   }
+  if (input.binaryVerificationId) {
+    const record = readBinaryVerifications(projectRoot).find((item) => item.id === input.binaryVerificationId);
+    if (!record || !input.artifactLocation || record.claim.file !== input.artifactLocation.file ||
+        record.claim.sha256 !== input.artifactLocation.sha256 ||
+        !binaryProofContainsAddress(record, input.artifactLocation.address)) {
+      return { ok: false, errors: ["binaryVerificationId must refer to a B-id containing this address in the exact original artifact"] };
+    }
+  }
   const knownExecutions = new Set(readExecutions(projectRoot).map((record) => record.id));
   const unknownExecutions = (input.executionIds ?? []).filter((id) => !knownExecutions.has(id));
   if (unknownExecutions.length > 0) return { ok: false, errors: [`unknown execution IDs: ${unknownExecutions.join(", ")}`] };
@@ -506,6 +517,7 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
       ? { location: { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } }
       : {}),
     ...(input.artifactLocation ? { artifactLocation: input.artifactLocation } : {}),
+    ...(input.binaryVerificationId ? { binaryVerificationId: input.binaryVerificationId } : {}),
     ...(findingSourceFingerprints.length > 0 ? { sourceFingerprints: findingSourceFingerprints } : {}),
     ...(typeof input.evidence === "string" && input.evidence ? { evidence: input.evidence } : {}),
     ...(typeof input.reasoning === "string" && input.reasoning ? { reasoning: input.reasoning } : {}),
@@ -544,6 +556,14 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
   if (patch.artifactLocation && !readTargetManifest(projectRoot)?.artifacts.some((item) =>
       item.file === patch.artifactLocation!.file && item.sha256 === patch.artifactLocation!.sha256)) {
     return { ok: false, errors: ["artifactLocation must match the current target manifest"] };
+  }
+  if (patch.binaryVerificationId || (patch.artifactLocation && existing.binaryVerificationId)) {
+    const artifact = patch.artifactLocation ?? existing.artifactLocation;
+    const record = readBinaryVerifications(projectRoot).find((item) => item.id === (patch.binaryVerificationId ?? existing.binaryVerificationId));
+    if (!artifact || !record || record.claim.file !== artifact.file || record.claim.sha256 !== artifact.sha256 ||
+        !binaryProofContainsAddress(record, artifact.address)) {
+      return { ok: false, errors: ["binaryVerificationId must contain this finding's address in the current original artifact"] };
+    }
   }
   // The artifact requirement holds on UPDATE too, or a patch could erase the only thing a
   // reader can check. A CHAIN is the one exception, and it is the same exception everywhere
@@ -1156,7 +1176,7 @@ export function recallRecords(snapshot: TreeSnapshot, query: string, limit = 20)
     hits.push({ id: o.id, kind: "observation", round: o.round, line: clip(o.text, 200), ...where(o.location) });
   }
   for (const f of snapshot.findings) {
-    const hay = [f.title, f.id, f.category, f.reasoning ?? "", f.location?.file ?? "", f.artifactLocation?.file ?? "", f.artifactLocation?.address ?? "", ...(f.executionIds ?? []), f.evidence ?? ""].join(" ");
+    const hay = [f.title, f.id, f.category, f.reasoning ?? "", f.location?.file ?? "", f.artifactLocation?.file ?? "", f.artifactLocation?.address ?? "", f.binaryVerificationId ?? "", ...(f.executionIds ?? []), f.evidence ?? ""].join(" ");
     if (!matches(hay)) continue;
     hits.push({
       id: f.id,
@@ -1233,6 +1253,7 @@ export function showRecord(
         `认证：${f.preAuth === true ? "认证前" : f.preAuth === false ? "需要认证" : "未判断"}`,
         f.location ? `位置：${f.location.file}:${f.location.line}` : "",
         f.artifactLocation ? `交付物位置：${f.artifactLocation.file}@${f.artifactLocation.address} sha256=${f.artifactLocation.sha256}${f.artifactLocation.symbol ? ` symbol=${f.artifactLocation.symbol}` : ""}` : "",
+        f.binaryVerificationId ? `二进制逐跳核验：${f.binaryVerificationId}（内部路径；外部入口另证）` : "",
         f.executionIds?.length ? `执行证据：${f.executionIds.join(", ")}` : "",
         "",
         `**${f.title}**`,
@@ -1488,6 +1509,16 @@ function verifyIntermediateHandoff(projectRoot: string, from: SecFindingStep, to
 
 /** Every adjacent transition needs independent, located evidence at both ends. */
 function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: string): string[] {
+  if (f.artifactLocation && projectRoot) {
+    const proof = f.binaryVerificationId ? readBinaryVerifications(projectRoot).find((item) => item.id === f.binaryVerificationId) : undefined;
+    if (!proof || proof.claim.file !== f.artifactLocation.file || proof.claim.sha256 !== f.artifactLocation.sha256 ||
+        !binaryProofContainsAddress(proof, f.artifactLocation.address) ||
+        !artifactHashMatches(projectRoot, f.artifactLocation.file, f.artifactLocation.sha256)) {
+      return ["二进制地址链缺少当前原文件哈希匹配的 B-id 独立核验结果"];
+    }
+    if (proof.status !== "supported") return [`二进制逐跳核验 ${proof.status}：${proof.note}`];
+    return ["二进制内部直接调用与参数传递已独立核验；外部请求入口、认证边界和实际执行效果仍需分别证明"];
+  }
   if (!locatedChain(f)) return ["缺少从入口到结果的可定位完整路径"];
   const gaps: string[] = [];
   if (projectRoot) {
@@ -1783,7 +1814,21 @@ function executionEvidence(projectRoot: string, id: string): { record: Execution
   return artifacts.length > 0 ? { record, artifacts } : undefined;
 }
 
+function binaryResult(projectRoot: string, id: string): BinaryPathVerification | undefined {
+  if (!/^B-\d+$/.test(id)) return undefined;
+  const record = readBinaryVerifications(projectRoot).find((item) => item.id === id);
+  return record && artifactHashMatches(projectRoot, record.claim.file, record.claim.sha256)
+    ? record : undefined;
+}
+
+function binaryEvidence(projectRoot: string, id: string): BinaryPathVerification | undefined {
+  const record = binaryResult(projectRoot, id);
+  return record?.status === "supported" ? record : undefined;
+}
+
 function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id: string): { file: string; sha256: string }[] {
+  const binary = binaryResult(projectRoot, id);
+  if (binary) return [{ file: binary.claim.file, sha256: binary.claim.sha256 }];
   const finding = snapshot.findings.find((item) => item.id === id);
   if (finding?.artifactLocation && locatedEvidenceExists(snapshot, projectRoot, id)) {
     return [{ file: finding.artifactLocation.file, sha256: finding.artifactLocation.sha256 }];
@@ -1792,6 +1837,7 @@ function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id:
 }
 
 function recordedEvidence(snapshot: TreeSnapshot, id: string, projectRoot?: string): boolean {
+  if (/^B-\d+$/.test(id)) return Boolean(projectRoot && binaryResult(projectRoot, id));
   if (/^E-\d+$/.test(id)) return Boolean(projectRoot && executionEvidence(projectRoot, id));
   if (snapshot.observations.some((o) => o.id === id && (o.location || (o.files?.length ?? 0) > 0))) return true;
   if (snapshot.findings.some((f) => f.id === id && (f.location || f.artifactLocation || f.evidence || (f.path?.length ?? 0) > 0))) return true;
@@ -1809,9 +1855,11 @@ function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[], proj
     if (item.status !== "open" && !item.note?.trim()) errors.push(`${item.axis} needs a disposition note`);
     if ((item.status === "assessed" || item.status === "excluded") &&
         (!item.evidenceIds?.length || item.evidenceIds.some((id) =>
+          (/^B-/.test(id) && (item.axis !== "flow" && item.axis !== "sink" ||
+            !projectRoot || !binaryEvidence(projectRoot, id))) ||
           ((item.axis === "deployment" || item.axis === "baseline") && /^E-/.test(id)) ||
           !recordedEvidence(snapshot, id, projectRoot)))) {
-      errors.push(`${item.axis} needs recorded, locatable evidence IDs (O-, F-, examined S-, or fingerprinted binary E-)`);
+      errors.push(`${item.axis} needs matching located evidence (B-id only proves binary flow/sink, not entry, auth or deployment)`);
     }
   }
   return errors;
@@ -1835,6 +1883,10 @@ function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads:
       if (hop.evidenceIds?.some((id) => !recordedEvidence(snapshot, id, projectRoot)) ||
           (hop.status !== "missing" && !hop.evidenceIds?.length)) {
         errors.push(`${thread.id} hop ${hop.from} → ${hop.to} needs located evidence`);
+      }
+      if (projectRoot && hop.status !== "missing" && hop.evidenceIds?.some((id) => /^B-\d+$/.test(id) &&
+          binaryResult(projectRoot, id)?.status !== hop.status)) {
+        errors.push(`${thread.id} hop ${hop.from} → ${hop.to} cites a B-id with the wrong verdict`);
       }
     }
     if (thread.status === "closed" && thread.hops?.some((hop) => hop.status === "missing")) {
@@ -1918,16 +1970,21 @@ export function recordResearch(
       errors.push("an unresolved or blocked handoff must name the missing fact or condition");
     }
     if ((status === "advanced" || status === "refuted") && evidenceIds.length > 0 &&
-        !evidenceIds.some((id) => (executionEvidence(projectRoot, id)?.record.round ??
+        !evidenceIds.some((id) => (binaryResult(projectRoot, id)?.round ??
+          executionEvidence(projectRoot, id)?.record.round ??
           snapshot.observations.find((item) => item.id === id)?.round ??
           snapshot.findings.find((item) => item.id === id)?.round ??
           snapshot.surfaces.find((item) => item.id === id)?.round) === loop.round)) {
       errors.push("an advanced or refuted handoff needs at least one evidence record from this round");
     }
     if (evidenceIds.some((id) => !recordedEvidence(snapshot, id, projectRoot) || !locatedEvidenceExists(snapshot, projectRoot, id))) {
-      errors.push("handoff.evidenceIds must cite existing locatable evidence: current source or an E-id bound to the current original artifact hash");
+      errors.push("handoff.evidenceIds must cite existing locatable evidence: current source, a fingerprinted E-id, or a current-hash B-id for the original artifact");
     }
-    const sourceIds = evidenceIds.filter((id) => !/^E-\d+$/.test(id) &&
+    if ((status === "advanced" || status === "refuted") && evidenceIds.some((id) => /^B-\d+$/.test(id) &&
+        binaryResult(projectRoot, id)?.status !== (status === "advanced" ? "supported" : "refuted"))) {
+      errors.push(`handoff ${status} cannot cite a B-id whose result is not ${status === "advanced" ? "supported" : "refuted"}`);
+    }
+    const sourceIds = evidenceIds.filter((id) => !/^[EB]-\d+$/.test(id) &&
       !snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation));
     const files = [...new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id)).filter((file): file is string => Boolean(file)))];
     const evidenceFiles = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
@@ -1967,7 +2024,8 @@ export function recordResearch(
         old.artifactFingerprints?.some((stamp) => !artifactHashMatches(projectRoot, stamp.file, stamp.sha256))));
     if (oldNeedsRefresh &&
         (item.status === "assessed" || item.status === "excluded") &&
-        !item.evidenceIds.some((id) => (executionEvidence(projectRoot, id)?.record.round ??
+        !item.evidenceIds.some((id) => (binaryResult(projectRoot, id)?.round ??
+          executionEvidence(projectRoot, id)?.record.round ??
           snapshot.observations.find((observation) => observation.id === id)?.round ??
           snapshot.findings.find((finding) => finding.id === id)?.round ??
           snapshot.surfaces.find((surface) => surface.id === id)?.round) === loop.round)) {
@@ -2147,6 +2205,7 @@ export function findingEvidenceState(f: SecFinding, requireReproduced = false): 
   const gates = (f.blockers ?? []).length;
   if (gates > 0) return "blocked";
   if ((f.assumptions ?? []).length > 0) return "suspected";
+  if (f.artifactLocation && !f.location && f.verification?.verdict !== "reproduced") return "suspected";
   if (requireReproduced && f.verification?.verdict !== "reproduced") return "suspected";
   // An artifact is the floor for "confirmed": without a location or an excerpt there is nothing to check.
   const hasArtifact = Boolean(f.location) || Boolean(f.artifactLocation) || Boolean(f.evidence);
@@ -2459,6 +2518,7 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
 
 /** A binary execution is located by the current original artifact hash, never by prose alone. */
 function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: string): boolean {
+  if (/^B-\d+$/.test(id)) return Boolean(binaryResult(projectRoot, id));
   if (/^E-\d+$/.test(id)) return Boolean(executionEvidence(projectRoot, id));
   const finding = snapshot.findings.find((item) => item.id === id);
   if (finding?.artifactLocation) {
@@ -2572,6 +2632,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       if (!freshness.fresh) gaps.push(`目标清单已过期：${freshness.reason}；重新调用 sec_target`);
       if (manifest.truncated) blindSpots.push(`交付物清单未扫完：${manifest.reason ?? "达到扫描预算"}`);
       const executions = readExecutions(projectRoot, runDir);
+      const binaryVerifications = readBinaryVerifications(projectRoot, runDir);
       const broad = broadAuditObjective(loop.objective);
       const dispositions = readArtifactDispositions(projectRoot, runDir).filter((item) => dispositionCurrent(projectRoot, manifest, item));
       const pendingArtifacts: typeof manifest.artifacts = [];
@@ -2579,7 +2640,10 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       const deferredArtifacts: typeof manifest.artifacts = [];
       let excludedArtifacts = 0;
       for (const artifact of manifest.artifacts) {
-        const examined = executions.some((record) => record.exitCode === 0 && !record.timedOut &&
+        const examined = binaryVerifications.some((record) => record.status === "supported" &&
+          record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
+          artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
+          executions.some((record) => record.exitCode === 0 && !record.timedOut &&
           (record.output.trim().length > 0 || record.artifacts.length > 0) && record.inputHashes.some((input) =>
           input.file === artifact.file && artifact.sha256 && input.sha256 === artifact.sha256));
         if (examined) continue;
@@ -2597,11 +2661,15 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       if (unavailableArtifacts.length > 0) blindSpots.push(`${unavailableArtifacts.length} 个编译产物缺少可用工具：${unavailableArtifacts.slice(0, 4).map((item) => `${item.file} → ${item.suggestedTool}`).join("、")}${unavailableArtifacts.length > 4 ? " 等" : ""}`);
       if (deferredArtifacts.length > 0) deferred.push(`${deferredArtifacts.length} 个依赖/运行时交付物按本次目标延后：${deferredArtifacts.slice(0, 4).map((item) => item.file).join("、")}${deferredArtifacts.length > 4 ? " 等" : ""}`);
       if (excludedArtifacts > 0) deferred.push(`${excludedArtifacts} 个编译产物依照已记录的成组排除依据不纳入本次目标`);
-      if ([...pendingArtifacts, ...unavailableArtifacts].some((artifact) =>
-          ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind)) ||
-          manifest.artifacts.some((artifact) => (broad || artifact.priority <= 3) &&
-          ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind))) {
-        blindSpots.push("编译产物的地址/反编译路径尚无独立逐跳核验规则；工具输出只能作为人工复核线索");
+      const relevantBinary = manifest.artifacts.filter((artifact) => (broad || artifact.priority <= 3) &&
+        ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind));
+      const uncheckedBinary = relevantBinary.filter((artifact) => !binaryVerifications.some((record) =>
+        record.status === "supported" && record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
+        artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)));
+      if (uncheckedBinary.length > 0) {
+        blindSpots.push(`${uncheckedBinary.length} 个目标编译产物尚无当前哈希的独立地址逐跳结果：${uncheckedBinary.slice(0, 3).map((item) => item.file).join("、")}${uncheckedBinary.length > 3 ? " 等" : ""}；x86-64 ELF 直连路径可用 sec_binary_verify，未覆盖的路径仍为盲区`);
+      } else if (relevantBinary.length > 0) {
+        blindSpots.push("目标二进制至少一条内部直连路径已核验；其它路径、外部输入来源、认证门槛与实际执行效果仍需分别证明");
       }
       if (broad) {
         const plan = scopePlan(manifest, loop.objective);
@@ -2669,7 +2737,9 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
     !finding.pursuitClosed && depthReasons(finding, false, authGateRelevant(snapshot)).length > 0);
   if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
   if (inventory) {
-    if (inventory.scannedFiles === 0) blindSpots.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
+    if (inventory.scannedFiles === 0 && !(projectRoot && readTargetManifest(projectRoot, runDir)?.artifactCount)) {
+      blindSpots.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
+    }
     if (inventory.truncated) blindSpots.push(`源码候选点扫描未完成：${inventory.reason || "达到扫描预算"}`);
     const withoutVerifier = inventory.languageCoverage.filter((item) => item.checks.length === 0);
     if (withoutVerifier.length > 0) blindSpots.push(`语言逐跳核验未覆盖：${withoutVerifier.map((item) => `${item.language} ${item.files} 文件`).join("、")}`);
@@ -2688,7 +2758,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         gaps.push(`${axis} 引用的项目文件或行号未核实（编译产物 E-id 也需原文件哈希匹配）`);
       }
       if (item && (item.status === "assessed" || item.status === "excluded")) {
-        const files = [...new Set(item.evidenceIds.filter((id) => !/^E-\d+$/.test(id))
+        const files = [...new Set(item.evidenceIds.filter((id) => !/^[EB]-\d+$/.test(id))
           .flatMap((id) => evidenceSourceFiles(snapshot, id)))];
         const stamps = item.sourceFingerprints ?? [];
         const artifacts = item.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id));
@@ -5768,7 +5838,7 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   if (!handoff && !task) return "";
   const lines = ["## 下一轮任务卡"];
   if (handoff) {
-    const sourceIds = handoff.evidenceIds.filter((id) => !/^E-\d+$/.test(id) &&
+    const sourceIds = handoff.evidenceIds.filter((id) => !/^[EB]-\d+$/.test(id) &&
       !snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation));
     const citedFiles = new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id)));
     const currentArtifacts = projectRoot ? handoff.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id)) : [];
@@ -6035,7 +6105,7 @@ export function renderResearchBrief(
   }
 
   if (snapshot.roundRecords.length < 2) {
-    lines.push("先用 `sec_target` 识别源码、编译交付物和工具；用 `sec_skill` 按问题选择并加载本机 skill；需要执行构建、反编译或测试时可用 `sec_exec` 留存 E-id 证据，也可使用 Pi 自带工具。发现交付物时不要只审其旁边的源码。");
+    lines.push("先用 `sec_target` 识别源码、编译交付物和工具；用 `sec_skill` 按问题选择并加载本机 skill；需要执行构建、反编译或测试时可用 `sec_exec` 留存 E-id 证据，也可使用 Pi 自带工具。对 x86-64 ELF 的直接调用链可用 `sec_binary_verify` 独立核对地址与参数，B-id 只证明内部直连跳，外部入口和认证另证。");
     lines.push("");
   }
   if (broadAuditObjective(objective)) {
@@ -6078,7 +6148,7 @@ export function renderResearchBrief(
   // Not a workflow. Each is an option, and the state beside it is why choosing it is cheap or expensive now.
   lines.push("");
   if (compact) {
-    lines.push("工具：读源码；sec_target 识别目标；sec_skill 按问题加载方法；sec_source_scan 补扫超预算目录；sec_exec 运行并留存工具证据；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
+    lines.push("工具：读源码；sec_target 识别目标；sec_skill 按问题加载方法；sec_source_scan 补扫超预算目录；sec_exec 运行并留存工具证据；sec_binary_verify 核对 ELF 直连跳；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
   } else {
     lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
     lines.push("| 能力 | 现在用它值不值 |");
@@ -6087,6 +6157,7 @@ export function renderResearchBrief(
       `| 读文件 / 搜索 / 跑命令 | 永远可用，不产生记录。**读完的结论要用工具写下来，否则下一轮它就没了。** |`,
     );
     lines.push("| `sec_target` / `sec_exec` | 识别源码与交付物；在没有 finding 时也可运行工具并保留 E-id、输出与产物。 | ");
+    lines.push("| `sec_binary_verify` | 对 x86-64 ELF 直接调用和 rdi 参数逐跳机器核验；间接跳/守卫未知不算证明。 | ");
     lines.push("| `sec_skill` | 按当前语言和问题推荐已安装的 skill，只读取当下需要的一份并记录版本。 | ");
     lines.push("| `sec_source_scan` | 根目录扫描超预算时分目录继续，保留文件指纹；旧分片源码改变后需重扫。 | ");
     lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置和逐跳证据后再记录 finding。 | ");
@@ -7337,6 +7408,7 @@ function renderSecFinding(
   const meta: string[] = [];
   if (f.location) meta.push(`\`${f.location.file}:${f.location.line}\``);
   if (f.artifactLocation) meta.push(`\`${f.artifactLocation.file}@${f.artifactLocation.address}\` (${f.artifactLocation.sha256.slice(0, 12)})${f.artifactLocation.symbol ? ` ${f.artifactLocation.symbol}` : ""}`);
+  if (f.binaryVerificationId) meta.push(`二进制逐跳核验 \`${f.binaryVerificationId}\``);
   meta.push(
     `${t.authShort}${f.preAuth === true ? t.authPre : f.preAuth === false ? t.authPost : t.authUnassessed}`,
   );
