@@ -133,6 +133,9 @@ import { secToolCallCount } from "./activity.js";
 import { adoptableAssets, loadProjectAssets, projectStamp } from "./assets.js";
 import { acquireTurnLock, releaseTurnLock } from "./lock.js";
 import { contractPath, ensureContractFile, renderContractDigest, renderContractFull, renderGoalResearchContract } from "./contract.js";
+import { discoverTarget, saveTargetManifest } from "./targetManifest.js";
+import { artifactDiskUsage } from "./execution.js";
+import { usageTotalUsd } from "./usage.js";
 import {
   SEC_DIG_BUDGET,
   renderGoalBlock,
@@ -552,6 +555,10 @@ export function startLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Sta
   };
   if (!writeLoop(projectRoot, loop, at, opts.runDir)) {
     return { ok: false, errors: ["the loop state could not be written — nothing changed"] };
+  }
+  if (Array.isArray(opts.goals)) {
+    try { saveTargetManifest(projectRoot, discoverTarget(projectRoot, 8_000, opts.objective), opts.runDir); }
+    catch { /* The research brief will surface a missing manifest and ask for sec_target. */ }
   }
   return { ok: true, errors: [], loop };
 }
@@ -2247,6 +2254,29 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   //
   // Placed BEFORE the plateau so the pause is the operator's instruction taking
   // effect, not an accident of the well running dry at the same moment.
+  const maxActiveMs = loadSettings(projectRoot).settings.maxActiveMs;
+  if (maxActiveMs > 0 && (loopTiming(current, Date.parse(at))?.activeMs ?? 0) >= maxActiveMs) {
+    const spent: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at,
+      pausedReason: `Active audit time budget (${formatDuration(maxActiveMs)}) reached. Raise maxActiveMs with /${Array.isArray(current.goals) ? "goalsec" : "loopsec"} config and resume to continue.` };
+    writeLoop(projectRoot, spent, at);
+    return { action: "paused", reason: spent.pausedReason!, round: current.round, previous };
+  }
+  const maxArtifactBytes = loadSettings(projectRoot).settings.maxArtifactBytes;
+  const usedArtifactBytes = maxArtifactBytes > 0 ? artifactDiskUsage(projectRoot) : 0;
+  if (maxArtifactBytes > 0 && usedArtifactBytes >= maxArtifactBytes) {
+    const spent: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at,
+      pausedReason: `Audit artifact storage reached ${usedArtifactBytes} bytes (budget ${maxArtifactBytes}). Raise maxArtifactBytes or inspect the run's artifacts before resuming.` };
+    writeLoop(projectRoot, spent, at);
+    return { action: "paused", reason: spent.pausedReason!, round: current.round, previous };
+  }
+  const maxCostCents = loadSettings(projectRoot).settings.maxCostCents;
+  const spentCostUsd = maxCostCents > 0 ? usageTotalUsd(projectRoot) : 0;
+  if (maxCostCents > 0 && spentCostUsd * 100 >= maxCostCents) {
+    const spent: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at,
+      pausedReason: `Model cost reached $${spentCostUsd.toFixed(4)} (budget ${maxCostCents} cents). Raise maxCostCents before resuming.` };
+    writeLoop(projectRoot, spent, at);
+    return { action: "paused", reason: spent.pausedReason!, round: current.round, previous };
+  }
   if (typeof current.pauseAfterRound === "number" && current.round >= current.pauseAfterRound) {
     const spent: AuditLoopState = {
       ...current,

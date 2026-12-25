@@ -6,7 +6,7 @@
  * commands that no longer exist is how a model starts driving a mode that is not
  * there.
  *
- * The seven tools below are the whole sec round loop: recon → surface → analyze.
+ * The sec tools cover research records, target/skill discovery and recorded execution.
  * The ONE hard rule lives in validateFinding (sec.ts): a finding carries an
  * artifact, or it is not recorded.
  */
@@ -23,9 +23,15 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
+import { readExecutions, runExecution } from "./execution.js";
+import { discoverTarget, readTargetManifest, saveTargetManifest } from "./targetManifest.js";
+import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from "./skillRouter.js";
+import { recordSourceScan } from "./sourceScan.js";
+import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
+import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 
 // The activity counter lives in activity.ts, which imports nothing: a test that needs it must not
 // pull in the host SDK through this file. Third time this bit, so the seam is now structural.
@@ -39,10 +45,203 @@ function projectRootOf(ctx: ExtensionContext): string {
   return ctx.cwd;
 }
 
+function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["snapshot"]): string {
+  const round = snapshot.loop?.round ?? 0;
+  const current = [
+    ...snapshot.observations.filter((item) => item.round === round).map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : (item.files ?? []).join(", ")}`),
+    ...snapshot.findings.filter((item) => item.round === round).map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : item.artifactLocation ? `${item.artifactLocation.file}@${item.artifactLocation.address}` : "evidence excerpt"}`),
+    ...snapshot.surfaces.filter((item) => item.round === round && (item.status === "examined" || item.status === "cleared"))
+      .map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : "unlocated"}`),
+    ...readExecutions(root).filter((item) => item.round === round && item.exitCode === 0 && item.inputHashes.length > 0)
+      .map((item) => `${item.id} ${item.inputHashes.map((file) => file.file).join(", ")}`),
+  ].slice(0, 12);
+  return `Current-round evidence candidates (verify freshness): ${current.length ? current.join("; ") : "none recorded"}. ` +
+    "For advanced/refuted handoff cite at least one current-round O/F/examined S or fingerprinted binary E; " +
+    "for unresolved/blocked name the missing fact. Keep research.next and handoff.nextTask to one action.";
+}
+
 
 
 
 export function registerSecTools(pi: ExtensionAPI): void {
+  pi.registerTool(defineTool({
+    name: "sec_artifact_scope",
+    label: "Review compiled artifact groups without dropping them from the inventory",
+    description: "Show compiled artifact roles and priorities, or defer/exclude a complete library/runtime group with a reason, current original hashes and evidence. Services stay individually reviewable. This does not prove a vulnerability path.",
+    promptSnippet: "sec_artifact_scope — inspect or disposition grouped compiled artifacts",
+    parameters: Type.Object({
+      role: Type.Optional(Type.Union([Type.Literal("service"), Type.Literal("application"), Type.Literal("plugin"),
+        Type.Literal("library"), Type.Literal("runtime"), Type.Literal("unknown")])),
+      status: Type.Optional(Type.Union([Type.Literal("deferred"), Type.Literal("excluded")])),
+      reason: Type.Optional(Type.String()),
+      evidenceIds: Type.Optional(Type.Array(Type.String())),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const manifest = readTargetManifest(root);
+      if (!manifest) return text("Target manifest missing; call sec_target first.");
+      if (params.role && params.status) {
+        const snapshot = loadSec(root).snapshot;
+        const known = new Set([...snapshot.observations.map((item) => item.id), ...snapshot.findings.map((item) => item.id),
+          ...snapshot.surfaces.map((item) => item.id), ...readExecutions(root).map((item) => item.id)]);
+        const unknown = (params.evidenceIds ?? []).filter((id) => !known.has(id));
+        if (unknown.length > 0) return text(`Unknown evidence IDs: ${unknown.join(", ")}`);
+        if (params.status === "excluded") {
+          const groupFiles = new Set(manifest.artifacts.filter((item) => item.role === params.role).map((item) => item.file));
+          const linked = (params.evidenceIds ?? []).some((id) => readExecutions(root).find((run) => run.id === id)?.inputHashes.some((file) => groupFiles.has(file.file)) ||
+            snapshot.observations.find((item) => item.id === id)?.files?.some((file) => groupFiles.has(file)));
+          if (!linked) return text("Excluding a dependency group needs an E-id or located observation tied to a file in that group.");
+        }
+        const result = recordArtifactDisposition(root, manifest, { role: params.role, status: params.status,
+          reason: params.reason ?? "", evidenceIds: params.evidenceIds });
+        return result.ok ? text(`${result.value.role}: ${result.value.status} ${result.value.artifacts.length} original artifacts; full hashes retained.`) : text(result.error);
+      }
+      const reviews = readArtifactDispositions(root);
+      const roles = [...new Set(manifest.artifacts.map((item) => item.role))];
+      return text(roles.map((role) => {
+        const group = manifest.artifacts.filter((item) => item.role === role);
+        const review = reviews.find((item) => item.role === role);
+        return `${role}: ${group.length} artifact(s), priority ${Math.min(...group.map((item) => item.priority))}, ${review?.status ?? "open"}${review ? ` — ${review.reason}` : ""}`;
+      }).join("\n") || "No compiled artifacts.");
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_scope",
+    label: "Review a broad goal's module and vulnerability-class scope",
+    description: "Show the automatically proposed module and vulnerability-class checklist for a broad audit, or record an assessed/excluded item with located O/F/S/E evidence. One goal hit does not close unchecked scope.",
+    promptSnippet: "sec_scope — inspect or update the broad-audit scope checklist",
+    parameters: Type.Object({
+      kind: Type.Optional(Type.Union([Type.Literal("module"), Type.Literal("category")])),
+      name: Type.Optional(Type.String()),
+      status: Type.Optional(Type.Union([Type.Literal("assessed"), Type.Literal("excluded")])),
+      evidenceIds: Type.Optional(Type.Array(Type.String())),
+      note: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const snapshot = loadSec(root).snapshot;
+      const manifest = readTargetManifest(root);
+      if (!manifest) return text("Target manifest is missing; run sec_target first.");
+      const plan = scopePlan(manifest, snapshot.loop?.objective ?? "");
+      if (params.kind && params.name && params.status) {
+        const known = new Set([...snapshot.findings.map((item) => item.id), ...snapshot.observations.map((item) => item.id),
+          ...snapshot.surfaces.map((item) => item.id), ...readExecutions(root).map((item) => item.id)]);
+        const unknown = (params.evidenceIds ?? []).filter((id) => !known.has(id));
+        if (unknown.length > 0) return text(`Unknown evidence IDs: ${unknown.join(", ")}`);
+        const result = recordScopeReview(root, plan, { kind: params.kind, name: params.name, status: params.status,
+          evidenceIds: params.evidenceIds ?? [], note: params.note ?? "" });
+        return result.ok ? text(`Scope ${result.review.kind}:${result.review.name} ${result.review.status} with ${result.review.evidenceIds.join(", ")}`) : text(result.error);
+      }
+      if (plan.length === 0) return text("This objective does not request comprehensive scope accounting.");
+      const reviews = readScopeReviews(root);
+      return text(plan.map((item) => {
+        const review = reviews.find((entry) => entry.kind === item.kind && entry.name === item.name);
+        return `${item.kind}:${item.name} — ${review ? `${review.status} (${review.evidenceIds.join(", ")})` : "open"}`;
+      }).join("\n"), { scopeItems: plan.length, reviewed: reviews.length });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_source_scan",
+    label: "Resume source candidate scanning in one directory",
+    description: "Scan a project-relative directory as a bounded shard, record file hashes and candidate sites, and merge fresh shards into /goalsec scope. Use this when the root scan hits its file or line budget. A candidate is a review prompt, not a finding.",
+    promptSnippet: "sec_source_scan — continue a truncated source scan by subdirectory",
+    parameters: Type.Object({ subPath: Type.String({ description: "Project-relative directory to scan, such as src/auth or app/modules." }) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const terms = goalScanTerms(loadSec(root).snapshot);
+      const result = recordSourceScan(root, params.subPath, terms.impacts, terms.observed);
+      if (!result.ok) return text(`Source scan not recorded: ${result.error}`);
+      const inventory = result.inventory;
+      return text(`Scanned ${params.subPath}: ${inventory.scannedFiles} source files, ${inventory.scannedLines} lines, ` +
+        `${inventory.candidates.length} candidate sites${inventory.truncated ? `; INCOMPLETE: ${inventory.reason}` : ""}.\n` +
+        inventory.candidates.slice(0, 25).map((item) => `${item.kind} ${item.file}:${item.line} ${item.signal}`).join("\n") +
+        (inventory.candidates.length > 25 ? `\n… ${inventory.candidates.length - 25} more candidates in source-scans.jsonl` : ""),
+        { scannedFiles: inventory.scannedFiles, candidates: inventory.candidates.length, truncated: inventory.truncated });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_skill",
+    label: "Find or load an audit skill for this target",
+    description: "With topic, recommend only relevant installed Pi skills. With name, load that SKILL.md and record its SHA-256 and usage in this run. Skills guide investigation; they are not vulnerability evidence.",
+    promptSnippet: "sec_skill — route a topic to local skills, then load one by name",
+    parameters: Type.Object({
+      topic: Type.Optional(Type.String({ description: "Question or vulnerability class to route, such as SQL injection or Java deserialization." })),
+      name: Type.Optional(Type.String({ description: "Exact skill directory name to load, such as java-audit-pipeline." })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.name) {
+        const loaded = loadRoutedSkill(root, params.name);
+        return loaded.ok ? text(`Skill ${params.name} · ${loaded.file} · sha256 ${loaded.sha256}\n\n${loaded.content}`,
+          { skill: params.name, sha256: loaded.sha256 }) : text(loaded.error);
+      }
+      const manifest = discoverTarget(root, 8_000, loadSec(root).snapshot.loop?.objective ?? "");
+      const names = suggestSkillNames(manifest, params.topic ?? "");
+      return text(names.length > 0 ? names.map((name) => `${name} — ${piSkillsDir()}/${name}/SKILL.md${skillSummary(name) ? ` · ${skillSummary(name)}` : ""}`).join("\n") :
+        "No matching installed skill. Continue with available tools and record the gap.", { skills: names });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_target",
+    label: "Inventory source languages, compiled targets and relevant skills",
+    description: "Inspect the current project including build/target/dist/obj outputs, record a target manifest and name available reverse-engineering tools and relevant local skills. Read a suggested SKILL.md when its topic becomes relevant.",
+    promptSnippet: "sec_target — discover source, binary artifacts, tools and skills",
+    parameters: Type.Object({}),
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const manifest = discoverTarget(root, 8_000, loadSec(root).snapshot.loop?.objective ?? "");
+      let file: string;
+      try { file = saveTargetManifest(root, manifest); }
+      catch (error) { return text(`Target inventory completed but could not be saved: ${String(error)}`); }
+      const lines = [
+        `Target manifest: ${file}`,
+        `Scanned ${manifest.scannedFiles} files; source languages: ${JSON.stringify(manifest.sourceLanguages)}; compiled artifacts: ${manifest.artifactCount}`,
+        `Dependency manifests: ${manifest.dependencyManifests.map((item) => item.file).join(", ") || "none"}; optional scanners: ${JSON.stringify(manifest.optionalScanners)}`,
+        ...(manifest.truncated ? [`INCOMPLETE: ${manifest.reason ?? "inventory limit"}`] : []),
+        ...manifest.artifacts.slice(0, 30).map((item) =>
+          `${item.file} [${item.kind}/${item.role}, priority ${item.priority}] sha256=${item.sha256 ?? "not hashed"} → ${item.suggestedTool} ${item.toolAvailable ? "available" : "unavailable"}${item.skill ? ` · skill ${item.skill}` : ""}`),
+        ...(manifest.artifacts.length > 30 ? [`… ${manifest.artifacts.length - 30} more artifacts in the manifest`] : []),
+        ...manifest.suggestedSkills.map((skill) => `Suggested skill: ${skill}`),
+      ];
+      return text(lines.join("\n"), { manifestPath: file, artifactCount: manifest.artifactCount, truncated: manifest.truncated });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_exec",
+    label: "Run a local audit tool and retain its evidence",
+    description: "Run a local program before or after a finding exists, or retrieve a prior E-id. Records argv, cwd, exit, output, input hashes and generated artifacts. This tool does not restrict Pi's bash or other tools. Build and decompile default to an artifact workspace; pass absolute input paths when needed.",
+    promptSnippet: "sec_exec — inspect, build, decompile, test, verify or show an E-id",
+    parameters: Type.Object({
+      id: Type.Optional(Type.String({ description: "Read a previously recorded E-id instead of running a program." })),
+      program: Type.Optional(Type.String({ description: "Executable name or absolute path. Run without a shell." })),
+      args: Type.Optional(Type.Array(Type.String(), { description: "Exact argument vector; do not join it into a shell string." })),
+      purpose: Type.Optional(Type.Union([Type.Literal("inspect"), Type.Literal("build"), Type.Literal("decompile"), Type.Literal("test"), Type.Literal("verify")])),
+      workspace: Type.Optional(Type.Union([Type.Literal("project"), Type.Literal("artifact")], { description: "Project root or a per-execution artifact directory. Build, decompile and test default to artifact." })),
+      inputFiles: Type.Optional(Type.Array(Type.String(), { description: "Project-relative files to fingerprint before execution." })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.id) {
+        const found = readExecutions(root).find((record) => record.id === params.id);
+        return found ? text(JSON.stringify(found, null, 2), { executionId: found.id }) : text(`${params.id} not found in this run`);
+      }
+      const result = await runExecution(root, { program: params.program ?? "", args: params.args ?? [],
+        purpose: params.purpose ?? "inspect", ...(params.workspace ? { workspace: params.workspace } : {}),
+        ...(params.inputFiles ? { inputFiles: params.inputFiles } : {}), signal: _signal });
+      if (!result.ok) return text(`Execution failed: ${result.error}`);
+      const record = result.value;
+      return text(`${record.id} · ${record.purpose} · exit ${record.exitCode ?? "unknown"}${record.timedOut ? " · timeout" : ""}\n` +
+        `cwd: ${record.cwd}\noutput file: ${record.outputFile ?? "none"} (${record.retainedOutputBytes ?? 0}/${record.outputBytes ?? 0} bytes kept)\n` +
+        `artifacts: ${record.artifacts.map((item) => item.file).join(", ") || "none"}\n` +
+        `${record.error ? `error: ${record.error}\n` : ""}output:\n${record.output}`, { executionId: record.id });
+    },
+  }));
   // ---------------------------------------------------------------
   pi.registerTool(
     defineTool({
@@ -87,10 +286,10 @@ export function registerSecTools(pi: ExtensionAPI): void {
       name: "sec_finding",
       label: "Record a /loopSEC finding",
       description:
-        "Record a finding in a /loopSEC run. There is no assertion gate here — write it however is clearest — but a finding MUST carry an artifact: a `file` with `line`, or an `evidence` excerpt, or both. Without one it is refused, because the artifact is the only thing a reader of the report can check.",
+        "Record a finding in a /loopSEC run. A finding must carry checkable evidence: source file+line, a manifest-checked binary artifactLocation, an evidence excerpt, or a chain of recorded findings.",
       promptSnippet: "sec_finding — record what you found (an artifact is required)",
       promptGuidelines: [
-        "ALWAYS pass `file` + `line` or `evidence`. A finding with neither is refused, and that refusal is the point of this mode's only rule.",
+        "Pass `file` + `line`, `artifactLocation`, or `evidence`. A compiled artifact address needs the original SHA-256 from sec_target; it remains a lead until the full attack path is verified.",
         "`severity` is your own judgement and nothing checks it here — record what you actually believe, and omit it if you cannot judge.",
         "`preAuth` is tri-state: true (reachable without authentication), false (needs one), or omitted. Omitting it means NOT ASSESSED, which the report prints as such and does NOT count as pre-auth.",
         "Recording nothing for a round is legitimate. Inventing findings to look productive is worse than coming back empty.",
@@ -104,6 +303,9 @@ export function registerSecTools(pi: ExtensionAPI): void {
         category: Type.String({ description: "Vulnerability class, e.g. rce, sqli, ssrf, path-traversal, auth-bypass." }),
         file: Type.Optional(Type.String({ description: "Project-relative path. Give this or `evidence`." })),
         line: Type.Optional(Type.Number({ description: "1-based line, with `file`." })),
+        artifactLocation: Type.Optional(Type.Object({ file: Type.String(), sha256: Type.String(),
+          address: Type.String({ description: "Binary address or offset, e.g. 0x401000." }),
+          symbol: Type.Optional(Type.String()) }, { description: "Compiled artifact coordinate. SHA-256 must match sec_target's original artifact manifest." })),
         evidence: Type.Optional(Type.String({ description: "The verbatim artifact. Give this or `file`." })),
         severity: Type.Optional(
           Type.Union(SEVERITIES.map((s) => Type.Literal(s)), {
@@ -120,6 +322,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass")], { description: "How an unauthenticated attacker reaches the sink." })),
         reasoning: Type.Optional(Type.String({ description: "How it is reached and why it matters." })),
         poc: Type.Optional(Type.String({ description: "A copy-pasteable request, when there is one." })),
+        executionIds: Type.Optional(Type.Array(Type.String(), { description: "Recorded E-ids from sec_exec supporting this finding." })),
         surfaceId: Type.Optional(
           Type.String({
             description: "The surface item this came out of, e.g. S-0003. Links the finding back to the work list so the report can show which item produced it.",
@@ -192,12 +395,14 @@ export function registerSecTools(pi: ExtensionAPI): void {
           ...(params.file ? { file: params.file } : {}),
           ...(typeof params.line === "number" ? { line: params.line } : {}),
           ...(params.evidence ? { evidence: params.evidence } : {}),
+          ...(params.artifactLocation ? { artifactLocation: params.artifactLocation } : {}),
           ...(params.severity ? { severity: params.severity as Severity } : {}),
           ...(typeof params.preAuth === "boolean" ? { preAuth: params.preAuth } : {}),
           ...(typeof params.publicReach === "boolean" ? { publicReach: params.publicReach } : {}),
           ...(params.authPath ? { authPath: params.authPath } : {}),
           ...(params.reasoning ? { reasoning: params.reasoning } : {}),
           ...(params.poc ? { poc: params.poc } : {}),
+          ...(params.executionIds ? { executionIds: params.executionIds } : {}),
           ...(params.surfaceId ? { surfaceId: params.surfaceId } : {}),
           ...(params.path && params.path.length > 0 ? { path: params.path } : {}),
           ...(params.chainOf && params.chainOf.length > 0 ? { chainOf: params.chainOf } : {}),
@@ -529,7 +734,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
       name: "sec_update",
       label: "Correct a /loopSEC finding",
       description:
-        "Change a field of a finding you already recorded — a severity you can now judge, a preAuth you have determined, a poc, or a better title. A field you omit is KEPT, not cleared. For a second surface already covered by a finding, call sec_update with id=S-xxxx and findingId=F-xxxx; the finding must cite that surface's current source location. Also the two ways a PURSUIT ends: pass `blockers=[]` when the gate opened, or `pursuitClosed` with the reason when it cannot be opened. The artifact requirement holds: a finding may not be left with neither a location nor an evidence excerpt.",
+        "Change a field of a finding you already recorded — a severity you can now judge, a preAuth you have determined, a poc, or a better title. A field you omit is KEPT, not cleared. For a second surface already covered by a finding, call sec_update with id=S-xxxx and findingId=F-xxxx; the finding must cite that surface's current source location. Also the two ways a PURSUIT ends: pass `blockers=[]` when the gate opened, or `pursuitClosed` with the reason when it cannot be opened. A finding must retain a source location, manifest-checked binary coordinate, evidence excerpt, or a chain of recorded findings.",
       promptSnippet: "sec_update — correct a finding, or close the pursuit of its gate",
       parameters: Type.Object({
         id: Type.String({ description: "Finding or surface id, e.g. F-0003 or S-0002." }),
@@ -559,9 +764,11 @@ export function registerSecTools(pi: ExtensionAPI): void {
         }), { description: "Replace the located entry-to-sink path and its evidenced transitions." })),
         file: Type.Optional(Type.String()),
         line: Type.Optional(Type.Number()),
+        artifactLocation: Type.Optional(Type.Object({ file: Type.String(), sha256: Type.String(), address: Type.String(), symbol: Type.Optional(Type.String()) })),
         evidence: Type.Optional(Type.String()),
         reasoning: Type.Optional(Type.String()),
         poc: Type.Optional(Type.String()),
+        executionIds: Type.Optional(Type.Array(Type.String(), { description: "Replace linked sec_exec E-ids." })),
         blockers: Type.Optional(
           Type.Array(Type.String(), {
             description:
@@ -639,9 +846,11 @@ export function registerSecTools(pi: ExtensionAPI): void {
         if (params.severity) patch.severity = params.severity as Severity;
         if (typeof params.preAuth === "boolean") patch.preAuth = params.preAuth;
         if (params.file) patch.location = { file: params.file, line: typeof params.line === "number" ? params.line : 1 };
+        if (params.artifactLocation) patch.artifactLocation = params.artifactLocation;
         if (params.evidence) patch.evidence = params.evidence;
         if (params.reasoning) patch.reasoning = params.reasoning;
         if (params.poc) patch.poc = params.poc;
+        if (Array.isArray(params.executionIds)) patch.executionIds = params.executionIds;
         // AN EMPTY ARRAY IS MEANINGFUL HERE — it is how the model says "the gate opened". The usual
         // "empty means absent" rule would make the gate impossible to clear, and the finding would
         // be pursued until its budget ran out.
@@ -681,7 +890,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
         "Run one command against a recorded finding and record its exit code, output, and whether it matched the stated expectation. Available when allowCommandProbes=true; /goalsec does not restrict other Pi tools.",
       promptSnippet: "sec_verify — run it and record what actually came back",
       promptGuidelines: [
-        "State `expect` BEFORE you run: what do you predict this shows? It is required, and the verdict is computed from it — not from your reading of the output.",
+        "State `expect` and a checkable `expectOutput` BEFORE you run. An exit code alone never reproduces a vulnerability; without `expectOutput` the run is inconclusive.",
         "Use this when the finding has a pasteable request or command. A finding you cannot run stays a static claim, and the report says so.",
         "A run that does NOT match the expectation is a RESULT: either the finding is wrong or the expectation was. Fix whichever is wrong; do not re-run until it agrees.",
         "Running nothing is also a legitimate outcome — a source-only audit is a valid audit, just a weaker one.",
@@ -700,15 +909,16 @@ export function registerSecTools(pi: ExtensionAPI): void {
               "Did that precondition hold? false makes the run INCONCLUSIVE whatever the command did — the alternative is recording 'the service was down' as evidence the finding is wrong.",
           }),
         ),
-        command: Type.String({
-          description: "The exact command line to run. It is recorded verbatim so a reader can re-run it.",
-        }),
+        command: Type.Optional(Type.String({
+          description: "The exact command line to run. Omit when executionId points to a previously recorded sec_exec run.",
+        })),
+        executionId: Type.Optional(Type.String({ description: "Existing E-id from sec_exec. Attach its outcome without re-running the command." })),
         expect: Type.String({
           description: "What you predict this run shows, in prose, stated BEFORE running it.",
         }),
         expectOutput: Type.Optional(
           Type.String({
-            description: "A substring the output must contain for the run to count as confirmed (e.g. 'root:' or a version banner).",
+            description: "A predeclared effect marker that must appear in output for reproduction. Without it the command may run, but the finding remains inconclusive.",
           }),
         ),
         expectExit: Type.Optional(
@@ -721,7 +931,8 @@ export function registerSecTools(pi: ExtensionAPI): void {
           noteSecToolCall();
         const root = projectRootOf(ctx);
         const result = verifyFinding(root, params.id, {
-          command: params.command,
+          ...(params.command ? { command: params.command } : {}),
+          ...(params.executionId ? { executionId: params.executionId } : {}),
           expect: params.expect,
           ...(params.precondition ? { precondition: params.precondition } : {}),
           ...(typeof params.preconditionHeld === "boolean" ? { preconditionHeld: params.preconditionHeld } : {}),
@@ -778,6 +989,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
             Type.Array(Type.String(), { description: "When the fact is about a module/build/config and no single line is the answer." }),
           ),
           how: Type.Optional(Type.String({ description: "How you got it: the command, the read, the query. A later round can reuse it." })),
+          executionIds: Type.Optional(Type.Array(Type.String(), { description: "Existing E-ids from sec_exec that support this observation." })),
           surfaceId: Type.Optional(Type.String({ description: "The surface item this came out of, e.g. S-0003." })),
           findingId: Type.Optional(Type.String({ description: "The finding this came out of, e.g. F-0002." })),
           candidateDisposition: Type.Optional(Type.Union([
@@ -799,6 +1011,7 @@ export function registerSecTools(pi: ExtensionAPI): void {
             ...(params.file && params.line ? { location: { file: params.file, line: params.line } } : {}),
             ...(params.files && params.files.length > 0 ? { files: params.files } : {}),
             ...(params.how ? { how: params.how } : {}),
+            ...(params.executionIds ? { executionIds: params.executionIds } : {}),
             ...(params.surfaceId ? { surfaceId: params.surfaceId } : {}),
             ...(params.findingId ? { findingId: params.findingId } : {}),
             ...(params.candidateDisposition ? { candidateDisposition: params.candidateDisposition } : {}),
@@ -970,7 +1183,7 @@ pi.registerTool(
       "READ IT FIRST if you are resuming someone else's work: it holds the project model, the open questions and what has already been ruled out.",
       "At the start of a goal research round, assess the task-card recommendation and alternatives. After reading any needed evidence, record the chosen direction, why it is best now, and the concrete next action; the card is a proposal, not a command.",
       "`open` and `model` REPLACE their lists. Write the whole current state, not a delta.",
-      "For /goalsec, maintain `coverage` for entry/auth/flow/sink; deployment and baseline are required only for exposureMode=verified. For a static public premise, establish source route registration instead of asking for a live host. For an irrelevant auth boundary, record it as excluded with evidence. Cite locatable O-, F-, or examined S- records for assessed or excluded axes.",
+      "For /goalsec, maintain `coverage` for entry/auth/flow/sink; deployment and baseline are required only for exposureMode=verified. Source facts use located O/F/examined S records. For binary investigation, a successful E-id bound to the current original artifact hash can support research or relevant coverage, but it cannot independently prove a request-to-sink hop or live deployment.",
       "Maintain `threads` as candidate chains: evidence IDs, missing hops, next step, and a closure or parking reason. Set `activeThread` to the open line you are pursuing.",
       "STAYING ON A LINE: keep `direction` unchanged and update `next`/`open`. An attempt that came back inconclusive refutes ONE hypothesis, not the line.",
       "At round end, use `handoff` to state what happened, cite located evidence for advanced/refuted, name the missing fact, and propose one nextTask. It steers the next brief but never proves a vulnerability or counts as progress by itself.",
@@ -997,7 +1210,7 @@ pi.registerTool(
               status: Type.Union([Type.Literal("advanced"), Type.Literal("refuted"), Type.Literal("unresolved"), Type.Literal("blocked")],
                 { description: "Your judgement about this round, not an independent goal verdict." }),
               summary: Type.String({ description: "Concrete result from this round, not reasoning text." }),
-              evidenceIds: Type.Array(Type.String(), { description: "Located O-, F-, or S- records supporting advanced/refuted; at least one must be recorded in this round, at most 8." }),
+              evidenceIds: Type.Array(Type.String(), { description: "Located O/F/S evidence or a successful current-round binary E-id with original artifact hash. At least one new record for advanced/refuted, at most 8. An E-id is research evidence, not an exploit verdict." }),
               missing: Type.Array(Type.String(), { description: "Facts or hops still missing; at most 8." }),
               nextTask: Type.String({ description: "One concrete task for the next round. If next is also supplied, it must match." }),
             }, { description: "Optional evidence-linked round handoff. The next brief uses it only for the immediately following round; it never proves a goal or resets the progress plateau." })),
@@ -1037,7 +1250,7 @@ pi.registerTool(
               status: Type.Union([Type.Literal("open"), Type.Literal("assessed"), Type.Literal("excluded"), Type.Literal("blocked")]),
               evidenceIds: Type.Array(Type.String()),
               note: Type.String(),
-            }), { description: "UPSERT coverage by axis. Each assessed axis needs its own located O-, F-, or examined S- evidence ID. Cited source files are fingerprinted; after a guard or configuration change, record fresh evidence before reassessing. If no source file has an independent path verifier, blocked may cite an observation in a source file without one; this becomes a tool blind spot. Review every verifiable source first." })),
+            }), { description: "UPSERT coverage by axis. Each assessed axis needs located O/F/examined S evidence or a current fingerprinted binary E-id. Deployment and baseline still need source or deployment evidence; an E-id does not prove a vulnerability path. Changed source or artifacts require fresh review. Review every verifiable source first." })),
             threads: Type.Optional(Type.Array(Type.Object({
               id: Type.String({ description: "Stable T-number, e.g. T-0001." }),
               hypothesis: Type.String(),
@@ -1083,7 +1296,7 @@ pi.registerTool(
         return text(lines.join("\n"), { research: true, round: loop.round });
       }
       const result = recordResearch(root, params.update);
-      if (!result.ok) return text(`Research update REJECTED:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
+      if (!result.ok) return text(`Research update REJECTED:\n${result.errors.map((e) => `  - ${e}`).join("\n")}\n${researchRepairHint(root, cur)}`);
       const r = result.value;
       const after = loadSec(root).snapshot;
       // WHETHER ANYTHING WAS ACTUALLY WRITTEN. A no-op update is answered honestly instead of claiming
@@ -1293,6 +1506,12 @@ pi.registerTool(
 
 /** The tool names a /loopsec brief may name, for the brief builders in loop.ts. */
 export const SEC_TOOL_NAMES = [
+  "sec_artifact_scope",
+  "sec_scope",
+  "sec_source_scan",
+  "sec_skill",
+  "sec_target",
+  "sec_exec",
   "sec_recon",
   "sec_observe",
   "sec_recall",

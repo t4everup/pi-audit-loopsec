@@ -491,6 +491,14 @@ export interface EvidenceLocation {
   line: number;
 }
 
+/** A compiled artifact location; it is not a source-code line or a verified goal path. */
+export interface ArtifactAddress {
+  file: string;
+  sha256: string;
+  address: string;
+  symbol?: string;
+}
+
 export interface Evidence {
   kind: EvidenceKind;
   /** ISO timestamp the evidence was collected. */
@@ -1288,6 +1296,8 @@ export interface GoalRoundHandoff {
   evidenceIds: string[];
   /** Whole-file source stamps captured by the extension for the cited evidence. */
   evidenceFiles: { file: string; fingerprint: string }[];
+  /** Original compiled artifacts cited through E-ids; these do not prove an attack-path hop. */
+  evidenceArtifacts?: { file: string; sha256: string }[];
   missing: string[];
   nextTask: string;
   /** Set by the extension; an old handoff cannot steer a later round. */
@@ -1349,6 +1359,8 @@ export interface GoalCoverageItem {
   note: string;
   /** Captured by the extension so a changed guard/configuration reopens this coverage axis. */
   sourceFingerprints?: { file: string; fingerprint: string }[];
+  /** Original compiled artifacts cited through E-ids. */
+  artifactFingerprints?: { file: string; sha256: string }[];
 }
 
 export interface GoalThread {
@@ -2004,10 +2016,14 @@ export interface SecFinding {
   publicReach?: boolean;
   /** Direct unauthenticated access, or a recorded authentication bypass chain. */
   authPath?: "direct" | "bypass";
-  /** Where it is. One of this and `evidence` is required. */
+  /** Source location. One of this, artifactLocation, evidence or a chain is required. */
   location?: EvidenceLocation;
+  /** Binary/decompiler coordinate tied to the original artifact hash. */
+  artifactLocation?: ArtifactAddress;
   /** Source files as they were when the finding was recorded. */
   sourceFingerprints?: { file: string; fingerprint: string }[];
+  /** Recorded local executions supporting this finding. Retrieve with sec_exec id=E-xxxx. */
+  executionIds?: string[];
   /** The verbatim artifact. One of this and `location` is required. */
   evidence?: string;
   /** How it is reached and why it matters — the auditor's reasoning. */
@@ -2150,7 +2166,7 @@ export interface SecFinding {
  * A CODE, not a sentence: the record outlives the report's language setting, and a stored English sentence
  * inside a Chinese report is a mixed-language artefact nobody wants to read. The report localises.
  */
-export type InconclusiveCause = "precondition" | "timeout" | "signal";
+export type InconclusiveCause = "precondition" | "timeout" | "signal" | "assertion" | "truncated" | "provenance";
 
 export function verdictOf(run: {
   exitCode: number | null;
@@ -2158,14 +2174,20 @@ export function verdictOf(run: {
   expectExit: "zero" | "nonzero";
   expectOutput?: string | null;
   output: string;
+  outputTruncated?: boolean;
+  proofEligible?: boolean;
   preconditionHeld?: boolean;
 }): { verdict: "reproduced" | "disconfirmed" | "inconclusive"; cause?: InconclusiveCause } {
   if (run.preconditionHeld === false) return { verdict: "inconclusive", cause: "precondition" };
   if (run.timedOut) return { verdict: "inconclusive", cause: "timeout" };
   if (run.exitCode === null) return { verdict: "inconclusive", cause: "signal" };
   const exitOk = run.expectExit === "zero" ? run.exitCode === 0 : run.exitCode !== 0;
-  const outputOk = !run.expectOutput || run.expectOutput === null ? true : run.output.includes(run.expectOutput);
-  return { verdict: exitOk && outputOk ? "reproduced" : "disconfirmed" };
+  if (!exitOk) return { verdict: "disconfirmed" };
+  if (!run.expectOutput?.trim()) return { verdict: "inconclusive", cause: "assertion" };
+  if (run.proofEligible === false) return { verdict: "inconclusive", cause: run.outputTruncated ? "truncated" : "provenance" };
+  if (run.output.includes(run.expectOutput)) return { verdict: "reproduced" };
+  if (run.outputTruncated) return { verdict: "inconclusive", cause: "truncated" };
+  return { verdict: "disconfirmed" };
 }
 
 export interface SecVerification {
@@ -2180,10 +2202,24 @@ export interface SecVerification {
   at: string;
   /** The exact command line that was executed. */
   command: string;
+  /** Source sec_exec record, when this verdict uses a previously run command. */
+  executionId?: string;
   /** What came back, clipped to the configured output cap. */
   output: string;
   /** Process exit code, or null when the run was killed (timeout). */
   exitCode: number | null;
+  /** The command exited successfully; this is not a vulnerability verdict. */
+  commandSucceeded?: boolean;
+  /** Absolute working directory used to run the command. */
+  workingDirectory?: string;
+  /** Hash of the finding's source file at verification time, when available. */
+  targetFingerprint?: string;
+  /** Output was clipped, so a missing assertion cannot disconfirm the claim. */
+  outputTruncated?: boolean;
+  /** New verdict rule requires a machine-checked assertion; absent on legacy records. */
+  proofVersion?: 2;
+  /** False when a passive command result lacks an original target hash or complete output. */
+  proofEligible?: boolean;
   /** True when the process was killed for exceeding the time budget. */
   timedOut: boolean;
   /** What the author said this run would show, stated before it ran. */
@@ -2197,7 +2233,7 @@ export interface SecVerification {
    * back as `true` — the exact failure the recompute exists to prevent.)
    */
   expectExit: "zero" | "nonzero";
-  /** The output substring the verdict was judged against, when one was given. */
+  /** The output substring the verdict was judged against. Without it, success is inconclusive. */
   expectOutput?: string;
   /**
    * WHAT THE RUN SETTLED — three states, not two.
@@ -2227,11 +2263,13 @@ export interface SecVerification {
 
 /** What a verify call states. `expect` is required — see `SecVerification.confirmed`. */
 export interface SecVerifyInput {
-  /** The command line to run. */
-  command: string;
+  /** The command line to run, unless executionId names an existing run. */
+  command?: string;
+  /** Use a recorded E-id without running the command again. */
+  executionId?: string;
   /** What the author predicts, in prose, stated before the run. */
   expect: string;
-  /** Optional substring the output must contain for the run to count as confirmed. */
+  /** Substring the output must contain for the run to count as reproduced. Without it, the run is inconclusive. */
   expectOutput?: string;
   /** Optional exit-code expectation; defaults to "zero". */
   expectExit?: "zero" | "nonzero";
@@ -2299,9 +2337,12 @@ export interface SecFindingPatch {
   publicReach?: boolean;
   authPath?: "direct" | "bypass";
   location?: EvidenceLocation;
+  artifactLocation?: ArtifactAddress;
   evidence?: string;
   reasoning?: string;
   poc?: string;
+  /** Replace linked execution evidence IDs. */
+  executionIds?: string[];
   /** Replace the call chain. */
   path?: SecFindingStep[];
   /** Link the finding back to the surface item it came out of. */
@@ -2493,6 +2534,8 @@ export interface SecObservation {
   sourceFingerprints?: { file: string; fingerprint: string }[];
   /** How it was obtained: the command, the read, the query. Optional, and useful to a later round. */
   how?: string;
+  /** Recorded tool runs supporting this fact. */
+  executionIds?: string[];
   /** The surface item / finding this came from, when it came from one. */
   surfaceId?: string;
   findingId?: string;

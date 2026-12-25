@@ -4,6 +4,8 @@ import * as path from "node:path";
 
 import { goalAuditReadiness, goalStates, goalTally, renderGoalTaskCard } from "../extensions/loop-sec/sec.js";
 import { sourceFileFingerprint } from "../extensions/loop-sec/sourceInventory.js";
+import { artifactHashMatches } from "../extensions/loop-sec/targetManifest.js";
+import { readExecutions } from "../extensions/loop-sec/execution.js";
 import { listRuns, loadSecIn, SEC_STATE_DIR_NAME, TREE_LOG_NAME } from "../extensions/loop-sec/store.js";
 import { loopTiming } from "../extensions/loop-sec/types.js";
 import { scoreGoalRun, type GoalRunLabel } from "./scoreGoalRun.js";
@@ -36,6 +38,7 @@ const rounds = new Map<number, string>();
 const handoffs = new Map<number, {
   status: string; summary: string; evidenceIds: string[]; missing: string[]; nextTask: string;
   evidenceFiles: { file: string; fingerprint: string }[];
+  evidenceArtifacts: { file: string; sha256: string }[];
 }>();
 for (const event of events) {
   if (event.type === "round_detail" && event.record && typeof event.record === "object") {
@@ -58,11 +61,17 @@ for (const event of events) {
     handoffs.set(handoff.round, { status: handoff.status, summary: handoff.summary,
       evidenceIds: Array.isArray(handoff.evidenceIds) ? handoff.evidenceIds.filter((id): id is string => typeof id === "string") : [],
       missing: Array.isArray(handoff.missing) ? handoff.missing.filter((item): item is string => typeof item === "string") : [],
-      nextTask: handoff.nextTask, evidenceFiles: files });
+      nextTask: handoff.nextTask, evidenceFiles: files,
+      evidenceArtifacts: Array.isArray(handoff.evidenceArtifacts) ? handoff.evidenceArtifacts.flatMap((value) => {
+        const item = value as Record<string, unknown> | null;
+        return item && typeof item.file === "string" && typeof item.sha256 === "string"
+          ? [{ file: item.file, sha256: item.sha256 }] : [];
+      }) : [] });
   }
 }
 const researchRounds = [...rounds].filter(([, kind]) => kind === "research").map(([number]) => number).sort((a, b) => a - b);
 const snapshot = selected.loaded.snapshot;
+const executions = new Map(readExecutions(projectRoot, selected.run.dir).map((item) => [item.id, item]));
 const evidenceFile = (id: string): string | undefined => snapshot.observations.find((item) => item.id === id)?.location?.file ??
   snapshot.findings.find((item) => item.id === id)?.location?.file ??
   snapshot.surfaces.find((item) => item.id === id)?.location?.file;
@@ -70,11 +79,22 @@ const handoffRows = [...handoffs].sort(([left], [right]) => left - right).map(([
   round, kind: rounds.get(round) ?? "unknown", status: handoff.status, summary: handoff.summary,
   evidenceIds: handoff.evidenceIds, missing: handoff.missing, nextTask: handoff.nextTask,
   sourceCurrent: (() => {
-    const cited = new Set(handoff.evidenceIds.map(evidenceFile));
+    const sourceIds = handoff.evidenceIds.filter((id) => !/^E-\d+$/.test(id) &&
+      !snapshot.findings.some((item) => item.id === id && item.artifactLocation));
+    const cited = new Set(sourceIds.map(evidenceFile));
     const stamped = new Set(handoff.evidenceFiles.map((item) => item.file));
+    const artifacts = handoff.evidenceIds.flatMap((id) => {
+      const finding = snapshot.findings.find((item) => item.id === id);
+      return finding?.artifactLocation ? [{ file: finding.artifactLocation.file, sha256: finding.artifactLocation.sha256 }]
+        : executions.get(id)?.inputHashes ?? [];
+    });
+    const artifactKey = (item: { file: string; sha256: string }): string => `${item.file}\0${item.sha256}`;
+    const artifactStamps = new Set(handoff.evidenceArtifacts.map(artifactKey));
     return !cited.has(undefined) && cited.size === stamped.size && handoff.evidenceFiles.length === stamped.size &&
       handoff.evidenceFiles.every((item) => cited.has(item.file) &&
-        sourceFileFingerprint(projectRoot, item.file) === item.fingerprint);
+        sourceFileFingerprint(projectRoot, item.file) === item.fingerprint) &&
+      artifactStamps.size === new Set(artifacts.map(artifactKey)).size &&
+      artifacts.every((item) => artifactStamps.has(artifactKey(item)) && artifactHashMatches(projectRoot, item.file, item.sha256));
   })(),
   nextRoundKind: rounds.get(round + 1) ?? null,
 }));

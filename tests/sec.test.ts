@@ -44,6 +44,7 @@ import { LOOP_VERBS, parseArgs, tailAfterVerb } from "../extensions/loop-sec/arg
 import { ladderFor } from "../extensions/loop-sec/ladders.ts";
 import { HYPOTHESIS_CATEGORIES } from "../extensions/loop-sec/types.ts";
 import { noteSecToolCall, secToolCallCount } from "../extensions/loop-sec/activity.ts";
+import { recordUsage } from "../extensions/loop-sec/usage.ts";
 import { acquireTurnLock, releaseTurnLock, turnLockDir } from "../extensions/loop-sec/lock.ts";
 
 // THE SUITE MUST NOT READ THIS MACHINE'S USER-LEVEL SETTINGS.
@@ -639,6 +640,43 @@ test("a run that matches the stated expectation is recorded as CONFIRMED", () =>
   assert.equal(stored.command, "echo HELLO", "the command is stored verbatim so a reader can re-run it");
   assert.equal(stored.confirmed, true);
   assert.equal(stored.expect, "prints HELLO", "and so is the expectation it was judged against");
+  assert.equal(stored.commandSucceeded, true);
+  assert.equal(stored.workingDirectory, cwd);
+  assert.equal(stored.proofVersion, 2);
+});
+
+test("exit zero without a checkable effect assertion is inconclusive", () => {
+  const cwd = seeded();
+  startSec(cwd);
+  const f = recordFinding(cwd, { title: "unproven", category: "rce", file: "src/a.c", line: 1 });
+  if (!f.ok) return assert.fail("the finding must record");
+  const result = verifyFinding(cwd, f.value.id, { command: "echo HELLO", expect: "prints HELLO" });
+  if (!result.ok) return assert.fail(result.errors.join("; "));
+  assert.equal(result.value.commandSucceeded, true);
+  assert.equal(result.value.verdict, "inconclusive");
+  assert.equal(result.value.inconclusiveCause, "assertion");
+  const stored = loadSec(cwd).snapshot.findings[0]!.verification!;
+  assert.equal(stored.confirmed, false);
+  assert.match(renderSecReport(loadSec(cwd).snapshot, loadSec(cwd).snapshot.loop), /未声明可检查的效果断言/);
+});
+
+test("truncated output cannot disconfirm a missing assertion", () => {
+  assert.deepEqual(verdictOf({ exitCode: 0, timedOut: false, expectExit: "zero", output: "prefix", expectOutput: "effect", outputTruncated: true }),
+    { verdict: "inconclusive", cause: "truncated" });
+});
+
+test("a legacy exit-only verification is downgraded on read", () => {
+  const cwd = seeded();
+  startSec(cwd);
+  const f = recordFinding(cwd, { title: "legacy", category: "rce", file: "src/a.c", line: 1 });
+  if (!f.ok) return assert.fail("the finding must record");
+  appendSecEvent(cwd, { type: "finding_updated", at: new Date().toISOString(), id: f.value.id,
+    patch: { verification: { at: new Date().toISOString(), command: "true", output: "", exitCode: 0,
+      timedOut: false, expect: "succeeds", expectExit: "zero", verdict: "reproduced", confirmed: true } } } as never);
+  const stored = loadSec(cwd).snapshot.findings[0]!.verification!;
+  assert.equal(stored.verdict, "inconclusive");
+  assert.equal(stored.inconclusiveCause, "assertion");
+  assert.equal(stored.proofVersion, undefined);
 });
 
 test("a run that does NOT match the expectation is recorded as a DISCONFIRMATION", () => {
@@ -8122,8 +8160,11 @@ test("round handoffs reject invented evidence and cannot be mistaken for progres
   assert.match(recycled.ok ? "" : recycled.errors.join("; "), /this round/);
   const conflict = recordResearch(cwd, { next: "转去查无关文件", handoff: { ...base,
     status: "unresolved", evidenceIds: [] } });
-  assert.equal(conflict.ok, false);
-  assert.match(conflict.ok ? "" : conflict.errors.join("; "), /same next action/);
+  assert.equal(conflict.ok, true, conflict.ok ? "" : conflict.errors.join("; "));
+  if (conflict.ok) {
+    assert.equal(conflict.value.handoff?.nextTask, "转去查无关文件");
+    assert.match(conflict.warnings.join("; "), /aligned to research.next/);
+  }
   const open = recordResearch(cwd, { direction: "追认证边界", why: "上一跳尚未证实",
     handoff: { ...base, status: "unresolved", evidenceIds: [] } });
   assert.equal(open.ok, true, open.ok ? "" : open.errors.join("; "));
@@ -8847,6 +8888,41 @@ test("goalsec does not add a verification-mode gate to sec_verify", () => {
   const result = verifyFinding(cwd, "F-0001", { command: "echo fixture", expect: "prints fixture" });
   assert.equal(result.ok, false);
   if (!result.ok) assert.match(result.errors.join("\n"), /not a finding/);
+});
+
+test("an opt-in active time budget pauses a goal run with a resumable reason", () => {
+  const cwd = tmpProject();
+  assert.equal(saveSettings(cwd, { maxActiveMs: 1_000 }).ok, true);
+  const startedAt = new Date(Date.now() - 5_000).toISOString();
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "Review source", goals: [], at: startedAt }).ok, true);
+  const result = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(result.action, "paused");
+  assert.match(result.reason, /maxActiveMs/);
+  assert.equal(loadSec(cwd).snapshot.loop?.status, "paused");
+});
+
+test("an opt-in artifact disk budget pauses without deleting evidence", () => {
+  const cwd = tmpProject();
+  assert.equal(saveSettings(cwd, { maxArtifactBytes: 100 }).ok, true);
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "Review source", goals: [] }).ok, true);
+  const artifactDir = path.join(cwd, ".pi-loopsec", "artifacts");
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const artifact = path.join(artifactDir, "sample.bin");
+  fs.writeFileSync(artifact, Buffer.alloc(128));
+  const result = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(result.action, "paused");
+  assert.match(result.reason, /maxArtifactBytes/);
+  assert.equal(fs.statSync(artifact).size, 128);
+});
+
+test("an opt-in model cost budget pauses after recorded usage", () => {
+  const cwd = tmpProject();
+  assert.equal(saveSettings(cwd, { maxCostCents: 100 }).ok, true);
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "Review source", goals: [] }).ok, true);
+  assert.equal(recordUsage(cwd, { messageEntryId: "m-1", model: "test/model", tokens: 100, costUsd: 1.25, billed: false }), true);
+  const result = tickLoop(cwd, loadSec(cwd).snapshot);
+  assert.equal(result.action, "paused");
+  assert.match(result.reason, /maxCostCents/);
 });
 
 test("goalsec report distinguishes a blocked goal and localizes its tally", () => {

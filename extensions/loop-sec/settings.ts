@@ -48,8 +48,22 @@ export interface HypothesisSettings {
   allowCommandProbes: boolean;
   /** Hard ceiling for one command probe, in milliseconds. */
   commandTimeoutMs: number;
+  /** Optional active audit time budget. 0 leaves the run uncapped by time. */
+  maxActiveMs: number;
+  /** Optional wall-clock budget for one in-flight round. 0 leaves a round uncapped. */
+  maxRoundMs: number;
+  /** Optional model token budget for one in-flight round. 0 leaves it uncapped. */
+  maxRoundTokens: number;
+  /** Optional completed tool-call budget for one in-flight round. 0 leaves it uncapped. */
+  maxRoundToolCalls: number;
+  /** Optional per-run artifact disk budget. 0 leaves artifact storage uncapped. */
+  maxArtifactBytes: number;
+  /** Optional model cost budget in US cents. 0 leaves cost uncapped. */
+  maxCostCents: number;
   /** Hard cap on captured output per probe (characters, after truncation). */
   maxOutputChars: number;
+  /** Maximum redacted output retained from one sec_exec command. */
+  maxExecutionOutputBytes: number;
   /** Hard cap on grep matches returned. */
   maxGrepMatches: number;
   /** Lines of context captured around a location probe. */
@@ -208,7 +222,14 @@ export const DEFAULT_SETTINGS: HypothesisSettings = {
   // response bodies mid-line — the part that proved the finding was the part that got cut.
   allowCommandProbes: true,
   commandTimeoutMs: 300_000,
+  maxActiveMs: 0,
+  maxRoundMs: 0,
+  maxRoundTokens: 0,
+  maxRoundToolCalls: 0,
+  maxArtifactBytes: 0,
+  maxCostCents: 0,
   maxOutputChars: 20_000,
+  maxExecutionOutputBytes: 20_000_000,
   maxGrepMatches: 50,
   locationContext: 6,
   maxFilesScanned: 4_000,
@@ -563,7 +584,14 @@ function applySettingsObject(o: Record<string, unknown>, settings: HypothesisSet
   // cover every tag a viewer understands (c, cpp, objective-c, c#, f#, sh).
   str("fenceLanguage", (v) => typeof v === "string" && /^[A-Za-z0-9+#.-]*$/.test(v));
   num("commandTimeoutMs", 1_000, 3_600_000);
+  num("maxActiveMs", 0, 604_800_000);
+  num("maxRoundMs", 0, 86_400_000);
+  num("maxRoundTokens", 0, 100_000_000);
+  num("maxRoundToolCalls", 0, 100_000);
+  num("maxArtifactBytes", 0, 1_000_000_000_000);
+  num("maxCostCents", 0, 1_000_000);
   num("maxOutputChars", 200, 500_000);
+  num("maxExecutionOutputBytes", 1_024, 1_000_000_000);
   num("maxGrepMatches", 1, 5_000);
   num("locationContext", 0, 200);
   num("maxFilesScanned", 1, 200_000);

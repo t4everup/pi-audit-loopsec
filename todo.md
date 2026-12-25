@@ -15,7 +15,9 @@
 
 ## P0：先解决工具调用和结果可信度
 
-### [ ] P0-1 修正“命令执行成功 = 漏洞已复现”的判定
+### [x] P0-1 修正“命令执行成功 = 漏洞已复现”的判定
+
+**实施结果（2026-12-24）**：`verdictOf` 现在要求跑前声明的可检查 `expectOutput`；退出码 0 但无断言为 `inconclusive/assertion`，截断输出未命中断言为 `inconclusive/truncated`。新增 `commandSucceeded`、工作目录、目标文件指纹和 `proofVersion=2`；旧版仅凭退出码的记录在读取时降为无法判定。`sec_exec` 额外记录程序路径及其 SHA-256，可通过 E-id 关联验证。正反例、旧记录和报告测试通过。
 
 **证据**：`extensions/loop-sec/types.ts` 的 `verdictOf()` 在 `expectOutput` 缺省时，只凭预期退出码匹配就返回 `reproduced`。对 `exitCode=0, output="", expectOutput=null` 的实际调用返回了 `{"verdict":"reproduced"}`。`sec_verify` 的 `expect` 虽要求先写，但它只是自然语言，不参与机器判定（`tools.ts`、`sec.ts`）。
 
@@ -45,7 +47,7 @@
 
 ### [ ] P0-3 增加审计全过程可用的受控执行工具
 
-**状态更新**：`bash` 等 Pi 工具已由 A-001 放开；下段中的静态/local 工具限制是修改前的历史证据。此项剩余目标是可追溯的执行记录与产物关联，不能重新引入工具围栏。
+**状态更新**：`bash` 等 Pi 工具已由 A-001 放开；下段中的静态/local 工具限制是修改前的历史证据。新增 `sec_exec`，在尚无 finding 时以 argv 运行工具并记录 E-id、工作目录、输入哈希、程序哈希、输出和产物；`sec_verify` 可消费 E-id 而不重复执行，observation/finding 可引用 E-id。Pi 其它工具的结果会被动写入 `tool-events.jsonl`（截断、尽力脱敏，不拦截）。**剩余**：尚无 OS 级隔离；泛用 Pi 工具只保存摘要，网络目标范围和产物磁盘上限也未机械落实。此项不能标为完成，不能以新围栏替代隔离。
 
 **证据**：`sec_verify` 仅能验证已有 finding，`goalVerificationMode` 默认 `static`，而 local 模式仍阻止一般 shell。`sec.ts` 当前以 `spawnSync(command, { shell: true, cwd: projectRoot })` 执行模型字符串；`looksDestructive()` 只是关键词过滤，不是隔离。研究简报 `renderResearchBrief()` 却写“读文件/搜索/跑命令永远可用”，与实际策略矛盾。
 
@@ -63,6 +65,8 @@
 
 ### [ ] P1-1 建立项目/交付物识别与逆向工作流
 
+**实施进展（2026-12-24）**：`/goalsec` 启动时生成目标 manifest，`sec_target` 可刷新；扫描包含 `build/target/dist/out/obj`，识别源码语言及 ELF/PE/.NET/JAR/WAR/APK/CLASS/PYC/IDA 数据库，给原文件哈希、建议工具及可用性。finding 新增经 manifest 哈希核对的 `artifactLocation={file,sha256,address,symbol?}`；未分析交付物保持范围缺口，编译产物独立逐跳核验仍列盲区。本地联测已让 `sec_exec` 成功运行 JADX（JAR）、ilspycmd（DLL）、pycdc（Python 3.10 PYC）和 rabin2（真实 ELF）；Python 3.11 PYC 的 pycdc 失败记录为工具兼容性缺口。**剩余**：尚未实现二进制/反编译代码路径的独立核验，也未在完整模型轮次中确认自动选用这些工具。
+
 **证据**：`sourceInventory.ts` 主要扫描文本源码，未支持的二进制不一定进入 `unsupportedSourceFiles`；`settings.ts` 的 `PROBE_SKIP_DIRS` 跳过 `build/target/dist/out/obj` 等常见交付物目录。当前源码路径证据格式 `file:line` 也不适合原生二进制地址。
 
 **整改**：
@@ -76,6 +80,8 @@
 
 ### [ ] P1-2 按问题路由本机 skills，而非一次性灌入所有内容
 
+**实施进展（2026-12-24）**：`sec_skill` 根据目标语言/交付物与主题推荐本机已有 skill，按名称加载一份 `SKILL.md` 并记录文件与 SHA-256；`sec_target` 同时给相关路径和工具可用性。**剩余**：skill 内容中的每个工具依赖及证据格式尚未自动转成可机检的任务，不能把“加载过 skill”当成检查已完成。
+
 **参考**：`/home/ubuntu/.pi/agent/skills/php-audit-pipeline/`、`java-audit-pipeline/`、各分类审计 skill、`jadx-re-skill/`、`net-re-skill/`、`pyc-re-skill/`、`binary-exploitation-methodology/`、`ida-agent-bridge/`。现有 `/goalsec` 源码没有根据项目/问题选择这些 skill 的逻辑。
 
 **整改**：读取 skill 元数据，建立 `项目类型/问题/交付物 → 适用 skill → 所需工具 → 证据格式` 映射。开始时只加载总方法论；确定分类后加载相应细分 skill；需要组合链时加载利用链 skill；需要反编译时加载对应逆向 skill。skill 是研究指导，不能替代源码或运行证据。记录本轮用了哪个 skill 及其版本/路径。
@@ -83,6 +89,8 @@
 **验收**：PHP、Java、JAR、.NET、ELF 各有正确路由；与目标无关的 skill 不占用大量上下文；缺少必要工具时不能把 skill 的步骤标记为完成。
 
 ### [ ] P1-3 扩展覆盖模型和候选生成，避免“命中一个目标就以为全面审计完成”
+
+**实施进展（2026-12-24）**：目标完成判定已纳入交付物 manifest；未分析的交付物按数量和样例报告为 pending，缺工具及无独立二进制路径核验列为 blind spot。目录和原始交付物变化后清单失效，须重新调用 `sec_target`。新增 `sec_source_scan subPath=...`，按目录记录源码扫描分片与文件指纹；根扫描超预算时合并新鲜分片，只有所有可扫描源码都被覆盖才清除截断标志，源码改变会使旧分片失效。明确要求全面审计的目标还会通过 `sec_scope` 追踪 manifest 中的模块和漏洞类别，逐项要求 O/F/S/E 证据，单条 finding 不会关闭未查范围。`sec_target` 已列出常见依赖清单与 Semgrep/CodeQL 的当前可用性（这台机器均未发现）。**剩余**：补丁 diff、依赖漏洞关联与 SAST 候选导入尚未实现；单个超大文件及超过 200000 文件的项目仍列盲区。范围清单也不能证明未知漏洞不存在。
 
 **证据**：`sourceInventory.ts` 的自动候选主要由有限正则生成；任意 `impact` slug 可以声明，但并非每类都有候选检测规则。`goalAuditReadiness()` 主要检查 entry/auth/flow/sink、已登记的 surface/thread 和候选点。默认 `maxFilesScanned=4000`、`maxLinesScanned=400000`。现有机制不能证明全项目、全类别都已覆盖。
 
@@ -96,6 +104,8 @@
 **验收**：存在未扫分片、未处理交付物、未评估模块或未知关键跳时，报告不能写“全面完成”；已证实漏洞、可能漏洞、已排除线索和盲区分栏可追溯。
 
 ### [ ] P1-4 让轮次围绕证据缺口调度，并设置资源预算
+
+**实施进展（2026-12-25）**：新增可选 `maxActiveMs`、`maxRoundMs`、`maxArtifactBytes`、`maxCostCents`（默认 0 均不限）。`maxRoundMs` 在单轮超过墙钟预算时调用 Pi 的 abort，暂停审计、保留已记录证据并清理 turn claim；不会恢复旧的工具白名单。Pi 回报的模型用量以消息 ID 去重写入 `usage.jsonl`，费用可能是供应商计费值或目录估算值。`sec_exec` 同一失败命令连续两次时，下一轮简报提示检查条件或换工具，不封锁调用。**剩余**：单轮工具调用量或 token 预算、外部工具失败类别的完整调度、供应商未报告费用时的精确成本控制尚未实现。`maxRoundMs` 有仓库内回归测试，尚未在新的完整模型试跑中验证。
 
 **现状**：目标运行已有 `research`、`pursue`、`combine`、`sec_research` 交接与 plateau 暂停，这些应保留。固定轮次和较短空转阈值仍可能让模型在工具不可用、语义未知或大项目分片未完时反复停顿。
 
@@ -112,6 +122,8 @@
 ## P2：用端到端结果证明整改有效
 
 ### [ ] P2-1 扩展测试与基准
+
+**实施进展（2026-12-25）**：新增目标清单、技能路由、执行证据、被动工具日志、二进制范围、源码分片、范围清单及预算的本地回归；最近一次 Node 测试文件检查为 22/22 通过，Pi 离线 RPC 扩展加载成功。`GOALSEC_BENCH_FULL_ENV=1` 可让基准加载 Pi 全部已配置包。两个排除旧答案的 `/tmp` 副本均完成了真实模型的有界试跑，详见 A-006；两次均因总超时停在未完成状态。**剩余**：尚无完整运行和人工真值复核，不能报告漏洞召回率。
 
 **现状**：`benchmarks/README.md` 的八个外部项目主要测源码候选与有限路径规则；完整模型审计只有一个小正例和一个小反例。不能从这些结果推断真实项目漏洞召回率。
 
@@ -147,3 +159,64 @@
 **本次实施**：移除 `goalToolPolicy.ts` 的运行时围栏；`index.ts` 的 `tool_call` hook 只统计非 `sec_*` 工具活动，不返回 `block`。删除 `goalVerificationMode` 的执行门、调度门和配置入口；`sec_verify` 保留原有 `allowCommandProbes` 项目设置（默认开启），其余 Pi 工具不受该设置影响。更新 README、帮助、状态、基准工具清单和回归测试。pi 的 `packages` 已切到 `/home/ubuntu/ai/pi-audit-loopsec`；`pi list` 已确认该路径。全量 Node 测试文件检查结果：14/14 通过；Pi 离线 RPC 启动并加载扩展的 `get_state` 响应成功。尚未做真实模型轮次测试，已打开的 pi 进程仍需 `/reload`。
 
 **后续验证**：在实际 pi 进程加载本地修改版后，启动 `/goalsec` 并让模型分别调用 `bash`、读工具和一个已连接的扩展工具；确认不再出现上述拒绝文案。检查仅调用外部工具的轮次不会被误判为静默。尚未连通的 MCP/IDA 服务不应被报告为已验证。
+
+#### 2026-12-24 / A-002 / P2：真实项目评测目标已由用户提供
+
+用户授权的本地样本：`/home/ubuntu/a_audit/JunipercRPD25.2R1-S1` 与 `/home/ubuntu/a_audit/afterlogic-mailsuite9.8.8`。前者主要目标材料在 `agentd_bundle_25.2R1-S1.4/rootfs/`（约 66 MB）；后者代码和部署材料在 `app/`、`app2/`、`exim/`（整个目录约 16 MB）。原目录还包含既有 `.pi-loopsec`、`recon`、报告、PoC、`findings` 和日志；**评测副本必须排除这些既有答案与审计状态**，只复制原始目标材料。模型运行、报告及打分均写入 `/tmp` 中的独立副本，不修改原目标。
+
+验收仍以 P2-1 为准：完整运行与人工复核后才可报告真实项目召回或漏报；受轮数限制的试跑只算工具联通性试验。
+
+#### 2026-12-24 / A-003 / P2：外部模型试跑被自动审批拒绝
+
+对 Juniper 干净副本尝试启动 `GOALSEC_BENCH_FULL_ENV=1` 的模型驱动 4 轮试跑时，自动审批拒绝了该操作。给出的原因是：模型运行可能把本地 Juniper 源码、二进制或审计数据传给外部模型服务；用户授权了本地审计样本，但尚未明确批准向该服务发送这些内容。审批明确要求不要通过间接路径绕过，因此也未改用其他模型或对 Afterlogic 发起同类外部试跑。
+
+在获得用户对**具体目标副本与外部模型传输**的明确批准之前，只做本地确定性检查。已完成的本地检查：Juniper 副本识别 100 个 ELF；Afterlogic 副本识别 417 个 PHP 源文件与 1 个 ELF；`file` 工具通过 `sec_exec` 在两个副本各留下 1 条 E-id 与匹配输入哈希；Afterlogic 源码候选扫描读取 397 文件、86054 行，得到 143 个**待人工核查的候选**，不是 143 个漏洞。
+
+#### 2026-12-24 / A-004 / P1：本机反编译工具联测结果
+
+在 `/tmp/goalsec-fixtures/` 中用无敏感内容的小样本离线验证：JADX 对 JAR、ilspycmd 对 .NET DLL、pycdc 对 Python 3.10 PYC 均通过 `sec_exec` 产生可读取结果；`rabin2` 对 Juniper 副本中的 ELF 留下了带输入哈希的本地 E-id。JADX 初次失败源于全局 XDG 配置目录在当前沙箱只读；`sec_exec` 已改为在每次产物工作区设置 XDG 配置、缓存和临时目录，复测成功。.NET 检测从仅看前 8 KB 改为对 PE 候选读取至多 2 MB，以识别较靠后的 `BSJB` 元数据。
+
+Python 3.11 PYC 在当前 pycdc 版本上无法反编译，Python 3.10 PYC 可用；今后应把字节码版本兼容性写进目标工具健康检查，失败时可按 skill 使用 `pycdas` 等替代分析路径，不应把失败当作目标没有问题。
+
+#### 2026-12-25 / A-005 / P2：已授权模型名称当前不可用
+
+用户明确授权了两个干净目标副本向 `free01/gpt-6-sol` 发送审计内容。实际启动 Afterlogic PHP 副本的有界试跑时，Pi 在模型选择阶段返回 `Model "free01/gpt-6-sol" not found`；`accepted=false`、0 个 RPC 事件、没有建立运行，故目标内容**未发送**。本机离线模型目录显示 `gpt-free/gpt-6.1-sol` 与 `openai-codex/gpt-6-sol` 等候选，但它们属于不同的模型/服务目标，不能把原授权自动转给它们。已向用户请求选择并明确授权新的模型；在答复前只做本地、不向模型传目标的工作。
+
+**后续授权**：用户在 2026-12-25 明确选择并授权 `gpt-free/gpt-6.1-sol`，因此 A-006 的两个试跑使用该模型；没有使用其它未授权模型。
+
+#### 2026-12-25 / A-006 / P2：两个真实目标的有界模型试跑
+
+使用用户授权的 `gpt-free/gpt-6.1-sol` 与完整 Pi 环境，在排除历史 `.pi-loopsec`、`recon`、报告、PoC、findings 和日志的 `/tmp/goalsec-model/` 副本上运行；原始项目未改动。评估文件保存在 `/tmp/goalsec-evaluations/`，不放进项目源码树。
+
+- **Afterlogic PHP 子集**（`app/`、`app2/`）：20 分钟总超时，运行推进到第 6 轮但未结案；目标 `0/1`，审计范围 pending 7、blind spot 0，研究轮交接 `2/4`，日志损坏行 0。模型调用了 `read`、`bash`、`sec_target`、`sec_skill`、`sec_research`、`sec_scope` 等工具；记录 1 条命令注入候选，仍有 3 个阻断条件且已关闭追索，**不是认证前 RCE 结论**。本试跑未调用 `sec_exec`，因此没有 E-id 执行证明。
+- **Juniper rootfs**（100 个 ELF）：10 分钟总超时，运行推进到第 3 轮但未结案；目标 `0/1`，审计范围 pending 6、blind spot 2，研究轮交接 `0/2`，日志损坏行 0。模型调用了 `sec_exec`、`sec_source_scan`、`bash/read`、`sec_target` 和逆向工具；留下 17 条 E-id，其中 16 条退出码 0、15 条带原文件输入哈希，9 条观察，**没有漏洞 finding**。二进制地址到攻击终点缺乏独立逐跳规则，盲区如实保留。
+
+两次试跑都不能计算完整项目漏报率。Afterlogic 第 2 轮调用百余次工具、累计 token 极高才交接，显示 `maxRounds` 无法约束单轮成本。评测脚本初版在超时后仅发 SIGTERM，Afterlogic 子进程仍运行；已人工仅终止本次试跑的进程并确认原有 Pi 会话未受影响。`benchmarks/runGoalAudit.ts` 已加 5 秒后的 SIGKILL 兜底，Juniper 超时试跑验证了子进程退出。两份试跑状态已在 Pi 子进程退出后手动置为 `paused`、清掉悬空 turn claim 并重写报告。脚本还需自动在超时清理后执行这一步（本轮已实现，待下次有界试跑验证）。
+
+#### 2026-12-25 / A-007 / P0-P2：试跑后的优先整改清单
+
+本条只依据 A-006 的两个**未完成**试跑提出，不把候选当漏洞。保持 A-001 的用户要求：不得恢复对 `bash`、MCP、IDA 或其它 Pi 工具的插件白名单；以下预算均为可选的运行控制，证据记录应是被动或自愿调用的能力。
+
+1. **P0：验证单轮预算与超时恢复的端到端行为**（`index.ts`、`benchmarks/runGoalAudit.ts`、`loop.ts`）。Afterlogic 在 20 分钟内累计约 **538 万** Pi 记账 token，Juniper 在 10 分钟内约 **102 万**；模型费用字段均为 0，`maxCostCents` 在此提供者上无法起限额作用。`maxRoundMs` 与评测脚本自动暂停是试跑后补的，尚无真实模型验证。增加可选的单轮 token/工具调用预算，并在真实有界试跑中核实：超额时调用 Pi abort、状态为 `paused`、`awaitingRound=null`、turn claim 释放、报告更新、没有遗留 Pi 子进程。预算为 0 时保留无限制行为。
+2. **P0：让二进制 E-id 成为可核验的交接证据，同时不降低终点证明标准**（`sec.ts` 的 `checkedCoverage`、`recordResearch`、目标路径核验，及 `types.ts`）。Juniper 有 17 条 `sec_exec` 记录，15 条带原文件输入哈希；`sec_research` 多次拒绝 E-id 或二进制观察作为源码型 coverage/handoff，最终研究交接 `0/2`、目标 `0/1`。新增带原始文件 SHA-256、地址/符号、工具输出和版本的二进制证据引用；部署/入口事实仍可引用脚本或配置的 file:line。地址到地址的跳必须有独立核验器，无法证明时保留 `unknown` 和 blind spot。用正反二进制链样本证明不会因“有 E-id”就自动达成目标。
+3. **P0：为自由使用的 Pi `bash` 结果提供可引用的执行 ID**（`index.ts` 的 `tool_result`、`toolTrace.ts`、`execution.ts`）。Afterlogic 调用了 `bash` 57 次却无 `sec_exec`/E-id；当前 `tool-events.jsonl` 只有截断摘要，无法直接作为 finding 的可重放命令证据。被动地把已执行的 `bash` 命令、退出状态、受控输出、工作目录与目标文件哈希写为可引用记录，保留脱敏和截断说明；模型仍可直接调用 `bash`。验收：仅用 Pi `bash` 的轮次也能把一条真实命令结果关联到 O/F 记录，截断或缺目标指纹时不提升为“已复现”。
+4. **P1：按目标缩小编译产物范围，不把依赖库与服务入口等权**（`targetManifest.ts`、`goalAuditReadiness`、`sec_scope`）。Juniper 100 个 ELF 中仍有 97 个逐件 pending，示例包含动态加载器及通用库；针对 `agentd`/监听服务的认证前 RCE 目标，这会让审核长期无法结案。把一方服务可执行文件、插件、协议解析库和系统依赖分层；按入口、加载关系与目标优先级生成工作队列，允许带哈希/版本/依据的成组 `excluded` 或 `deferred`，但报告必须保留未审计数量及原因。验收：只研究目标服务时不会把全部系统库当作同级必查项，也不会静默省略它们。
+5. **P1：降低覆盖与 handoff 工具的格式性拒绝**（`sec_research`、`sec_observe`、`sec_update` 的校验反馈）。Afterlogic 198 次工具结果中有 13 次拒绝/错误，研究交接仅 `2/4`；Juniper 71 次中有 6 次，交接 `0/2`。常见原因是候选字段组合错误、handoff 的 `nextTask` 与 `research.next` 不一致、引用的证据缺少本轮来源或可定位指纹。拒绝时返回当前可用的证据 ID、字段修正示例和受影响范围；允许模型在同轮修正。验收：同类错误可在一次反馈后修复，已有 O/F/S/E 证据不会因格式问题丢掉，证据不足仍不得自动标为 assessed。
+6. **P1：处理大输出与路径猜测的无效工具循环**（`execution.ts`、轮次简报）。Juniper `E-0014` 的 radare2 调用因 `ENOBUFS` 无退出码；Afterlogic 有 3 次、Juniper 有 1 次 `read ENOENT`。将大输出流式写入按运行隔离的产物文件，并返回头尾摘要、字节数和截断位置；给出更窄的逆向查询建议。读路径失败时用目标清单或文件索引给出存在的近似路径，避免同一猜测重试。验收：超过原 `maxBuffer` 的输出不被误标为目标工具失败，错误路径不会造成反复无效读取。
+7. **P2：在固定代码版本上完成两个真实项目的可复核评测**。当前两份运行都已 `paused`：Afterlogic 目标 `0/1`、pending 7（entry/auth/flow/sink 未评估、3 个攻击面、1 条候选链、9 个源码候选点）；Juniper 目标 `0/1`、pending 6、blind spot 2，无 finding。先对本清单 P0 和关键 P1 项做回归并固定扩展源码摘要/提交，再用干净副本运行到完整结案或明确不可核验，并由人工独立标注真值。超时/暂停的运行只能评估工具使用和证据纪律，不能计算完整项目漏洞召回率。
+
+#### 2026-12-25 / A-008 / P0-P2：A-007 顺序实施状态
+
+1. **单轮预算与超时恢复**：新增可选 `maxRoundTokens`、`maxRoundToolCalls`，默认 0 不限；连同 `maxRoundMs` 在超额时通过 Pi abort 暂停，不恢复工具白名单。三类预算均有单测。用户授权的 Afterlogic 小副本在 `maxRoundMs=3000` 的真实模型试跑中约 6 秒暂停，报告存在、`awaitingRound=null`、claim 清空、无新增后台 Pi；60 秒总超时试跑也自动暂停并完成同样清理。token/工具次数预算尚待真实模型试跑核实。
+2. **二进制 E-id 交接**：`sec_research` 现在可接受成功、未截断、带程序指纹和当前原始交付物哈希的 E-id，保存 `evidenceArtifacts` 并在下一轮检查是否过期；相关 coverage 可引用它。虚构 E-id、缺输入哈希、文件变化会被拒绝。正反测试确认 E-id 和带地址 finding 仍不能单独满足 RCE 目标；独立二进制路径核验器仍未实现，盲区继续保留。
+3. **自由 `bash` 结果取证**：Pi `tool_result` 被动写入 E-id，并将 ID 附在原工具结果之后；可识别的本地文件附 SHA-256，缺指纹或截断结果在 `sec_verify` 中保持 inconclusive。单测和 hook 集成测试通过；真实模型对这个新版本的 `bash` E-id 使用尚待 P2 复测。
+4. **编译产物范围分层**：manifest 按目标名称和路径区分服务、应用、插件、库及运行时。Juniper 旧副本的本地分类是 5 个服务程序、94 个库、1 个运行时；针对 `agentd` 的目标优先服务，95 个依赖/运行时显式列为 deferred，不当作已审。`sec_artifact_scope` 支持带当前哈希和依据的成组 deferred/excluded；被目标点名的依赖不能成组排除。正反测试通过。
+5. **格式拒绝反馈**：`sec_research` 拒绝时返回本轮可用证据 ID 与修正方向；`handoff.nextTask` 与 `research.next` 冲突时保留一个下一步并警告。`sec_observe` 候选字段与 `sec_update` 攻击面链接的错误提示已具体化。单测通过；降低真实模型拒绝率仍待 P2 测量。
+6. **大输出与错误路径**：`sec_exec` 改为异步流式收集，完整的尽力脱敏输出写入每次运行隔离的 `tool-output.txt`，模型只看有限头尾摘要；可选 `maxExecutionOutputBytes` 限制保留文件。Juniper 旧副本上重跑原先 `ENOBUFS` 的 radare2 命令，退出码 0、约 269 KB 输出完整落盘。Pi `read ENOENT` 结果现在会附存在的近似项目路径；相应测试通过。
+7. **固定版本真实评测**：尚未开始；需先将这批代码与本清单固定为提交，使用新干净副本、独立真值和可选单轮预算复测。未完成或不可核验的运行不得算漏洞召回率。
+
+#### 2026-12-25 / A-009 / P0-P2：A-007 前六项代码检查点
+
+A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用预算；二进制 E-id 的带哈希交接和过期检查（仍不能单独证明目标链）；自由 `bash` 结果被动生成 E-id、缺指纹或截断时不算复现；ELF 服务/应用/库/运行时分层与可核对的成组处置；研究拒绝反馈给本轮可用证据并统一下一步；`sec_exec` 流式落盘及 `read ENOENT` 项目内近似路径提示。旧 radare2 大输出命令本地复测退出码为 0、完整保留约 269 KB 输出。默认预算均为 0，Pi 工具白名单未恢复。
+
+仓库内 25 个测试文件全部通过；用 TypeScript 5.9.3 对整个 `tsconfig.json` 执行 `tsc --noEmit` 通过；Pi 离线 RPC 扩展加载通过。A-007 第 7 项仍需在固定源码版本和干净副本上复测：单轮 token/工具次数预算的真实模型效果、自由 `bash` E-id 的真实宿主结果、二进制 handoff 的实际采纳、范围排序与报告，以及最终完整结案或明确不可核验。由于仍缺独立二进制逐跳核验器，Juniper 的目标不能仅靠工具运行记录判定达成。

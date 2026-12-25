@@ -1,10 +1,11 @@
 # pi-audit-loopsec
 
-A source-code audit engine for [pi](https://github.com/earendil-works/pi-coding-agent).
-Point it at a project, give it an objective, and it enumerates the attack surface,
-works one item at a time, and produces a triage report you can open line by line.
+A source and compiled-target audit engine for [pi](https://github.com/earendil-works/pi-coding-agent).
+Point it at a project, give it an objective, and it tracks attack surface, evidence,
+research gaps and findings in a report you can open line by line. Compiled-target paths
+remain explicitly unreviewable when no independent binary verifier can prove them.
 
-**One command: `/loopsec`.** The hypothesis modes (`/goal`, `/loop`, `/hypothesis`)
+**Two audit commands: `/loopsec` and `/goalsec`.** The hypothesis modes (`/goal`, `/loop`, `/hypothesis`)
 and their tools were removed — an extension whose surface lists modes it no longer
 drives is how a model starts a run that nothing will evaluate. What survives from
 the old engine is exactly what a triage run needs: the append-only event log and
@@ -50,11 +51,31 @@ acceptance checklist for a version that is safe to run unattended.
 
 ## The tools
 
+`/goalsec` also exposes `sec_target` (source and artifact manifest), `sec_skill` (on-demand local skill routing), and `sec_exec` (recorded local execution before a finding exists). `sec_exec` writes `E-xxxx` records to the current run's `executions.jsonl`; observations and findings can cite them with `executionIds`, and `sec_verify` can use `executionId` without running the command again. Pi tools used during a round are passively summarized in `tool-events.jsonl`; this hook never blocks them. Build, decompile and test executions default to a per-run artifact directory. These are audit records, not an OS sandbox.
+
+Pi's own `bash` tool remains available. Its completed calls gain an E-id passively when the host provides a result; the E-id is appended to the model-visible result. `sec_verify` treats a passive bash record without a current project-file hash, executable identity, or complete output as inconclusive. `sec_exec` streams redacted output to `artifacts/E-xxxx/tool-output.txt`, returns a bounded head/tail summary, and records the byte counts. `maxExecutionOutputBytes` bounds the retained output file; it does not make a clipped result proof of a vulnerability.
+
+An original binary location can be recorded as `artifactLocation={file,sha256,address,symbol?}` after `sec_target` fingerprints it. Binary addresses remain source-check blind spots until an independent binary path verifier can establish the complete attack path. `sec_verify` now requires a predeclared checkable `expectOutput` to mark a command as reproduced; exit code alone is inconclusive. Existing exit-only verification records are re-evaluated as inconclusive when read. `maxActiveMs=0` keeps the active time budget uncapped; set it through `/goalsec config` to pause a long run after a chosen number of milliseconds.
+
+A successful binary E-id tied to the current original artifact hash may support `sec_research` handoff and relevant coverage; it never establishes an address-to-address attack path on its own. `sec_target` ranks objective-named services ahead of runtime libraries. For a targeted objective, unexamined library/runtime artifacts are listed as **deferred, not reviewed**. `sec_artifact_scope` can record a hashed group disposition with a reason and supporting evidence; services and applications remain individually reviewable.
+
+`maxArtifactBytes=0` likewise leaves per-run artifact storage uncapped. Set a positive byte budget to pause before another round once retained artifact files reach it; the plugin does not delete evidence.
+
+`maxCostCents=0` leaves model cost uncapped. A positive value pauses after Pi reports turn usage whose accumulated cost reaches that many US cents. Pi's usage total may be provider-billed or a catalog estimate; the per-run records in `usage.jsonl` retain which one it was. These limits pause future rounds and do not restrict individual Pi tool calls.
+
+`maxRoundMs=0` leaves a single round uncapped. Set a positive millisecond budget to abort an in-flight round that exceeds it, pause the audit and keep the evidence already recorded. The goal tool surface remains unrestricted; this is an optional run budget.
+
+`maxRoundTokens=0` and `maxRoundToolCalls=0` likewise leave one round uncapped by Pi-reported tokens and completed tool calls. Positive values abort and pause after the observed budget, without adding a tool allowlist. In benchmark runs the same options can be set with `GOALSEC_BENCH_MAX_ROUND_MS`, `GOALSEC_BENCH_MAX_ROUND_TOKENS`, and `GOALSEC_BENCH_MAX_ROUND_TOOL_CALLS`.
+
+When the root source scan reaches its file or line budget, `sec_source_scan subPath=<directory>` records a fresh bounded shard in `source-scans.jsonl`. Shards are merged only when their source hashes still match; the scope remains incomplete until every eligible source file is covered. Candidate sites from a shard remain leads that require review.
+
+For objectives explicitly asking for comprehensive coverage, `sec_scope` tracks the target manifest's top-level modules and relevant vulnerability classes. Each assessed or excluded item needs a recorded O/F/S/E evidence ID. A matched outcome goal does not close unchecked broad scope; missing items stay in the report and can pause the run. This checklist supports accountability, not a guarantee that every possible vulnerability class was discovered.
+
 | tool | what it does |
 |---|---|
 | `sec_recon` | the ONE recon pass; sets the ceiling of what the run can see |
 | `sec_surface` | enumerate the attack surface — a COORDINATE, never a claim |
-| `sec_finding` | record a finding — **must carry `file:line` or an evidence excerpt** |
+| `sec_finding` | record a finding — **must carry source `file:line`, a manifest-checked binary coordinate, or an evidence excerpt** |
 | `sec_clear` | mark an item examined and guarded. The reason must NAME the guard, `file`+`line` must point at it |
 | `sec_dig` | hand the SAME item another bounded round |
 | `sec_reopen` | withdraw a clearance: the guard does not actually hold |

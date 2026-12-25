@@ -57,6 +57,10 @@ A three-round static pilot on [`fixtures/handoff-flask/app.py`](fixtures/handoff
 
 The following two **model-driven full-fixture runs** used `free01/gpt-6-sol`, static verification, the same extension source digest `036a97d8bbb60151`, and only `app.py` in each audited directory. The answer keys stayed outside those directories in [`labels`](labels). Both runs reached `complete`, reviewed every scope item, and had no malformed log lines.
 
+For a local environment integration run, set `GOALSEC_BENCH_FULL_ENV=1` when invoking `benchmark:goal-audit`. This omits the isolated runner's `--no-extensions` and fixed `--tools` list so Pi loads its configured packages, skills and tools. Use a clean writable copy of the target with prior audit reports, `.pi-loopsec`, recon notes, PoCs and labels removed. The result JSON marks `fullEnvironment: true`; a capped or paused run is a pilot, not a whole-project accuracy measurement.
+
+Set `GOALSEC_BENCH_MAX_ROUND_MS`, `GOALSEC_BENCH_MAX_ROUND_TOKENS`, or `GOALSEC_BENCH_MAX_ROUND_TOOL_CALLS` to positive values for optional per-round limits in a pilot. A wall-clock timeout terminates Pi, pauses the run, clears the in-flight claim and regenerates the report before emitting the result JSON. This prevents an incomplete pilot from remaining marked as running.
+
 | Fixture | Rounds | Active audit time | Expected terminal sites matched | Accepted false goal findings | Explicitly labeled wrong links accepted |
 |---|---:|---:|---:|---:|---:|
 | [RCE positive](fixtures/goal-positive/app.py) ([result](results/goal-positive.json)) | 3 | 443.558 s | 1/1 (`app.py:9`) | 0 | 0/1 |

@@ -1,0 +1,320 @@
+/** Recorded local tool execution for an audit run. It never fences Pi's own tools. */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+
+import { secStateDir, resolveRunDir, loadSec, nowIso } from "./store.js";
+import { loadSettings } from "./settings.js";
+import { redactSecrets } from "./redaction.js";
+
+export type ExecutionPurpose = "inspect" | "build" | "decompile" | "test" | "verify";
+export interface ExecutionInput {
+  program: string;
+  args?: string[];
+  purpose: ExecutionPurpose;
+  workspace?: "project" | "artifact";
+  inputFiles?: string[];
+  signal?: AbortSignal;
+}
+export interface ExecutionRecord {
+  id: string;
+  at: string;
+  source?: "sec_exec" | "pi-bash";
+  toolCallId?: string;
+  /** Active audit round when this tool ran; absent on legacy records. */
+  round?: number;
+  purpose: ExecutionPurpose;
+  program: string;
+  args: string[];
+  cwd: string;
+  resolvedProgram?: string;
+  programSha256?: string;
+  inputHashes: { file: string; sha256: string }[];
+  artifacts: { file: string; sha256?: string }[];
+  artifactsTruncated: boolean;
+  output: string;
+  /** Redacted streamed output file, when sec_exec used a local process. */
+  outputFile?: string;
+  /** Raw output bytes observed before retention and model-facing summarization. */
+  outputBytes?: number;
+  retainedOutputBytes?: number;
+  outputTruncated: boolean;
+  fullOutputPath?: string;
+  redacted: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  error?: string;
+}
+
+export function executionLogPath(projectRoot: string, runDir?: string): string {
+  const dir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir);
+  if (!dir) throw new Error("invalid execution run directory");
+  return path.join(dir, "executions.jsonl");
+}
+
+export function readExecutions(projectRoot: string, runDir?: string): ExecutionRecord[] {
+  try {
+    return fs.readFileSync(executionLogPath(projectRoot, runDir), "utf8").split("\n").flatMap((line) => {
+      if (!line.trim()) return [];
+      try {
+        const value: unknown = JSON.parse(line);
+        if (!value || typeof value !== "object" || !/^E-\d+$/.test((value as ExecutionRecord).id)) return [];
+        return [value as ExecutionRecord];
+      } catch { return []; }
+    });
+  } catch { return []; }
+}
+
+export function repeatedFailedExecution(projectRoot: string): string | undefined {
+  const last = readExecutions(projectRoot).slice(-2);
+  const failed = (item: ExecutionRecord): boolean => item.timedOut || item.exitCode === null || item.exitCode !== 0 || Boolean(item.error && !item.output.trim());
+  if (last.length < 2 || last.some((item) => !failed(item))) return undefined;
+  const [a, b] = last as [ExecutionRecord, ExecutionRecord];
+  return a.program === b.program && JSON.stringify(a.args) === JSON.stringify(b.args)
+    ? `${b.program} ${b.args.join(" ")}`.trim() : undefined;
+}
+
+export function artifactDiskUsage(projectRoot: string): number {
+  const root = path.join(secStateDir(projectRoot), "artifacts");
+  const stack = [root];
+  let total = 0;
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(file);
+      else if (entry.isFile()) {
+        try { total += fs.statSync(file).size; } catch { /* Missing during a concurrent write. */ }
+      }
+    }
+  }
+  return total;
+}
+
+function hashFile(file: string): string | undefined {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 50_000_000) return undefined;
+    return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch { return undefined; }
+}
+
+function resolveProgram(program: string, cwd: string): string | undefined {
+  const candidates = program.includes(path.sep)
+    ? [path.resolve(cwd, program)]
+    : (process.env.PATH ?? "").split(path.delimiter).map((dir) => path.join(dir, program));
+  for (const candidate of candidates) {
+    try { fs.accessSync(candidate, fs.constants.X_OK); return fs.realpathSync(candidate); }
+    catch { /* Try the next PATH directory. */ }
+  }
+  return undefined;
+}
+
+function inputHashes(root: string, files: readonly string[]): ExecutionRecord["inputHashes"] {
+  const realRoot = fs.realpathSync(root);
+  return files.flatMap((file) => {
+    try {
+      const real = fs.realpathSync(path.resolve(root, file));
+      const relative = path.relative(realRoot, real);
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return [];
+      const sha256 = hashFile(real);
+      return sha256 ? [{ file: relative.split(path.sep).join("/"), sha256 }] : [];
+    } catch { return []; }
+  });
+}
+
+function bashInputHashes(root: string, command: string): ExecutionRecord["inputHashes"] {
+  const words = command.match(/(?:[^\s"'`]+|"[^"]*"|'[^']*')+/g) ?? [];
+  const rootReal = fs.realpathSync(root);
+  const seen = new Set<string>();
+  const results: ExecutionRecord["inputHashes"] = [];
+  for (const word of words) {
+    const token = word.replace(/^["']|["']$/g, "").replace(/[;,|)]+$/g, "");
+    if (!token || token.startsWith("-")) continue;
+    try {
+      const absolute = fs.realpathSync(path.resolve(root, token));
+      const relative = path.relative(rootReal, absolute);
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || seen.has(relative)) continue;
+      const sha256 = hashFile(absolute);
+      if (!sha256) continue;
+      seen.add(relative);
+      results.push({ file: relative.split(path.sep).join("/"), sha256 });
+      if (results.length >= 8) break;
+    } catch { /* A shell word was not an existing project file. */ }
+  }
+  return results;
+}
+
+function artifactFiles(root: string): { files: ExecutionRecord["artifacts"]; truncated: boolean } {
+  const files: ExecutionRecord["artifacts"] = [];
+  const stack = [root];
+  let truncated = false;
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(file);
+      else if (entry.isFile()) {
+        if (files.length >= 200) { truncated = true; break; }
+        const sha256 = hashFile(file);
+        files.push({ file: path.relative(root, file).split(path.sep).join("/"), ...(sha256 ? { sha256 } : {}) });
+      }
+    }
+    if (truncated) break;
+  }
+  return { files, truncated };
+}
+
+export async function runExecution(projectRoot: string, input: ExecutionInput): Promise<{ ok: true; value: ExecutionRecord } | { ok: false; error: string }> {
+  const program = input.program?.trim();
+  if (!program || program.includes("\0")) return { ok: false, error: "program is required" };
+  if (!Array.isArray(input.args ?? []) || (input.args?.length ?? 0) > 128 || input.args?.some((arg) => typeof arg !== "string" || arg.includes("\0") || arg.length > 16_000)) {
+    return { ok: false, error: "args must be at most 128 safe strings" };
+  }
+  if (!["inspect", "build", "decompile", "test", "verify"].includes(input.purpose)) return { ok: false, error: "invalid execution purpose" };
+  const settings = loadSettings(projectRoot).settings;
+  const existing = readExecutions(projectRoot);
+  const seq = existing.reduce((max, item) => Math.max(max, Number(item.id.slice(2)) || 0), 0) + 1;
+  const id = `E-${String(seq).padStart(4, "0")}`;
+  const workspace = input.workspace ?? (["build", "decompile", "test"].includes(input.purpose) ? "artifact" : "project");
+  const cwd = workspace === "artifact" ? path.join(secStateDir(projectRoot), "artifacts", id) : path.resolve(projectRoot);
+  try { fs.mkdirSync(cwd, { recursive: true }); }
+  catch (error) { return { ok: false, error: `could not create execution workspace: ${String(error)}` }; }
+  const env = { ...process.env };
+  if (workspace === "artifact") {
+    env.XDG_CONFIG_HOME = path.join(cwd, ".config");
+    env.XDG_CACHE_HOME = path.join(cwd, ".cache");
+    env.TMPDIR = path.join(cwd, ".tmp");
+    for (const dir of [env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.TMPDIR]) fs.mkdirSync(dir, { recursive: true });
+  }
+  const inputs = inputHashes(projectRoot, input.inputFiles ?? []);
+  const resolvedProgram = resolveProgram(program, cwd);
+  const programSha256 = resolvedProgram ? hashFile(resolvedProgram) : undefined;
+  const at = nowIso();
+  const outputDir = path.join(secStateDir(projectRoot), "artifacts", id);
+  const outputFile = path.join(outputDir, "tool-output.txt");
+  try { fs.mkdirSync(outputDir, { recursive: true }); fs.writeFileSync(outputFile, "", "utf8"); }
+  catch (error) { return { ok: false, error: `could not create execution output file: ${String(error)}` }; }
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  let outputBytes = 0;
+  let retainedOutputBytes = 0;
+  let outputChars = 0;
+  let head = "";
+  let tail = "";
+  let redactedAny = false;
+  let retentionTruncated = false;
+  let writeError: string | undefined;
+  const tailLimit = Math.max(100, Math.floor(settings.maxOutputChars / 2));
+  const acceptText = (value: string): void => {
+    if (!value) return;
+    const cleaned = redactSecrets(value);
+    redactedAny ||= cleaned.changed;
+    outputChars += cleaned.text.length;
+    if (head.length < settings.maxOutputChars) head += cleaned.text.slice(0, settings.maxOutputChars - head.length);
+    tail = (tail + cleaned.text).slice(-tailLimit);
+    const encoded = Buffer.from(cleaned.text, "utf8");
+    const room = Math.max(0, settings.maxExecutionOutputBytes - retainedOutputBytes);
+    if (encoded.length > room) retentionTruncated = true;
+    if (room > 0 && !writeError) {
+      const kept = encoded.subarray(0, room);
+      try { fs.appendFileSync(outputFile, kept); retainedOutputBytes += kept.length; }
+      catch (error) { writeError = String(error); }
+    }
+  };
+  const acceptChunk = (chunk: Buffer): void => {
+    outputBytes += chunk.length;
+    const joined = carry + decoder.write(chunk);
+    if (joined.length > 1_024) {
+      acceptText(joined.slice(0, -1_024));
+      carry = joined.slice(-1_024);
+    } else carry = joined;
+  };
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(program, input.args ?? [], { cwd, shell: false, env, stdio: ["ignore", "pipe", "pipe"],
+      ...(input.signal ? { signal: input.signal } : {}) });
+  } catch (error) { return { ok: false, error: `command could not start: ${String(error)}` }; }
+  let spawnError: string | undefined;
+  let timedOut = false;
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.stdout?.on("data", acceptChunk);
+    child.stderr?.on("data", acceptChunk);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
+      force.unref();
+    }, settings.commandTimeoutMs);
+    child.on("error", (error) => { spawnError = error.message; });
+    child.on("close", (code) => { clearTimeout(timer); resolve(code); });
+  });
+  acceptText(carry + decoder.end());
+  const outputTruncated = outputChars > settings.maxOutputChars || retentionTruncated || Boolean(writeError);
+  const output = outputChars > settings.maxOutputChars
+    ? `${head.slice(0, tailLimit)}\n… [omitted from model summary; redacted output: ${outputFile}${retentionTruncated ? "; file capped" : ""}]\n${tail}`
+    : head;
+  const artifacts = workspace === "artifact" ? artifactFiles(cwd) : { files: [], truncated: false };
+  const activeRound = loadSec(projectRoot).snapshot.loop?.round;
+  const executionError = spawnError && !(exitCode === 0 && (output.trim() || artifacts.files.length > 0))
+    ? spawnError : writeError;
+  const record: ExecutionRecord = {
+    id, at, purpose: input.purpose, program, args: input.args ?? [], cwd,
+    source: "sec_exec",
+    ...(activeRound ? { round: activeRound } : {}),
+    ...(resolvedProgram ? { resolvedProgram } : {}),
+    ...(programSha256 ? { programSha256 } : {}),
+    inputHashes: inputs, artifacts: artifacts.files.filter((item) => item.file !== "tool-output.txt"), artifactsTruncated: artifacts.truncated,
+    output, outputFile, outputBytes, retainedOutputBytes, outputTruncated, redacted: redactedAny,
+    exitCode,
+    timedOut,
+    ...(executionError ? { error: executionError } : {}),
+  };
+  try {
+    fs.mkdirSync(path.dirname(executionLogPath(projectRoot)), { recursive: true });
+    fs.appendFileSync(executionLogPath(projectRoot), JSON.stringify(record) + "\n", "utf8");
+  } catch (error) {
+    return { ok: false, error: `${id} ran but could not be recorded: ${String(error)}` };
+  }
+  return { ok: true, value: record };
+}
+
+/** Attach an already-completed Pi bash call without rerunning it or fencing bash. */
+export function recordExternalBashResult(projectRoot: string, input: { toolCallId: string; command: string;
+  round?: number; output: string; exitCode?: number | null; truncated?: boolean; fullOutputPath?: string; isError: boolean }):
+  { ok: true; value: ExecutionRecord } | { ok: false; error: string } {
+  const existing = readExecutions(projectRoot);
+  const duplicate = existing.find((item) => item.source === "pi-bash" && item.toolCallId === input.toolCallId);
+  if (duplicate) return { ok: true, value: duplicate };
+  if (!input.command?.trim() || !input.toolCallId) return { ok: false, error: "bash call has no command or toolCallId" };
+  const settings = loadSettings(projectRoot).settings;
+  const seq = existing.reduce((max, item) => Math.max(max, Number(item.id.slice(2)) || 0), 0) + 1;
+  const program = resolveProgram("bash", projectRoot);
+  const programSha256 = program ? hashFile(program) : undefined;
+  const clipped = input.output.length > settings.maxOutputChars
+    ? `${input.output.slice(0, settings.maxOutputChars)}\n… [clipped]` : input.output;
+  const redacted = redactSecrets(clipped);
+  const record: ExecutionRecord = {
+    id: `E-${String(seq).padStart(4, "0")}`, at: nowIso(), source: "pi-bash", toolCallId: input.toolCallId,
+    ...(input.round !== undefined ? { round: input.round } : {}),
+    purpose: "inspect", program: "bash", args: ["-lc", input.command], cwd: path.resolve(projectRoot),
+    ...(program ? { resolvedProgram: program } : {}),
+    ...(programSha256 ? { programSha256 } : {}),
+    inputHashes: bashInputHashes(projectRoot, input.command), artifacts: [], artifactsTruncated: false,
+    output: redacted.text, outputTruncated: input.truncated === true || input.output.length > settings.maxOutputChars,
+    ...(input.fullOutputPath ? { fullOutputPath: input.fullOutputPath } : {}),
+    redacted: redacted.changed, exitCode: typeof input.exitCode === "number" && Number.isFinite(input.exitCode) ? input.exitCode : null,
+    timedOut: false, ...(input.isError && input.exitCode == null ? { error: "Pi bash returned an error without a recorded exit code" } : {}),
+  };
+  try {
+    fs.mkdirSync(path.dirname(executionLogPath(projectRoot)), { recursive: true });
+    fs.appendFileSync(executionLogPath(projectRoot), JSON.stringify(record) + "\n", "utf8");
+    return { ok: true, value: record };
+  } catch (error) { return { ok: false, error: `bash call completed but E-id could not be recorded: ${String(error)}` }; }
+}

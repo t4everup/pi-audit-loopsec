@@ -60,6 +60,13 @@ import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, ve
 import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
+import { redactSecrets } from "./redaction.js";
+export { redactSecrets } from "./redaction.js";
+import { readExecutions, repeatedFailedExecution, type ExecutionRecord } from "./execution.js";
+import { artifactHashMatches, readTargetManifest, targetManifestFresh } from "./targetManifest.js";
+import { mergeSourceScans } from "./sourceScan.js";
+import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
+import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
 import {
   allowDestructiveProbesOf,
   coverageEveryRoundsOf,
@@ -76,6 +83,7 @@ import {
 import {
   type AuditLoopState,
   type EvidenceLocation,
+  type ArtifactAddress,
   type SecFinding,
   type SecFindingPatch,
   type SecObservation,
@@ -270,9 +278,11 @@ export interface FindingInput {
   authPath?: "direct" | "bypass";
   file?: string;
   line?: number;
+  artifactLocation?: ArtifactAddress;
   evidence?: string;
   reasoning?: string;
   poc?: string;
+  executionIds?: string[];
   round?: number;
   /** The surface item this came out of. */
   surfaceId?: string;
@@ -319,6 +329,14 @@ export function validateFinding(input: FindingInput): Result<FindingInput> {
   }
   const hasLocation = typeof input.file === "string" && input.file.trim() !== "";
   const hasEvidence = typeof input.evidence === "string" && input.evidence.trim() !== "";
+  const artifact = input.artifactLocation;
+  const hasArtifactAddress = Boolean(artifact && typeof artifact.file === "string" && artifact.file.trim() &&
+    typeof artifact.sha256 === "string" && /^[a-f0-9]{64}$/.test(artifact.sha256) &&
+    typeof artifact.address === "string" && /^0x[0-9a-f]+$/i.test(artifact.address));
+  if (artifact && !hasArtifactAddress) errors.push("artifactLocation requires a file, SHA-256 and hexadecimal address");
+  if (input.executionIds && (!Array.isArray(input.executionIds) || input.executionIds.some((id) => typeof id !== "string" || !/^E-\d+$/.test(id)))) {
+    errors.push("executionIds must contain E-xxxx ids");
+  }
   const chain = input.chainOf ?? [];
   if (chain.length === 1) {
     errors.push(
@@ -332,9 +350,9 @@ export function validateFinding(input: FindingInput): Result<FindingInput> {
   // A CHAIN IS ITS OWN ARTIFACT. Its parts each carry one, and demanding a third for
   // the combination would push the model to attach something unrelated just to get past
   // the check — which is worse than the check is worth.
-  if (!hasLocation && !hasEvidence && chain.length < 2) {
+  if (!hasLocation && !hasEvidence && !hasArtifactAddress && chain.length < 2) {
     errors.push(
-      "a finding needs an artifact: a `file` (with `line`) or an `evidence` excerpt. " +
+      "a finding needs an artifact: a `file` (with `line`), a manifest-checked `artifactLocation`, or an `evidence` excerpt. " +
         "This mode has no assertion gate and no verification tier, so the artifact is the ONLY thing " +
         "a reader can check — without it the report is a list of sentences. " +
         "(A finding with `chainOf` naming two or more existing findings is exempt: its artifact IS its parts.)",
@@ -404,6 +422,13 @@ export function sameFileNeighbours(
 export function recordFinding(projectRoot: string, input: FindingInput, at = nowIso()): Result<SecFinding> {
   const check = validateFinding(input);
   if (!check.ok) return { ok: false, errors: check.errors };
+  if (input.artifactLocation && !readTargetManifest(projectRoot)?.artifacts.some((item) =>
+      item.file === input.artifactLocation!.file && item.sha256 === input.artifactLocation!.sha256)) {
+    return { ok: false, errors: ["artifactLocation must match an original artifact in the current target manifest; run sec_target to refresh"] };
+  }
+  const knownExecutions = new Set(readExecutions(projectRoot).map((record) => record.id));
+  const unknownExecutions = (input.executionIds ?? []).filter((id) => !knownExecutions.has(id));
+  if (unknownExecutions.length > 0) return { ok: false, errors: [`unknown execution IDs: ${unknownExecutions.join(", ")}`] };
   const softWarnings = [...check.warnings];
   const snapshot = loadSec(projectRoot).snapshot;
   // SINK DEDUPLICATION. Two findings at the same file:line are almost always the same
@@ -436,6 +461,13 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
         ],
       };
     }
+  }
+  if (input.artifactLocation) {
+    const existingBinary = snapshot.findings.find((finding) => finding.category === input.category &&
+      finding.artifactLocation?.file === input.artifactLocation!.file &&
+      finding.artifactLocation.sha256 === input.artifactLocation!.sha256 &&
+      finding.artifactLocation.address === input.artifactLocation!.address);
+    if (existingBinary) return { ok: true, value: existingBinary, warnings: [`already recorded as ${existingBinary.id} at this artifact address`] };
   }
   // Every id in `chainOf` must be a finding this run already has — the same bar the
   // hypothesis mode sets by refusing a `spawnedFrom` that names anything unconfirmed.
@@ -473,10 +505,12 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
     ...(typeof input.file === "string" && input.file
       ? { location: { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } }
       : {}),
+    ...(input.artifactLocation ? { artifactLocation: input.artifactLocation } : {}),
     ...(findingSourceFingerprints.length > 0 ? { sourceFingerprints: findingSourceFingerprints } : {}),
     ...(typeof input.evidence === "string" && input.evidence ? { evidence: input.evidence } : {}),
     ...(typeof input.reasoning === "string" && input.reasoning ? { reasoning: input.reasoning } : {}),
     ...(typeof input.poc === "string" && input.poc ? { poc: input.poc } : {}),
+    ...(input.executionIds?.length ? { executionIds: [...new Set(input.executionIds)] } : {}),
     ...(input.surfaceId ? { surfaceId: input.surfaceId } : {}),
     ...(input.path && input.path.length > 0 ? { path: input.path } : {}),
     ...(input.impact ? { impact: input.impact } : {}),
@@ -501,6 +535,16 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
   const snapshot = loadSec(projectRoot).snapshot;
   const existing = snapshot.findings.find((f) => f.id === id);
   if (!existing) return { ok: false, errors: [`${id} is not a finding in this run`] };
+  if (patch.executionIds) {
+    const known = new Set(readExecutions(projectRoot).map((record) => record.id));
+    if (!Array.isArray(patch.executionIds) || patch.executionIds.some((executionId) => !known.has(executionId))) {
+      return { ok: false, errors: ["executionIds must refer to recorded E-ids in this run"] };
+    }
+  }
+  if (patch.artifactLocation && !readTargetManifest(projectRoot)?.artifacts.some((item) =>
+      item.file === patch.artifactLocation!.file && item.sha256 === patch.artifactLocation!.sha256)) {
+    return { ok: false, errors: ["artifactLocation must match the current target manifest"] };
+  }
   // The artifact requirement holds on UPDATE too, or a patch could erase the only thing a
   // reader can check. A CHAIN is the one exception, and it is the same exception everywhere
   // else in this mode: a finding with two or more chainOf ids has no artifact OF ITS OWN —
@@ -510,8 +554,8 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
   const location = patch.location ?? existing.location;
   const evidence = patch.evidence ?? existing.evidence;
   const chainArtifact = (existing.chainOf?.length ?? 0) >= 2 || (patch.chainOf?.length ?? 0) >= 2;
-  if (!location && !evidence && !chainArtifact) {
-    return { ok: false, errors: [`${id} would be left with no artifact — a finding needs a location, an evidence excerpt, or a chain of two or more recorded findings`] };
+  if (!location && !evidence && !existing.artifactLocation && !patch.artifactLocation && !chainArtifact) {
+    return { ok: false, errors: [`${id} would be left with no artifact — a finding needs a source location, binary artifactLocation, evidence excerpt, or chain of two or more recorded findings`] };
   }
   if (!appendSecEvent(projectRoot, { type: "finding_updated", at, id, patch })) {
     return { ok: false, errors: ["the update could not be written to the log"] };
@@ -523,8 +567,9 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
 /**
  * Run something and record what it produced against a finding.
  *
- * THIS IS THE ONLY THING IN THIS MODE THAT TOUCHES ANYTHING OUTSIDE THE SOURCE TREE, so it is
- * the only thing that needs a gate. Three rules, and each exists for a failure this project
+ * This dedicated verification tool attaches a command run to an existing finding.
+ * Pi tools and sec_exec can also run commands; this tool's own setting applies only here.
+ * Three rules, and each exists for a failure this project
  * has already seen:
  *
  *   1. CONSENT FIRST. `allowCommandProbes` is a real gate even though it defaults to true: setting it
@@ -583,36 +628,14 @@ export function looksDestructive(command: string): boolean {
   return DESTRUCTIVE_PROBE.test(cmd);
 }
 
-/**
- * Best-effort redaction of secrets in captured output.
- *
- * NOT A GUARANTEE, and the report says "best-effort" rather than "redacted": the shapes below are the
- * ones that actually appear in a probe's output (a config dump, a token in a JSON body, an Authorization
- * header). Anything else gets through, which is why the value is stored as `***` and the original is not
- * kept anywhere.
- */
-export function redactSecrets(text: string): { text: string; changed: boolean } {
-  let out = text ?? "";
-  let changed = false;
-  const poke = (re: RegExp, replacement: string): void => {
-    const next = out.replace(re, replacement);
-    if (next !== out) changed = true;
-    out = next;
-  };
-  // key = value / key: "value" / key=value in a query string
-  poke(/((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"'}]+)/gi, "$1***");
-  // Authorization: Bearer <token>
-  poke(/(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=-]+/gi, "$1***");
-  // a bare JWT (three base64url segments) anywhere
-  poke(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "***");
-  return { text: out, changed };
-}
-
 /** The cause, in the language the briefs use. */
-function causeZh(cause: "precondition" | "timeout" | "signal" | undefined): string {
+function causeZh(cause: "precondition" | "timeout" | "signal" | "assertion" | "truncated" | "provenance" | undefined): string {
   if (cause === "precondition") return "声明的前提没有成立";
   if (cause === "timeout") return "命令在时间预算内没有跑完，被杀了";
   if (cause === "signal") return "命令被信号终止，没有退出码";
+  if (cause === "assertion") return "没有事先声明可检查的效果断言；命令成功不等于漏洞复现";
+  if (cause === "truncated") return "输出被截断，无法判断预期效果是否出现";
+  if (cause === "provenance") return "自由命令结果缺少当前目标文件指纹或可核对的程序身份";
   return "这次运行无法判定";
 }
 
@@ -628,7 +651,9 @@ export function verifyFinding(
     const known = snapshot.findings.map((f) => f.id).join(", ") || "(none yet)";
     return { ok: false, errors: [`${id} is not a finding in this run. Known findings: ${known}`] };
   }
-  const command = asText(input.command).trim();
+  const recorded = input.executionId ? readExecutions(projectRoot).find((item) => item.id === input.executionId) : undefined;
+  if (input.executionId && !recorded) return { ok: false, errors: [`${input.executionId} is not a recorded execution in this run`] };
+  const command = recorded ? [recorded.program, ...recorded.args].join(" ") : asText(input.command).trim();
   if (!command) {
     return { ok: false, errors: ["`command` is required — say exactly what to run, so the reader can re-run it"] };
   }
@@ -643,7 +668,7 @@ export function verifyFinding(
     };
   }
   const settings = loadSettings(projectRoot).settings;
-  if (!settings.allowCommandProbes) {
+  if (!recorded && !settings.allowCommandProbes) {
     return {
       ok: false,
       errors: [
@@ -659,7 +684,7 @@ export function verifyFinding(
   // Probes being on says this project may be probed. It does not say a probe may DROP a table, and the
   // model cannot tell whether the target it is pointed at holds real data. Refusing here costs one round
   // and a clear message; the alternative costs the data.
-  if (!allowDestructiveProbesOf(projectRoot) && looksDestructive(command)) {
+  if (!recorded && !allowDestructiveProbesOf(projectRoot) && looksDestructive(command)) {
     return {
       ok: false,
       errors: [
@@ -670,45 +695,59 @@ export function verifyFinding(
     };
   }
 
-  let output = "";
-  let exitCode: number | null = null;
-  let timedOut = false;
-  try {
-    const run = spawnSync(command, {
-      shell: true,
-      cwd: projectRoot,
-      timeout: settings.commandTimeoutMs,
-      maxBuffer: Math.max(64_000, settings.maxOutputChars * 8),
-      encoding: "utf-8",
-    });
-    output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
-    exitCode = typeof run.status === "number" ? run.status : null;
-    timedOut = (run.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
-  } catch (error) {
-    return { ok: false, errors: [`the command could not be run: ${(error as Error).message}`] };
+  let output = recorded?.output ?? "";
+  let exitCode: number | null = recorded?.exitCode ?? null;
+  let timedOut = recorded?.timedOut ?? false;
+  if (!recorded) {
+    try {
+      const run = spawnSync(command, {
+        shell: true,
+        cwd: projectRoot,
+        timeout: settings.commandTimeoutMs,
+        maxBuffer: Math.max(64_000, settings.maxOutputChars * 8),
+        encoding: "utf-8",
+      });
+      output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+      exitCode = typeof run.status === "number" ? run.status : null;
+      timedOut = (run.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+    } catch (error) {
+      return { ok: false, errors: [`the command could not be run: ${(error as Error).message}`] };
+    }
   }
 
-  const clippedRaw = output.length > settings.maxOutputChars ? `${output.slice(0, settings.maxOutputChars)}\n… [clipped at ${settings.maxOutputChars} chars]` : output;
+  const outputTruncated = (recorded?.outputTruncated ?? false) || output.length > settings.maxOutputChars;
+  const clippedRaw = outputTruncated ? `${output.slice(0, settings.maxOutputChars)}\n… [clipped at ${settings.maxOutputChars} chars]` : output;
   // BEST-EFFORT, and recorded as such: a probe's output routinely carries the target's own credentials
   // (a config dump, a token in a JSON body), and the log and the report are both durable.
   const redacted = redactSecrets(clippedRaw);
   const clipped = redacted.text;
   const expectExit = input.expectExit === "nonzero" ? "nonzero" : "zero";
   const expectOutput = asText(input.expectOutput).trim() ? asText(input.expectOutput) : null;
+  const proofEligible = !recorded || recorded.source !== "pi-bash" ||
+    (!recorded.outputTruncated && recorded.inputHashes.length > 0 && Boolean(recorded.programSha256));
   const judged = verdictOf({
     exitCode,
     timedOut,
     expectExit,
     ...(expectOutput !== null ? { expectOutput } : {}),
     output: clipped,
+    outputTruncated,
+    proofEligible,
     ...(typeof input.preconditionHeld === "boolean" ? { preconditionHeld: input.preconditionHeld } : {}),
   });
   const verification: SecVerification = {
     at,
     command,
-    ...(redacted.changed ? { redacted: true } : {}),
+    workingDirectory: recorded?.cwd ?? projectRoot,
+    ...(recorded ? { executionId: recorded.id } : {}),
+    ...(finding.location ? { targetFingerprint: sourceFileFingerprint(projectRoot, finding.location.file) } : {}),
+    proofVersion: 2,
+    proofEligible,
+    ...(redacted.changed || recorded?.redacted ? { redacted: true } : {}),
     output: clipped,
+    outputTruncated,
     exitCode,
+    commandSucceeded: exitCode === 0 && !timedOut,
     timedOut,
     expect,
     expectExit,
@@ -732,8 +771,7 @@ export function verifyFinding(
         : judged.verdict === "inconclusive"
           ? [
               `INCONCLUSIVE（无法判定）— ${causeZh(judged.cause)}。`,
-              "That is not a disconfirmation: nothing about the finding was tested. Fix the environment or the",
-              "precondition and run it again; do NOT record this as evidence against the finding.",
+              "This is not a disconfirmation; the run did not establish the effect. Supply a checkable assertion or fix the stated precondition before retrying.",
             ]
           : [
               `the run finished and did NOT match the stated expectation (exit ${exitCode}${expectOutput ? ", output substring missing" : ""}) — recorded as DISCONFIRMED.`,
@@ -864,6 +902,7 @@ export interface ObservationInput {
   location?: { file: string; line: number };
   files?: string[];
   how?: string;
+  executionIds?: string[];
   surfaceId?: string;
   findingId?: string;
   candidateDisposition?: "reachable" | "guarded" | "irrelevant" | "unknown";
@@ -882,6 +921,9 @@ export interface ObservationInput {
 export function validateObservation(input: ObservationInput): Result<ObservationInput> {
   const errors: string[] = [];
   const text = asText(input?.text).trim();
+  if (input.executionIds && (!Array.isArray(input.executionIds) || input.executionIds.some((id) => typeof id !== "string" || !/^E-\d+$/.test(id)))) {
+    errors.push("executionIds must contain E-xxxx ids");
+  }
   // TWENTY, not thirty. The point of the minimum is to exclude "checked", "nothing found", "ok" — not
   // to enforce prose. Measured against the way this mode is actually used: a complete Chinese
   // observation ("守卫读的是 query string，handler 读 body") is 20-odd characters, and a 30-character
@@ -914,7 +956,7 @@ export function validateObservation(input: ObservationInput): Result<Observation
     if (!["reachable", "guarded", "irrelevant", "unknown"].includes(input.candidateDisposition)) {
       errors.push("candidateDisposition must be reachable, guarded, irrelevant, or unknown");
     }
-    if (!hasLocation) errors.push("candidateDisposition requires an exact file and line");
+    if (!hasLocation) errors.push("candidateDisposition requires an exact file and line; pass file+line, or omit candidateDisposition for a files-only observation");
     if (input.candidateKind !== "entry" && input.candidateKind !== "sink" && input.candidateKind !== "bridge") {
       errors.push("candidateDisposition requires candidateKind=entry, sink, or bridge");
     }
@@ -924,9 +966,9 @@ export function validateObservation(input: ObservationInput): Result<Observation
     errors.push("candidateBasis must be an array with at most 8 source locations");
   }
   if (input?.candidateKind === "bridge" && !/^[a-z][a-z0-9-]*$/.test(input.candidateCapability ?? "")) {
-    errors.push("bridge candidate requires its exact candidateCapability slug");
+    errors.push("bridge candidate requires its exact candidateCapability slug from sec_source_scan/target brief, e.g. file-write");
   }
-  if (input?.candidateCapability && input.candidateKind !== "bridge") errors.push("candidateCapability requires candidateKind=bridge");
+  if (input?.candidateCapability && input.candidateKind !== "bridge") errors.push("candidateCapability requires candidateKind=bridge; set candidateKind=bridge or omit candidateCapability");
   const basis = asList<unknown>(input?.candidateBasis).flatMap((item) => {
     const value = item as Partial<{ file: string; line: number; role: "guard" | "configuration" | "scope" }> | null;
     if (value && typeof value.file === "string" && value.file.trim() &&
@@ -952,6 +994,7 @@ export function validateObservation(input: ObservationInput): Result<Observation
     ...(hasLocation ? { location: { file: input.location!.file, line: Math.max(1, Math.floor(asNum(input.location!.line) ?? 1)) } } : {}),
     ...(files.length > 0 ? { files } : {}),
     ...(input?.how ? { how: asText(input.how) } : {}),
+    ...(input?.executionIds?.length ? { executionIds: [...new Set(input.executionIds)] } : {}),
     ...(input?.surfaceId ? { surfaceId: asText(input.surfaceId) } : {}),
     ...(input?.findingId ? { findingId: asText(input.findingId) } : {}),
     ...(input?.candidateDisposition ? { candidateDisposition: input.candidateDisposition } : {}),
@@ -986,6 +1029,9 @@ export function recordObservation(
 ): Result<SecObservation> {
   const validated = validateObservation(input);
   if (!validated.ok) return { ok: false, errors: validated.errors };
+  const knownExecutions = new Set(readExecutions(projectRoot).map((record) => record.id));
+  const unknownExecutions = (input.executionIds ?? []).filter((id) => !knownExecutions.has(id));
+  if (unknownExecutions.length > 0) return { ok: false, errors: [`unknown execution IDs: ${unknownExecutions.join(", ")}`] };
   if (validated.value.candidateDisposition && validated.value.location &&
       !sourceCoordinateExists(projectRoot, validated.value.location.file, validated.value.location.line)) {
     return { ok: false, errors: ["candidateDisposition must cite an existing source file and line"] };
@@ -1028,6 +1074,7 @@ export function recordObservation(
       o.candidateDisposition === validated.value.candidateDisposition &&
       o.candidateKind === validated.value.candidateKind &&
       o.candidateCapability === validated.value.candidateCapability &&
+      JSON.stringify(o.executionIds ?? []) === JSON.stringify(validated.value.executionIds ?? []) &&
       o.candidateFingerprint === candidateFingerprint &&
       JSON.stringify(o.sourceFingerprints ?? []) === JSON.stringify(sourceFingerprints) &&
       JSON.stringify(o.candidateBasis ?? []) === JSON.stringify(validated.value.candidateBasis ?? []) &&
@@ -1053,6 +1100,7 @@ export function recordObservation(
     ...(validated.value.files && validated.value.files.length > 0 ? { files: [...validated.value.files] } : {}),
     ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(validated.value.how ? { how: validated.value.how } : {}),
+    ...(validated.value.executionIds?.length ? { executionIds: [...new Set(validated.value.executionIds)] } : {}),
     ...(validated.value.surfaceId ? { surfaceId: validated.value.surfaceId } : {}),
     ...(validated.value.findingId ? { findingId: validated.value.findingId } : {}),
     ...(validated.value.candidateDisposition ? { candidateDisposition: validated.value.candidateDisposition } : {}),
@@ -1103,12 +1151,12 @@ export function recallRecords(snapshot: TreeSnapshot, query: string, limit = 20)
     loc ? { location: loc } : {};
 
   for (const o of snapshot.observations) {
-    const hay = [o.text, o.id, o.how ?? "", o.location?.file ?? "", ...(o.files ?? []), o.surfaceId ?? "", o.findingId ?? ""].join(" ");
+    const hay = [o.text, o.id, o.how ?? "", o.location?.file ?? "", ...(o.files ?? []), ...(o.executionIds ?? []), o.surfaceId ?? "", o.findingId ?? ""].join(" ");
     if (!matches(hay)) continue;
     hits.push({ id: o.id, kind: "observation", round: o.round, line: clip(o.text, 200), ...where(o.location) });
   }
   for (const f of snapshot.findings) {
-    const hay = [f.title, f.id, f.category, f.reasoning ?? "", f.location?.file ?? "", f.evidence ?? ""].join(" ");
+    const hay = [f.title, f.id, f.category, f.reasoning ?? "", f.location?.file ?? "", f.artifactLocation?.file ?? "", f.artifactLocation?.address ?? "", ...(f.executionIds ?? []), f.evidence ?? ""].join(" ");
     if (!matches(hay)) continue;
     hits.push({
       id: f.id,
@@ -1160,6 +1208,7 @@ export function showRecord(
         o.surfaceId ? `来自攻击面：${o.surfaceId}` : "",
         o.findingId ? `来自发现：${o.findingId}` : "",
         o.how ? `怎么得到的：${o.how}` : "",
+        o.executionIds?.length ? `执行证据：${o.executionIds.join(", ")}` : "",
         o.candidateDisposition ? `候选结论：${o.candidateKind}${o.candidateCapability ? `(${o.candidateCapability})` : ""} · ${o.candidateDisposition}` : "",
         ...(o.candidateBasis ?? []).map((item) => `结论依据：${item.role} ${item.file}:${item.line}`),
         "",
@@ -1183,6 +1232,8 @@ export function showRecord(
         `${f.id} · ${f.severity ?? "未定级"} · ${f.category} · 第 ${f.round} 轮`,
         `认证：${f.preAuth === true ? "认证前" : f.preAuth === false ? "需要认证" : "未判断"}`,
         f.location ? `位置：${f.location.file}:${f.location.line}` : "",
+        f.artifactLocation ? `交付物位置：${f.artifactLocation.file}@${f.artifactLocation.address} sha256=${f.artifactLocation.sha256}${f.artifactLocation.symbol ? ` symbol=${f.artifactLocation.symbol}` : ""}` : "",
+        f.executionIds?.length ? `执行证据：${f.executionIds.join(", ")}` : "",
         "",
         `**${f.title}**`,
         f.reasoning ? `\n推理：\n${f.reasoning}` : "",
@@ -1721,13 +1772,33 @@ function cleanLines(value: unknown, limit: number): string[] {
 
 const COVERAGE_AXES: readonly GoalCoverageAxis[] = ["entry", "auth", "flow", "sink", "deployment", "baseline"];
 
-function recordedEvidence(snapshot: TreeSnapshot, id: string): boolean {
+function executionEvidence(projectRoot: string, id: string): { record: ExecutionRecord; artifacts: { file: string; sha256: string }[] } | undefined {
+  if (!/^E-\d+$/.test(id)) return undefined;
+  const record = readExecutions(projectRoot).find((item) => item.id === id);
+  if (!record || record.exitCode !== 0 || record.timedOut || record.outputTruncated ||
+      !record.programSha256 || (!record.output.trim() && record.artifacts.length === 0)) return undefined;
+  const manifest = readTargetManifest(projectRoot);
+  const artifacts = record.inputHashes.filter((input) => manifest?.artifacts.some((item) =>
+    item.file === input.file && item.sha256 === input.sha256 && artifactHashMatches(projectRoot, input.file, input.sha256)));
+  return artifacts.length > 0 ? { record, artifacts } : undefined;
+}
+
+function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id: string): { file: string; sha256: string }[] {
+  const finding = snapshot.findings.find((item) => item.id === id);
+  if (finding?.artifactLocation && locatedEvidenceExists(snapshot, projectRoot, id)) {
+    return [{ file: finding.artifactLocation.file, sha256: finding.artifactLocation.sha256 }];
+  }
+  return executionEvidence(projectRoot, id)?.artifacts ?? [];
+}
+
+function recordedEvidence(snapshot: TreeSnapshot, id: string, projectRoot?: string): boolean {
+  if (/^E-\d+$/.test(id)) return Boolean(projectRoot && executionEvidence(projectRoot, id));
   if (snapshot.observations.some((o) => o.id === id && (o.location || (o.files?.length ?? 0) > 0))) return true;
-  if (snapshot.findings.some((f) => f.id === id && (f.location || f.evidence || (f.path?.length ?? 0) > 0))) return true;
+  if (snapshot.findings.some((f) => f.id === id && (f.location || f.artifactLocation || f.evidence || (f.path?.length ?? 0) > 0))) return true;
   return snapshot.surfaces.some((s) => s.id === id && (s.status === "examined" || s.status === "cleared"));
 }
 
-function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[]): string[] {
+function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[], projectRoot?: string): string[] {
   const errors: string[] = [];
   const seen = new Set<string>();
   for (const item of items) {
@@ -1737,14 +1808,16 @@ function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[]): str
     if (!["open", "assessed", "excluded", "blocked"].includes(item.status)) errors.push(`invalid coverage status: ${item.axis}`);
     if (item.status !== "open" && !item.note?.trim()) errors.push(`${item.axis} needs a disposition note`);
     if ((item.status === "assessed" || item.status === "excluded") &&
-        (!item.evidenceIds?.length || item.evidenceIds.some((id) => !recordedEvidence(snapshot, id)))) {
-      errors.push(`${item.axis} needs recorded, locatable evidence IDs (O-, F-, or examined S-)`);
+        (!item.evidenceIds?.length || item.evidenceIds.some((id) =>
+          ((item.axis === "deployment" || item.axis === "baseline") && /^E-/.test(id)) ||
+          !recordedEvidence(snapshot, id, projectRoot)))) {
+      errors.push(`${item.axis} needs recorded, locatable evidence IDs (O-, F-, examined S-, or fingerprinted binary E-)`);
     }
   }
   return errors;
 }
 
-function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads: GoalThread[], activeThread?: string): string[] {
+function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads: GoalThread[], activeThread?: string, projectRoot?: string): string[] {
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const thread of threads) {
@@ -1753,13 +1826,13 @@ function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads:
     if (!thread.hypothesis?.trim()) errors.push(`${thread.id} needs a hypothesis`);
     if (!["open", "parked", "closed"].includes(thread.status)) errors.push(`${thread.id} has an invalid status`);
     if (thread.status !== "open" && !thread.closure?.trim()) errors.push(`${thread.id} needs a closure or parking reason`);
-    if (thread.evidenceIds?.some((id) => !recordedEvidence(snapshot, id))) errors.push(`${thread.id} cites unknown evidence`);
+    if (thread.evidenceIds?.some((id) => !recordedEvidence(snapshot, id, projectRoot))) errors.push(`${thread.id} cites unknown evidence`);
     if (thread.status === "open" && !thread.next?.trim()) errors.push(`${thread.id} needs a concrete next step`);
     for (const hop of thread.hops ?? []) {
       if (!hop.from?.trim() || !hop.to?.trim() || hop.from === hop.to) errors.push(`${thread.id} has an invalid hop endpoint`);
       if (!["supported", "missing", "refuted"].includes(hop.status)) errors.push(`${thread.id} has an invalid hop status`);
       if (!hop.note?.trim()) errors.push(`${thread.id} hop ${hop.from} → ${hop.to} needs a note`);
-      if (hop.evidenceIds?.some((id) => !recordedEvidence(snapshot, id)) ||
+      if (hop.evidenceIds?.some((id) => !recordedEvidence(snapshot, id, projectRoot)) ||
           (hop.status !== "missing" && !hop.evidenceIds?.length)) {
         errors.push(`${thread.id} hop ${hop.from} → ${hop.to} needs located evidence`);
       }
@@ -1824,7 +1897,12 @@ export function recordResearch(
     const input = patch.handoff;
     const status = asText(input.status).trim();
     const summary = asText(input.summary).replace(/\s+/g, " ").trim();
-    const nextTask = asText(input.nextTask).replace(/\s+/g, " ").trim();
+    let nextTask = asText(input.nextTask).replace(/\s+/g, " ").trim();
+    const declaredNext = patch.next !== undefined ? asText(patch.next).replace(/\s+/g, " ").trim() : "";
+    if (declaredNext && declaredNext !== nextTask) {
+      nextTask = declaredNext;
+      warnings.push("handoff.nextTask was aligned to research.next; one next-round action is stored.");
+    }
     const evidenceIds = Array.isArray(input.evidenceIds)
       ? [...new Set(input.evidenceIds.map((id) => asText(id).trim()).filter(Boolean))] : [];
     const missing = cleanLines(input.missing, 8);
@@ -1840,32 +1918,34 @@ export function recordResearch(
       errors.push("an unresolved or blocked handoff must name the missing fact or condition");
     }
     if ((status === "advanced" || status === "refuted") && evidenceIds.length > 0 &&
-        !evidenceIds.some((id) => (snapshot.observations.find((item) => item.id === id)?.round ??
+        !evidenceIds.some((id) => (executionEvidence(projectRoot, id)?.record.round ??
+          snapshot.observations.find((item) => item.id === id)?.round ??
           snapshot.findings.find((item) => item.id === id)?.round ??
           snapshot.surfaces.find((item) => item.id === id)?.round) === loop.round)) {
       errors.push("an advanced or refuted handoff needs at least one evidence record from this round");
     }
-    if (evidenceIds.some((id) => !recordedEvidence(snapshot, id) || !sourceEvidenceExists(snapshot, projectRoot, id))) {
-      errors.push("handoff.evidenceIds must cite existing, locatable evidence in the current project source");
+    if (evidenceIds.some((id) => !recordedEvidence(snapshot, id, projectRoot) || !locatedEvidenceExists(snapshot, projectRoot, id))) {
+      errors.push("handoff.evidenceIds must cite existing locatable evidence: current source or an E-id bound to the current original artifact hash");
     }
-    const files = [...new Set(evidenceIds.map((id) => evidenceSourceFile(snapshot, id)).filter((file): file is string => Boolean(file)))];
+    const sourceIds = evidenceIds.filter((id) => !/^E-\d+$/.test(id) &&
+      !snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation));
+    const files = [...new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id)).filter((file): file is string => Boolean(file)))];
     const evidenceFiles = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
-    if (files.length !== new Set(evidenceIds.map((id) => evidenceSourceFile(snapshot, id))).size ||
+    const evidenceArtifacts = evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id));
+    if (files.length !== new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id))).size ||
         evidenceFiles.some((item) => !item.fingerprint)) {
       errors.push("handoff evidence needs readable, fingerprinted project source files");
-    }
-    if (patch.next !== undefined && asText(patch.next).replace(/\s+/g, " ").trim() !== nextTask) {
-      errors.push("handoff.nextTask and research.next must describe the same next action");
     }
     if (errors.length > 0) return { ok: false, errors };
     handoff = { status: status as GoalRoundHandoff["status"], summary: clip(summary, RESEARCH_LIMITS.line),
       evidenceIds, evidenceFiles: evidenceFiles.map((item) => ({ file: item.file, fingerprint: item.fingerprint! })),
+      ...(evidenceArtifacts.length > 0 ? { evidenceArtifacts } : {}),
       missing, nextTask: clip(nextTask, RESEARCH_LIMITS.line), round: loop.round };
   }
 
   const direction = patch.direction !== undefined ? asText(patch.direction).replace(/\s+/g, " ").trim() : prev.direction;
   const why = patch.why !== undefined ? asText(patch.why).replace(/\s+/g, " ").trim() : prev.why;
-  const next = patch.next !== undefined ? asText(patch.next).replace(/\s+/g, " ").trim()
+  const next = patch.next !== undefined && asText(patch.next).trim() ? asText(patch.next).replace(/\s+/g, " ").trim()
     : patch.handoff !== undefined ? handoff?.nextTask : prev.next;
   if (next && !why) {
     warnings.push(
@@ -1882,11 +1962,13 @@ export function recordResearch(
     const index = coverage.findIndex((previous) => previous.axis === item.axis);
     const old = index >= 0 ? coverage[index] : undefined;
     const oldNeedsRefresh = Boolean(old && (old.status === "assessed" || old.status === "excluded") &&
-      ((old.sourceFingerprints?.length ?? 0) === 0 ||
-        old.sourceFingerprints!.some((stamp) => sourceFileFingerprint(projectRoot, stamp.file) !== stamp.fingerprint)));
+      (((old.sourceFingerprints?.length ?? 0) === 0 && (old.artifactFingerprints?.length ?? 0) === 0) ||
+        old.sourceFingerprints?.some((stamp) => sourceFileFingerprint(projectRoot, stamp.file) !== stamp.fingerprint) ||
+        old.artifactFingerprints?.some((stamp) => !artifactHashMatches(projectRoot, stamp.file, stamp.sha256))));
     if (oldNeedsRefresh &&
         (item.status === "assessed" || item.status === "excluded") &&
-        !item.evidenceIds.some((id) => (snapshot.observations.find((observation) => observation.id === id)?.round ??
+        !item.evidenceIds.some((id) => (executionEvidence(projectRoot, id)?.record.round ??
+          snapshot.observations.find((observation) => observation.id === id)?.round ??
           snapshot.findings.find((finding) => finding.id === id)?.round ??
           snapshot.surfaces.find((surface) => surface.id === id)?.round) === loop.round)) {
       coverageRefreshErrors.push(`${item.axis} source changed; record fresh located evidence before reassessing it`);
@@ -1904,7 +1986,9 @@ export function recordResearch(
       const fingerprint = sourceFileFingerprint(projectRoot, file);
       return fingerprint ? [{ file, fingerprint }] : [];
     });
-    const stamped = { ...item, ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}) };
+    const artifactFingerprints = item.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id));
+    const stamped = { ...item, ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
+      ...(artifactFingerprints.length > 0 ? { artifactFingerprints } : {}) };
     if (index >= 0) coverage[index] = stamped;
     else coverage.push(stamped);
   }
@@ -1919,8 +2003,8 @@ export function recordResearch(
     ? requestedActive : undefined;
   const structuredErrors = [
     ...coverageRefreshErrors,
-    ...checkedCoverage(snapshot, coverage),
-    ...checkedThreads(snapshot, prev.threads ?? [], threads, requestedActive),
+    ...checkedCoverage(snapshot, coverage, projectRoot),
+    ...checkedThreads(snapshot, prev.threads ?? [], threads, requestedActive, projectRoot),
   ];
   if (prev.activeThread && prev.activeThread !== requestedActive &&
       threads.some((thread) => thread.id === prev.activeThread && thread.status === "open")) {
@@ -2065,7 +2149,7 @@ export function findingEvidenceState(f: SecFinding, requireReproduced = false): 
   if ((f.assumptions ?? []).length > 0) return "suspected";
   if (requireReproduced && f.verification?.verdict !== "reproduced") return "suspected";
   // An artifact is the floor for "confirmed": without a location or an excerpt there is nothing to check.
-  const hasArtifact = Boolean(f.location) || Boolean(f.evidence);
+  const hasArtifact = Boolean(f.location) || Boolean(f.artifactLocation) || Boolean(f.evidence);
   return hasArtifact ? "confirmed" : "suspected";
 }
 
@@ -2373,6 +2457,23 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
     sourceCoordinateExists(projectRoot, surface.location.file, surface.location.line));
 }
 
+/** A binary execution is located by the current original artifact hash, never by prose alone. */
+function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: string): boolean {
+  if (/^E-\d+$/.test(id)) return Boolean(executionEvidence(projectRoot, id));
+  const finding = snapshot.findings.find((item) => item.id === id);
+  if (finding?.artifactLocation) {
+    const location = finding.artifactLocation;
+    return artifactHashMatches(projectRoot, location.file, location.sha256) &&
+      (finding.executionIds ?? []).some((executionId) => {
+        const evidence = executionEvidence(projectRoot, executionId);
+        return Boolean(evidence?.artifacts.some((item) => item.file === location.file && item.sha256 === location.sha256) &&
+          (evidence.record.output.toLowerCase().includes(location.address.toLowerCase()) ||
+            (location.symbol && evidence.record.output.includes(location.symbol))));
+      });
+  }
+  return sourceEvidenceExists(snapshot, projectRoot, id);
+}
+
 function evidenceSourceFile(snapshot: TreeSnapshot, id: string): string | undefined {
   return snapshot.observations.find((item) => item.id === id)?.location?.file ??
     snapshot.findings.find((item) => item.id === id)?.location?.file ??
@@ -2390,14 +2491,20 @@ function evidenceSourceFiles(snapshot: TreeSnapshot, id: string): string[] {
 }
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
-export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
+export function goalScanTerms(snapshot: TreeSnapshot): { impacts: string[]; observed: string[] } {
   const goals = snapshot.loop?.goals ?? [];
   const impacts = [...new Set(goals.flatMap((goal) => [goal.impact, ...goalRequiredVia(goal, snapshot)]))];
   const observed = snapshot.findings.filter((finding) => !finding.pursuitClosed)
     .flatMap((finding) => [finding.impact, finding.category].filter((value): value is string => Boolean(value)));
+  return { impacts, observed };
+}
+
+/** Source-derived review candidates, independent of the places the model chose to register. */
+export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
+  const { impacts, observed } = goalScanTerms(snapshot);
   // Source files may change while a snapshot remains in memory. Rebuild the inventory so a new sink
   // cannot disappear behind a snapshot-keyed cache (and a removed sink cannot remain as a candidate).
-  const inventory = sourceCandidateInventory(projectRoot, impacts, observed);
+  const inventory = mergeSourceScans(projectRoot, sourceCandidateInventory(projectRoot, impacts, observed), impacts, observed);
   const dispositions = new Map<string, SecObservation>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {
@@ -2437,18 +2544,87 @@ export interface GoalAuditReadiness {
   gaps: string[];
   pending: string[];
   blindSpots: string[];
+  /** Visible, out-of-scope-for-this-objective artifact work; does not certify it as reviewed. */
+  deferred: string[];
 }
 
 /** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
-export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string): GoalAuditReadiness {
+export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string, runDir?: string): GoalAuditReadiness {
   const loop = snapshot.loop;
-  if (!loop || !Array.isArray(loop.goals)) return { status: "reviewed", complete: true, gaps: [], pending: [], blindSpots: [] };
+  if (!loop || !Array.isArray(loop.goals)) return { status: "reviewed", complete: true, gaps: [], pending: [], blindSpots: [], deferred: [] };
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
   if (loop.goals.some((goal) => goal.publicReach && goalExposureMode(goal, snapshot) === "verified")) required.push("deployment", "baseline");
   const coverage = loop.research?.coverage ?? [];
   const inventory = projectRoot && loop.goals.length > 0 ? goalSourceInventory(snapshot, projectRoot) : undefined;
   const gaps: string[] = [];
   const blindSpots: string[] = [];
+  const deferred: string[] = [];
+  if (projectRoot) {
+    const manifest = readTargetManifest(projectRoot, runDir);
+    if (!manifest) {
+      gaps.push("尚未建立源码与交付物目标清单；先调用 sec_target");
+    } else {
+      // Source-only projects are invalidated by source fingerprints below. Directory mtimes also
+      // change when tests or generated source files are added; require manifest refresh only when
+      // it tracks compiled artifacts or dependency files whose membership matters separately.
+      const freshness = manifest.artifactCount > 0 || manifest.dependencyManifests?.length
+        ? targetManifestFresh(projectRoot, manifest) : { fresh: true };
+      if (!freshness.fresh) gaps.push(`目标清单已过期：${freshness.reason}；重新调用 sec_target`);
+      if (manifest.truncated) blindSpots.push(`交付物清单未扫完：${manifest.reason ?? "达到扫描预算"}`);
+      const executions = readExecutions(projectRoot, runDir);
+      const broad = broadAuditObjective(loop.objective);
+      const dispositions = readArtifactDispositions(projectRoot, runDir).filter((item) => dispositionCurrent(projectRoot, manifest, item));
+      const pendingArtifacts: typeof manifest.artifacts = [];
+      const unavailableArtifacts: typeof manifest.artifacts = [];
+      const deferredArtifacts: typeof manifest.artifacts = [];
+      let excludedArtifacts = 0;
+      for (const artifact of manifest.artifacts) {
+        const examined = executions.some((record) => record.exitCode === 0 && !record.timedOut &&
+          (record.output.trim().length > 0 || record.artifacts.length > 0) && record.inputHashes.some((input) =>
+          input.file === artifact.file && artifact.sha256 && input.sha256 === artifact.sha256));
+        if (examined) continue;
+        const disposition = dispositions.find((item) => item.role === artifact.role);
+        if (disposition?.status === "excluded") { excludedArtifacts++; continue; }
+        if (!broad && artifact.priority >= 4 && (disposition?.status === "deferred" ||
+            artifact.role === "library" || artifact.role === "runtime")) {
+          deferredArtifacts.push(artifact);
+          continue;
+        }
+        if (!artifact.toolAvailable) unavailableArtifacts.push(artifact);
+        else pendingArtifacts.push(artifact);
+      }
+      if (pendingArtifacts.length > 0) gaps.push(`${pendingArtifacts.length} 个编译产物尚无带输入指纹的工具分析记录：${pendingArtifacts.slice(0, 4).map((item) => `${item.file} [${item.kind}]`).join("、")}${pendingArtifacts.length > 4 ? " 等" : ""}`);
+      if (unavailableArtifacts.length > 0) blindSpots.push(`${unavailableArtifacts.length} 个编译产物缺少可用工具：${unavailableArtifacts.slice(0, 4).map((item) => `${item.file} → ${item.suggestedTool}`).join("、")}${unavailableArtifacts.length > 4 ? " 等" : ""}`);
+      if (deferredArtifacts.length > 0) deferred.push(`${deferredArtifacts.length} 个依赖/运行时交付物按本次目标延后：${deferredArtifacts.slice(0, 4).map((item) => item.file).join("、")}${deferredArtifacts.length > 4 ? " 等" : ""}`);
+      if (excludedArtifacts > 0) deferred.push(`${excludedArtifacts} 个编译产物依照已记录的成组排除依据不纳入本次目标`);
+      if ([...pendingArtifacts, ...unavailableArtifacts].some((artifact) =>
+          ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind)) ||
+          manifest.artifacts.some((artifact) => (broad || artifact.priority <= 3) &&
+          ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind))) {
+        blindSpots.push("编译产物的地址/反编译路径尚无独立逐跳核验规则；工具输出只能作为人工复核线索");
+      }
+      if (broad) {
+        const plan = scopePlan(manifest, loop.objective);
+        const reviews = readScopeReviews(projectRoot, runDir);
+        const missing: string[] = [];
+        for (const item of plan) {
+          const review = reviews.find((entry) => entry.kind === item.kind && entry.name === item.name);
+          if (!review) { missing.push(`${item.kind}:${item.name}`); continue; }
+          const supported = review.evidenceIds.some((id) => {
+            const files = /^E-/.test(id)
+              ? executions.find((record) => record.id === id)?.inputHashes.map((input) => input.file) ?? []
+              : evidenceSourceFiles(snapshot, id);
+            const located = /^E-/.test(id) ? executions.some((record) => record.id === id && record.exitCode === 0) :
+              sourceEvidenceExists(snapshot, projectRoot, id);
+            return located && (item.kind !== "module" || files.some((file) =>
+              (file.includes("/") ? file.split("/")[0] : ".") === item.name));
+          });
+          if (!supported) missing.push(`${item.kind}:${item.name} 缺少本模块的有效证据`);
+        }
+        if (missing.length > 0) gaps.push(`全面审计范围仍有 ${missing.length} 项未交代：${missing.slice(0, 5).join("、")}${missing.length > 5 ? " 等" : ""}；用 sec_scope 逐项记录`);
+      }
+    }
+  }
   for (const axis of required) {
     const item = coverage.find((entry) => entry.axis === axis);
     if (projectRoot && inventory && !inventory.languageCoverage.some((language) => language.checks.length > 0) &&
@@ -2464,7 +2640,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
       goal.authPath === undefined && goal.preAuth === undefined);
     if (!item || (item.status !== "assessed" && !(authMayBeExcluded && item.status === "excluded"))) {
       gaps.push(`${axis} 未评估`);
-    } else if (checkedCoverage(snapshot, [item]).length > 0) {
+    } else if (checkedCoverage(snapshot, [item], projectRoot).length > 0) {
       gaps.push(`${axis} 缺少可定位证据`);
     }
   }
@@ -2508,16 +2684,21 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
     for (const axis of required) {
       const item = coverage.find((entry) => entry.axis === axis);
       if (item && (item.status === "assessed" || item.status === "excluded") &&
-          item.evidenceIds.some((id) => !sourceEvidenceExists(snapshot, projectRoot, id))) {
-        gaps.push(`${axis} 引用的项目文件或行号未核实`);
+          item.evidenceIds.some((id) => !locatedEvidenceExists(snapshot, projectRoot, id))) {
+        gaps.push(`${axis} 引用的项目文件或行号未核实（编译产物 E-id 也需原文件哈希匹配）`);
       }
       if (item && (item.status === "assessed" || item.status === "excluded")) {
-        const files = [...new Set(item.evidenceIds.flatMap((id) => evidenceSourceFiles(snapshot, id)))];
+        const files = [...new Set(item.evidenceIds.filter((id) => !/^E-\d+$/.test(id))
+          .flatMap((id) => evidenceSourceFiles(snapshot, id)))];
         const stamps = item.sourceFingerprints ?? [];
-        if (files.length === 0 || stamps.length !== files.length ||
+        const artifacts = item.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id));
+        const artifactStamps = item.artifactFingerprints ?? [];
+        if ((files.length === 0 && artifacts.length === 0) || stamps.length !== files.length ||
             files.some((file) => !stamps.some((stamp) => stamp.file === file &&
-              sourceFileFingerprint(projectRoot, file) === stamp.fingerprint))) {
-          gaps.push(`${axis} 来源源码已变化或缺少指纹，需重新核查`);
+              sourceFileFingerprint(projectRoot, file) === stamp.fingerprint)) ||
+            artifacts.some((artifact) => !artifactStamps.some((stamp) => stamp.file === artifact.file &&
+              stamp.sha256 === artifact.sha256 && artifactHashMatches(projectRoot, stamp.file, stamp.sha256)))) {
+          gaps.push(`${axis} 来源源码已变化或缺少指纹，需重新核查编译产物指纹`);
         }
       }
     }
@@ -2535,7 +2716,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string)
   }
   const pending = gaps;
   const status = pending.length > 0 ? "pending" : blindSpots.length > 0 ? "unreviewable" : "reviewed";
-  return { status, complete: status === "reviewed", pending, blindSpots, gaps: [...pending, ...blindSpots] };
+  return { status, complete: status === "reviewed", pending, blindSpots, deferred, gaps: [...pending, ...blindSpots] };
 }
 
 /** A blocked outcome must not park the whole run while source work can still advance. */
@@ -4136,7 +4317,11 @@ export function examineSurfaceWithFinding(projectRoot: string, surfaceId: string
   }
   const anchor = [finding.location, ...(finding.path ?? [])].some((item) =>
     item?.file === surface.location!.file && item.line === surface.location!.line);
-  if (!anchor) return { ok: false, errors: ["finding does not cite this surface's source location"] };
+  if (!anchor) return { ok: false, errors: [
+    `finding does not cite this surface's source location: ${surfaceId} is ${surface.location.file}:${surface.location.line}. ` +
+    `${findingId} cites ${finding.location ? `${finding.location.file}:${finding.location.line}` : "no single source line"}. ` +
+    "Link them only after the finding path actually passes through the surface; otherwise leave the surface open.",
+  ] };
   const stamped = finding.sourceFingerprints?.some((item) => item.file === surface.location!.file &&
     sourceFileFingerprint(projectRoot, item.file) === item.fingerprint);
   if (!stamped) return { ok: false, errors: ["finding's source evidence is missing or stale"] };
@@ -5583,14 +5768,21 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   if (!handoff && !task) return "";
   const lines = ["## 下一轮任务卡"];
   if (handoff) {
-    const citedFiles = new Set(handoff.evidenceIds.map((id) => evidenceSourceFile(snapshot, id)));
+    const sourceIds = handoff.evidenceIds.filter((id) => !/^E-\d+$/.test(id) &&
+      !snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation));
+    const citedFiles = new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id)));
+    const currentArtifacts = projectRoot ? handoff.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id)) : [];
+    const stampKey = (item: { file: string; sha256: string }): string => `${item.file}\0${item.sha256}`;
+    const storedArtifacts = new Set((handoff.evidenceArtifacts ?? []).map(stampKey));
     const sourceCurrent = Boolean(projectRoot && handoff.evidenceIds.every((id) =>
-      sourceEvidenceExists(snapshot, projectRoot, id)) &&
+      locatedEvidenceExists(snapshot, projectRoot, id)) &&
       handoff.evidenceFiles.length === citedFiles.size &&
       new Set(handoff.evidenceFiles.map((item) => item.file)).size === citedFiles.size &&
       handoff.evidenceFiles.every((item) => citedFiles.has(item.file)) &&
-      handoff.evidenceFiles.every((item) => sourceFileFingerprint(projectRoot, item.file) === item.fingerprint));
-    if (!sourceCurrent && (handoff.evidenceIds.length > 0 || handoff.evidenceFiles.length > 0)) {
+      handoff.evidenceFiles.every((item) => sourceFileFingerprint(projectRoot, item.file) === item.fingerprint) &&
+      storedArtifacts.size === new Set(currentArtifacts.map(stampKey)).size &&
+      currentArtifacts.every((item) => storedArtifacts.has(stampKey(item)) && artifactHashMatches(projectRoot, item.file, item.sha256)));
+    if (!sourceCurrent && (handoff.evidenceIds.length > 0 || handoff.evidenceFiles.length > 0 || (handoff.evidenceArtifacts?.length ?? 0) > 0)) {
       lines.push(`上轮引用的证据已失效或来源不可核对：${handoff.evidenceIds.join(", ")}。`);
       lines.push("本轮先重读这些位置并更新证据，暂不沿旧结论继续。");
       return lines.join("\n");
@@ -5815,10 +6007,14 @@ export function renderResearchBrief(
   lines.push(...memory);
   lines.push("");
   const audit = goalAuditReadiness(snapshot, opts.projectRoot);
+  if (audit.deferred.length > 0) lines.push(`**按目标延后（未审计）**：${audit.deferred.join("；")}。可用 sec_artifact_scope 记录成组依据。`);
   if (!audit.complete) {
     if (audit.blindSpots.length > 0) {
       lines.push(`**当前工具盲区**：${audit.blindSpots.slice(0, compact ? 2 : audit.blindSpots.length).join("；")}。这部分不能算已审计；其余可核查范围先继续。`);
       if (!compact) lines.push("只有项目没有任何可由当前规则独立核验路径的源码时，才能用缺少该能力的源码文件的 `sec_observe` 位置证据把 coverage 记为 `blocked`。若还有可核验源码，先核查并记录那部分；不能用盲区跳过它。待核查项目清零后，`inconclusive` 会保留未证实结果并让运行暂停等待人工核查。");
+    }
+    if (audit.blindSpots.some((gap) => gap.includes("源码候选点扫描未完成"))) {
+      lines.push("源码扫描遇到预算上限时，用 `sec_source_scan subPath=<目录>` 逐目录补扫；分片必须覆盖遗漏源码，旧源码变化后需重扫。候选点仍须逐个核查。");
     }
     if (Array.isArray(snapshot.loop?.goals)) {
       const states = goalStates(snapshot, snapshot.loop.goals, opts.projectRoot);
@@ -5835,6 +6031,20 @@ export function renderResearchBrief(
     lines.push(compact
       ? "用 sec_surface、sec_observe、sec_research 记录本轮新证据；候选链的缺失跳保留在 threads。"
       : "用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。静态公网前提核对源码路由，只有实际部署验证模式要求版本与部署证据。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
+    lines.push("");
+  }
+
+  if (snapshot.roundRecords.length < 2) {
+    lines.push("先用 `sec_target` 识别源码、编译交付物和工具；用 `sec_skill` 按问题选择并加载本机 skill；需要执行构建、反编译或测试时可用 `sec_exec` 留存 E-id 证据，也可使用 Pi 自带工具。发现交付物时不要只审其旁边的源码。");
+    lines.push("");
+  }
+  if (broadAuditObjective(objective)) {
+    lines.push("这个目标要求全面审计：用 `sec_scope` 查看模块和漏洞类别清单，逐项以已定位的 O/F/S/E 证据标记 assessed 或 excluded；命中一条 finding 不等于整个范围完成。");
+    lines.push("");
+  }
+  const failedRepeat = opts.projectRoot ? repeatedFailedExecution(opts.projectRoot) : undefined;
+  if (failedRepeat) {
+    lines.push(`**工具连续失败**：${failedRepeat} 已重复失败。先检查运行条件、参数或换工具；不要只重试同一命令。`);
     lines.push("");
   }
 
@@ -5868,7 +6078,7 @@ export function renderResearchBrief(
   // Not a workflow. Each is an option, and the state beside it is why choosing it is cheap or expensive now.
   lines.push("");
   if (compact) {
-    lines.push("工具：读源码；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
+    lines.push("工具：读源码；sec_target 识别目标；sec_skill 按问题加载方法；sec_source_scan 补扫超预算目录；sec_exec 运行并留存工具证据；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
   } else {
     lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
     lines.push("| 能力 | 现在用它值不值 |");
@@ -5876,6 +6086,10 @@ export function renderResearchBrief(
     lines.push(
       `| 读文件 / 搜索 / 跑命令 | 永远可用，不产生记录。**读完的结论要用工具写下来，否则下一轮它就没了。** |`,
     );
+    lines.push("| `sec_target` / `sec_exec` | 识别源码与交付物；在没有 finding 时也可运行工具并保留 E-id、输出与产物。 | ");
+    lines.push("| `sec_skill` | 按当前语言和问题推荐已安装的 skill，只读取当下需要的一份并记录版本。 | ");
+    lines.push("| `sec_source_scan` | 根目录扫描超预算时分目录继续，保留文件指纹；旧分片源码改变后需重扫。 | ");
+    lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置和逐跳证据后再记录 finding。 | ");
     lines.push(
       `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
     );
@@ -6674,13 +6888,16 @@ export function renderSecReport(
         }
       }
       lines.push("");
-      const audit = goalAuditReadiness(snapshot, projectRoot);
+      const audit = goalAuditReadiness(snapshot, projectRoot, opts.runDir);
       lines.push(lang === "zh"
         ? `**审计范围状态**：${audit.status === "reviewed" ? "已评估所登记的范围" : audit.status === "pending" ? "仍有未交代项目" : "当前工具无法完整核查"}`
         : `**Audit scope**: ${audit.status === "reviewed" ? "registered scope assessed" : audit.status === "pending" ? "open scope gaps" : "known tool blind spots"}`);
       if (audit.blindSpots.length > 0) lines.push(lang === "zh"
         ? `工具盲区：${audit.blindSpots.join("；")}`
         : `Tool blind spots: ${audit.blindSpots.join("; ")}`);
+      if (audit.deferred.length > 0) lines.push(lang === "zh"
+        ? `按目标延后、未计入完成判定：${audit.deferred.join("；")}`
+        : `Deferred for this objective, not counted as reviewed: ${audit.deferred.join("; ")}`);
       for (const gap of audit.pending) lines.push(`- ${scopeGapForLanguage(gap, lang)}`);
       if (projectRoot) {
         const source = goalSourceInventory(snapshot, projectRoot);
@@ -7119,11 +7336,13 @@ function renderSecFinding(
   // a label of its own.
   const meta: string[] = [];
   if (f.location) meta.push(`\`${f.location.file}:${f.location.line}\``);
+  if (f.artifactLocation) meta.push(`\`${f.artifactLocation.file}@${f.artifactLocation.address}\` (${f.artifactLocation.sha256.slice(0, 12)})${f.artifactLocation.symbol ? ` ${f.artifactLocation.symbol}` : ""}`);
   meta.push(
     `${t.authShort}${f.preAuth === true ? t.authPre : f.preAuth === false ? t.authPost : t.authUnassessed}`,
   );
   meta.push(t.roundShort(f.round));
   if (f.surfaceId) meta.push(t.surfaceShort(f.surfaceId));
+  if (f.executionIds?.length) meta.push(`${lang === "zh" ? "执行证据" : "Execution evidence"} ${f.executionIds.map((id) => `\`${id}\``).join(", ")}`);
   if (f.chainOf && f.chainOf.length > 0) {
     meta.push(t.chainOfLabel(f.chainOf.map((id) => `\`${id}\``).join(" + ")).replace(/\*\*/g, ""));
   }
@@ -7220,6 +7439,11 @@ function renderSecFinding(
       `${t.verifyCommand}  ${v.command}`,
       `${t.verifyExit}  ${v.timedOut ? t.verifyTimeout : (v.exitCode ?? "?")}`,
       `${t.verifyExpect}  ${v.expect}`,
+      ...(v.expectOutput ? [`${lang === "zh" ? "机器断言" : "Checked assertion"}  ${v.expectOutput}`] : []),
+      ...(v.workingDirectory ? [`${lang === "zh" ? "工作目录" : "Working directory"}  ${v.workingDirectory}`] : []),
+      ...(v.targetFingerprint ? [`${lang === "zh" ? "目标文件 SHA-256" : "Target file SHA-256"}  ${v.targetFingerprint}`] : []),
+      ...(v.outputTruncated ? [lang === "zh" ? "输出已截断" : "Output truncated"] : []),
+      ...(v.proofVersion !== 2 ? [lang === "zh" ? "旧版验证记录：缺少新版执行上下文" : "Legacy verification: execution context may be missing"] : []),
       ...(v.precondition ? [`${t.verifyPrecondition}  ${v.precondition}`] : []),
       "",
       t.verifyOutput,
@@ -7301,7 +7525,7 @@ export function renderSecFindings(snapshot: TreeSnapshot): string[] {
   }
   lines.push(`${snapshot.findings.length} finding(s):`, "");
   for (const f of [...snapshot.findings].sort(compareFinding)) {
-    const where = f.location ? `  ${f.location.file}:${f.location.line}` : "  (evidence only)";
+    const where = f.location ? `  ${f.location.file}:${f.location.line}` : f.artifactLocation ? `  ${f.artifactLocation.file}@${f.artifactLocation.address}` : "  (evidence only)";
     const auth = f.preAuth === true ? " [pre-auth]" : f.preAuth === false ? " [auth]" : " [auth NOT assessed]";
     const chain = f.chainOf && f.chainOf.length > 0 ? `  ⛓ ${f.chainOf.join("+")}` : "";
     lines.push(`  ${f.id} [${f.severity ?? "unrated"}] ${f.category}${auth}${where}${chain}`);

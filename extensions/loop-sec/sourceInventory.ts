@@ -24,6 +24,9 @@ export interface SourceCandidate {
 
 export interface SourceInventory {
   candidates: SourceCandidate[];
+  /** Exact files and hashes covered by this bounded pass, for resumable shards. */
+  fileFingerprints: { file: string; sha256: string }[];
+  fileLineCounts: { file: string; lines: number }[];
   scannedFiles: number;
   scannedLines: number;
   unsupportedFiles: number;
@@ -105,9 +108,9 @@ export function sourceFileFingerprint(projectRoot: string, file: string): string
 }
 
 /** Heuristics find review candidates; they do not establish reachability or a vulnerability. */
-export function sourceCandidateInventory(projectRoot: string, impacts: readonly string[], observed: readonly string[] = []): SourceInventory {
+export function sourceCandidateInventory(projectRoot: string, impacts: readonly string[], observed: readonly string[] = [], subPath?: string): SourceInventory {
   const settings = loadSettings(projectRoot).settings;
-  const walked = walkProject(projectRoot, undefined, settings);
+  const walked = walkProject(projectRoot, subPath, settings);
   const hasServerTree = walked.files.some((file) => path.relative(path.resolve(projectRoot), file).split(path.sep)[0] === "server");
   const targets = new Set(impacts.map((impact) => impact.toLowerCase()));
   const known = new Set(observed.map((impact) => impact.toLowerCase()));
@@ -126,6 +129,8 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
     return pattern ? [{ ...lead, pattern }] : [];
   });
   const candidates: SourceCandidate[] = [];
+  const fileFingerprints: SourceInventory["fileFingerprints"] = [];
+  const fileLineCounts: SourceInventory["fileLineCounts"] = [];
   let scannedFiles = 0;
   let scannedLines = 0;
   let truncated = walked.truncated;
@@ -161,13 +166,20 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
       continue;
     }
     let content: string;
-    try { content = fs.readFileSync(absolute, "utf8"); } catch { truncated = true; reason = `could not read ${relative}`; continue; }
+    let fileHash: string;
+    try {
+      const bytes = fs.readFileSync(absolute);
+      content = bytes.toString("utf8");
+      fileHash = createHash("sha256").update(bytes).digest("hex");
+    } catch { truncated = true; reason = `could not read ${relative}`; continue; }
     if (content.includes("\0")) continue;
+    fileFingerprints.push({ file: relative, sha256: fileHash });
     scannedFiles++;
     const tally = languageCounts.get(support.id) ?? { files: 0, checks: support.checks };
     tally.files++;
     languageCounts.set(support.id, tally);
     const rawLines = splitLines(content);
+    fileLineCounts.push({ file: relative, lines: rawLines.length });
     const codeLines = support.mask === "none" ? rawLines : codeOnly(rawLines, support.mask);
     for (const [index, line] of rawLines.entries()) {
       if (scannedLines >= settings.maxLinesScanned) {
@@ -212,11 +224,16 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
           relation: `${bridge.capability} → ${bridge.next}: ${bridge.requires}` });
       }
     }
-    if (truncated && reason.includes("line budget")) break;
+    if (truncated && reason.includes("line budget")) {
+      fileFingerprints.pop();
+      fileLineCounts.pop();
+      scannedFiles--;
+      break;
+    }
   }
   candidates.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) ||
     a.file.localeCompare(b.file) || a.line - b.line || (a.capability ?? "").localeCompare(b.capability ?? ""));
-  return { candidates, scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
+  return { candidates, fileFingerprints, fileLineCounts, scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
     unsupportedSourceFiles, unsupportedSourceSamples,
     languageCoverage: [...languageCounts].sort(([left], [right]) => left.localeCompare(right))
       .map(([language, tally]) => ({ language, files: tally.files, checks: tally.checks })),

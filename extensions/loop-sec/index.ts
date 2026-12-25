@@ -19,7 +19,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { HYPOTHESIS_CATEGORIES, clip, loopCommandName, type AuditLoopKind, type TreeSnapshot } from "./types.js";
 import { load } from "./store.js";
@@ -75,6 +75,9 @@ import { appendNote, operatorNotePath, renderOperatorSummary, writeOperatorMirro
 import { registerSecTools } from "./tools.js";
 import { loadSettings, saveSettings, settingsPath, DEFAULT_SETTINGS } from "./settings.js";
 import { noteSecToolCall } from "./activity.js";
+import { recordToolResult, suggestExistingPaths, toolResultsForRound } from "./toolTrace.js";
+import { recordUsage, usageTokensForRound } from "./usage.js";
+import { recordExternalBashResult } from "./execution.js";
 // Re-exported so the command surface (and anything that imported it from here) keeps working; the
 // implementation lives in `args.ts` because that module has no host dependency and is therefore
 // testable in an installed checkout.
@@ -108,7 +111,7 @@ function validRoundCount(value: string, minimum: number): boolean {
   };
 
   /** Refresh the TUI widget from the current state. Silent when there is no UI. */
-  const refreshWidget = (ctx: ExtensionCommandContext): void => {
+  const refreshWidget = (ctx: ExtensionContext): void => {
     try {
       if (!ctx.hasUI) return;
       const lines = renderWidget(loadAuditState(ctx.cwd));
@@ -150,6 +153,45 @@ function modelOf(ctx: { model?: unknown; thinkingLevel?: unknown }): { model?: s
 export default function loopsecExtension(pi: ExtensionAPI): void {
   registerSecTools(pi);
 
+  let roundTimer: ReturnType<typeof setTimeout> | undefined;
+  let timerClaim: string | undefined;
+  let interruptedBudget: { claim: string; reason: string } | undefined;
+  const roundToolCounts = new Map<string, number>();
+  const claimKey = (cwd: string, dir: string, round: number): string => `${cwd}\0${dir}\0${round}`;
+  const clearRoundTimer = (): void => {
+    if (roundTimer) clearTimeout(roundTimer);
+    roundTimer = undefined;
+    timerClaim = undefined;
+  };
+
+  pi.on("turn_start", (_event, ctx) => {
+    try {
+      const pending = readTurnClaim(ctx.cwd);
+      if (!pending) return;
+      const settings = loadSettings(ctx.cwd, pending.dir).settings;
+      if (settings.maxRoundMs <= 0) return;
+      const loaded = loadSecIn(ctx.cwd, pending.dir);
+      const round = pending.round ?? loaded?.snapshot.loop?.awaitingRound;
+      const record = [...(loaded?.snapshot.roundRecords ?? [])].reverse().find((item) => item.round === round);
+      if (!record) return;
+      const startedAtMs = Date.parse(record.at);
+      if (!Number.isFinite(startedAtMs)) return;
+      const claim = claimKey(ctx.cwd, pending.dir, record.round);
+      if (timerClaim === claim && roundTimer) return;
+      clearRoundTimer();
+      timerClaim = claim;
+      const remaining = Math.max(0, startedAtMs + settings.maxRoundMs - Date.now());
+      roundTimer = setTimeout(() => {
+        try {
+          const live = readTurnClaim(ctx.cwd);
+          if (!live || claimKey(ctx.cwd, live.dir, live.round ?? -1) !== claim) return;
+          interruptedBudget = { claim, reason: `Round ${record.round} exceeded maxRoundMs=${settings.maxRoundMs}; review its recorded evidence before resuming.` };
+          ctx.abort();
+        } catch { /* A timer must not crash Pi. */ }
+      }, remaining);
+    } catch { /* Time accounting must not prevent a turn. */ }
+  });
+
   pi.on("tool_call", (event, ctx) => {
     // A goal round can use every tool exposed by Pi. Count non-sec calls as activity too,
     // otherwise a round spent on bash, MCP or a decompiler looks silent and can be paused.
@@ -159,6 +201,79 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
     } catch {
       // Activity tracking must never prevent a Pi tool from running.
     }
+  });
+  pi.on("tool_result", (event, ctx) => {
+    // This log is best-effort and passive. A storage failure must not alter Pi's result.
+    try {
+      const pending = readTurnClaim(ctx.cwd);
+      if (pending) {
+        const round = pending.round ?? loadSecIn(ctx.cwd, pending.dir)?.snapshot.loop?.awaitingRound;
+        recordToolResult(ctx.cwd, {
+        toolName: event.toolName, toolCallId: event.toolCallId,
+        ...(round !== undefined && round !== null ? { round } : {}),
+        ...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+        input: event.input,
+        content: event.content.map((part) => part.type === "text" ? part.text : `[${part.type}]`),
+        isError: event.isError,
+        });
+        let bashEvidence: string | undefined;
+        let readHint: string | undefined;
+        if (event.toolName === "read" && event.isError && typeof event.input.path === "string" &&
+            event.content.some((part) => part.type === "text" && /ENOENT|no such file/i.test(part.text))) {
+          const suggestions = suggestExistingPaths(ctx.cwd, event.input.path);
+          if (suggestions.length > 0) readHint = `Existing project paths with a similar name: ${suggestions.join(", ")}. Check the path before retrying.`;
+        }
+        if (event.toolName === "bash" && typeof event.input.command === "string") {
+          const structured = event.structuredContent && typeof event.structuredContent === "object" &&
+            !Array.isArray(event.structuredContent) ? event.structuredContent as Record<string, unknown> : undefined;
+          const output = typeof structured?.output === "string" ? structured.output :
+            event.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+          const recorded = recordExternalBashResult(ctx.cwd, { toolCallId: event.toolCallId,
+            command: event.input.command, ...(round !== undefined && round !== null ? { round } : {}),
+            output, exitCode: typeof structured?.exit_code === "number" ? structured.exit_code : null,
+            truncated: structured?.truncated === true,
+            ...(typeof structured?.full_output_path === "string" ? { fullOutputPath: structured.full_output_path } : {}),
+            isError: event.isError });
+          if (recorded.ok) bashEvidence = recorded.value.id;
+        }
+        if (round !== undefined && round !== null) {
+          const key = claimKey(ctx.cwd, pending.dir, round);
+          const previous = roundToolCounts.get(key);
+          const count = previous === undefined ? toolResultsForRound(ctx.cwd, round) : previous + 1;
+          roundToolCounts.set(key, count);
+          const limit = loadSettings(ctx.cwd, pending.dir).settings.maxRoundToolCalls;
+          if (limit > 0 && count >= limit && interruptedBudget?.claim !== key) {
+            interruptedBudget = { claim: key, reason: `Round ${round} reached maxRoundToolCalls=${limit}; review its recorded evidence before resuming.` };
+            ctx.abort();
+          }
+        }
+        if (bashEvidence || readHint) return { content: [...event.content,
+          ...(bashEvidence ? [{ type: "text" as const, text: `Audit execution evidence: ${bashEvidence} (use executionIds=["${bashEvidence}"] when relevant).` }] : []),
+          ...(readHint ? [{ type: "text" as const, text: readHint }] : [])],
+          ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}) };
+      }
+    } catch { /* observation only */ }
+  });
+  pi.on("turn_end", (event, ctx) => {
+    try {
+      const pending = readTurnClaim(ctx.cwd);
+      if (!pending || event.message.role !== "assistant") return;
+      const round = pending.round ?? loadSecIn(ctx.cwd, pending.dir)?.snapshot.loop?.awaitingRound;
+      recordUsage(ctx.cwd, { messageEntryId: event.messageEntryId,
+        ...(round !== undefined && round !== null ? { round } : {}),
+        model: `${event.message.provider}/${event.message.model}`,
+        tokens: event.message.usage.totalTokens,
+        costUsd: event.message.usage.cost.total,
+        billed: event.message.usage.cost.totalFromProvider === true });
+      if (round !== undefined && round !== null) {
+        const limit = loadSettings(ctx.cwd, pending.dir).settings.maxRoundTokens;
+        const key = claimKey(ctx.cwd, pending.dir, round);
+        if (limit > 0 && usageTokensForRound(ctx.cwd, round) >= limit && interruptedBudget?.claim !== key) {
+          interruptedBudget = { claim: key, reason: `Round ${round} reached maxRoundTokens=${limit}; review its recorded evidence before resuming.` };
+          ctx.abort();
+        }
+      }
+    } catch { /* Usage attribution must never interfere with a model turn. */ }
   });
 
   // The ONLY audit command. Contract flags died with /goal; focus survives as a
@@ -1282,6 +1397,31 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
 
   pi.on("agent_settled", async (_event, ctx) => {
     if (ticking) return;
+    const expired = interruptedBudget;
+    interruptedBudget = undefined;
+    clearRoundTimer();
+    const settling = readTurnClaim(ctx.cwd);
+    if (settling?.round !== undefined) roundToolCounts.delete(claimKey(ctx.cwd, settling.dir, settling.round));
+    if (expired) {
+      const pending = readTurnClaim(ctx.cwd);
+      if (pending && claimKey(ctx.cwd, pending.dir, pending.round ?? -1) === expired.claim) {
+        const snapshot = loadSecIn(ctx.cwd, pending.dir)?.snapshot;
+        if (snapshot?.loop) {
+          const paused = pauseLoop(ctx.cwd, snapshot, expired.reason,
+            nowIso(), "sec", pending.dir);
+          if (paused.ok) {
+            const after = loadSecIn(ctx.cwd, pending.dir)?.snapshot;
+            if (after?.loop) writeSecReport(ctx.cwd, after, after.loop, { runDir: pending.dir });
+            roundToolCounts.delete(expired.claim);
+            ctx.ui.notify(`Audit paused: ${expired.reason}`, "warning");
+            refreshWidget(ctx);
+            return;
+          }
+          ctx.ui.notify(`Could not pause the expired round: ${paused.errors.join("; ")}`, "error");
+          return;
+        }
+      }
+    }
     // SEVERAL RUNS, ONE CONVERSATION. A settle no longer means "advance the loop"; it means "settle
     // whatever round was in flight, then give the next one to the run that most deserves it". Reading a
     // single snapshot here was the shape of the one-run design and would have pinned every settle to

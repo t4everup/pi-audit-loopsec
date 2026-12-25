@@ -1081,6 +1081,16 @@ function normalizeLocation(value: unknown): Evidence["location"] {
   return { file: l.file, line };
 }
 
+function normalizeArtifactLocation(value: unknown): SecFinding["artifactLocation"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.file !== "string" || !item.file || typeof item.sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(item.sha256) || typeof item.address !== "string" ||
+      !/^0x[0-9a-f]+$/i.test(item.address)) return undefined;
+  return { file: item.file, sha256: item.sha256, address: item.address,
+    ...(typeof item.symbol === "string" && item.symbol ? { symbol: item.symbol } : {}) };
+}
+
 /**
  * Rebuild a `/loopSEC` finding from stored JSON.
  *
@@ -1105,6 +1115,7 @@ function normalizeFinding(value: unknown): SecFinding | null {
   if (typeof o.id !== "string" || !o.id) return null;
   if (typeof o.title !== "string" || !o.title.trim()) return null;
   const location = normalizeLocation(o.location);
+  const artifactLocation = normalizeArtifactLocation(o.artifactLocation);
   const evidence = typeof o.evidence === "string" && o.evidence.trim() ? o.evidence : undefined;
   const chainOf = Array.isArray(o.chainOf)
     ? o.chainOf.filter((x): x is string => typeof x === "string" && !!x)
@@ -1117,7 +1128,7 @@ function normalizeFinding(value: unknown): SecFinding | null {
   // chain and the read side silently dropped it — `recordFinding` returned ok and the
   // finding was not in the snapshot, which is the same shape as the allowlist bug that
   // has eaten four fields in this file.
-  if (!location && !evidence && chainOf.length < 2) return null;
+  if (!location && !artifactLocation && !evidence && chainOf.length < 2) return null;
   const severity =
     typeof o.severity === "string" && (SEVERITIES as readonly string[]).includes(o.severity)
       ? (o.severity as Severity)
@@ -1134,7 +1145,9 @@ function normalizeFinding(value: unknown): SecFinding | null {
     ...(typeof o.publicReach === "boolean" ? { publicReach: o.publicReach } : {}),
     ...(o.authPath === "direct" || o.authPath === "bypass" ? { authPath: o.authPath } : {}),
     ...(location ? { location } : {}),
+    ...(artifactLocation ? { artifactLocation } : {}),
     ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
+    ...(Array.isArray(o.executionIds) ? { executionIds: o.executionIds.filter((id): id is string => typeof id === "string" && /^E-\d+$/.test(id)) } : {}),
     ...(evidence ? { evidence } : {}),
     ...(typeof o.reasoning === "string" && o.reasoning ? { reasoning: o.reasoning } : {}),
     ...(typeof o.poc === "string" && o.poc ? { poc: o.poc } : {}),
@@ -1196,6 +1209,7 @@ function normalizeVerification(value: unknown): SecVerification | undefined {
   const expect = typeof o.expect === "string" ? o.expect : "";
   const expectExit = o.expectExit === "nonzero" ? "nonzero" : "zero";
   const expectOutput = typeof o.expectOutput === "string" && o.expectOutput ? o.expectOutput : null;
+  const outputTruncated = o.outputTruncated === true;
   const precondition = typeof o.precondition === "string" && o.precondition ? o.precondition : undefined;
   // RECOMPUTED, not read. The verdict is a function of the run, so a log claiming "reproduced" beside an
   // exit code and an output that contradict it is not trusted — the rule `confirmed` has always had.
@@ -1207,13 +1221,22 @@ function normalizeVerification(value: unknown): SecVerification | undefined {
     expectExit,
     ...(expectOutput !== null ? { expectOutput } : {}),
     output,
+    outputTruncated,
+    ...(o.proofEligible === false ? { proofEligible: false } : {}),
     ...(o.preconditionHeld === false ? { preconditionHeld: false } : {}),
   });
   return {
     at: typeof o.at === "string" ? o.at : "",
     command: o.command,
+    ...(typeof o.executionId === "string" && /^E-\d+$/.test(o.executionId) ? { executionId: o.executionId } : {}),
+    ...(typeof o.workingDirectory === "string" ? { workingDirectory: o.workingDirectory } : {}),
+    ...(typeof o.targetFingerprint === "string" ? { targetFingerprint: o.targetFingerprint } : {}),
+    ...(o.proofVersion === 2 ? { proofVersion: 2 as const } : {}),
+    ...(typeof o.proofEligible === "boolean" ? { proofEligible: o.proofEligible } : {}),
     output,
+    outputTruncated,
     exitCode,
+    commandSucceeded: exitCode === 0 && !timedOut,
     timedOut,
     expect,
     expectExit,
@@ -1337,6 +1360,7 @@ function normalizeObservation(value: unknown): SecObservation | null {
     ...(files.length > 0 ? { files } : {}),
     ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(typeof o.how === "string" && o.how ? { how: o.how } : {}),
+    ...(Array.isArray(o.executionIds) ? { executionIds: o.executionIds.filter((id): id is string => typeof id === "string" && /^E-\d+$/.test(id)) } : {}),
     ...(typeof o.surfaceId === "string" && o.surfaceId ? { surfaceId: o.surfaceId } : {}),
     ...(typeof o.findingId === "string" && o.findingId ? { findingId: o.findingId } : {}),
     ...(location && (o.candidateKind === "entry" || o.candidateKind === "sink" || o.candidateKind === "bridge") &&
@@ -1409,8 +1433,15 @@ function normalizeResearch(value: unknown): SecResearch | null {
       return str(stamp.file) && str(stamp.fingerprint)
         ? [{ file: str(stamp.file)!, fingerprint: str(stamp.fingerprint)! }] : [];
     });
+    const artifactFingerprints = (Array.isArray(item.artifactFingerprints) ? item.artifactFingerprints : []).flatMap((value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const stamp = value as Record<string, unknown>;
+      return str(stamp.file) && typeof stamp.sha256 === "string" && /^[a-f0-9]{64}$/.test(stamp.sha256)
+        ? [{ file: str(stamp.file)!, sha256: stamp.sha256 }] : [];
+    });
     return [{ axis: item.axis as "entry", status: item.status as "open", note: str(item.note) ?? "", evidenceIds: lines(item.evidenceIds, 20),
-      ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}) }];
+      ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
+      ...(artifactFingerprints.length > 0 ? { artifactFingerprints } : {}) }];
   });
   const threads = (Array.isArray(o.threads) ? o.threads : []).flatMap((value): NonNullable<SecResearch["threads"]> => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return [];
@@ -1436,6 +1467,12 @@ function normalizeResearch(value: unknown): SecResearch | null {
           const item = value as Record<string, unknown>;
           return str(item.file) && str(item.fingerprint)
             ? [{ file: str(item.file)!, fingerprint: str(item.fingerprint)! }] : [];
+        }).slice(0, 8),
+        evidenceArtifacts: (Array.isArray(rawHandoff.evidenceArtifacts) ? rawHandoff.evidenceArtifacts : []).flatMap((value) => {
+          if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+          const item = value as Record<string, unknown>;
+          return str(item.file) && typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256)
+            ? [{ file: str(item.file)!, sha256: item.sha256 }] : [];
         }).slice(0, 8),
         missing: lines(rawHandoff.missing, 8), nextTask: str(rawHandoff.nextTask)!, round: rawHandoff.round }
     : undefined;
@@ -1593,9 +1630,12 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
   if (o.authPath === "direct" || o.authPath === "bypass") patch.authPath = o.authPath;
   const location = normalizeLocation(o.location);
   if (location) patch.location = location;
+  const artifactLocation = normalizeArtifactLocation(o.artifactLocation);
+  if (artifactLocation) patch.artifactLocation = artifactLocation;
   if (typeof o.evidence === "string" && o.evidence.trim()) patch.evidence = o.evidence;
   if (typeof o.reasoning === "string" && o.reasoning) patch.reasoning = o.reasoning;
   if (typeof o.poc === "string" && o.poc) patch.poc = o.poc;
+  if (Array.isArray(o.executionIds)) patch.executionIds = o.executionIds.filter((id): id is string => typeof id === "string" && /^E-\d+$/.test(id));
   if (Array.isArray(o.path)) {
     const path = normalizeStepList(o.path);
     if (path.length > 0) patch.path = path;
@@ -1649,9 +1689,11 @@ function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFind
     ...(patch.publicReach !== undefined ? { publicReach: patch.publicReach } : {}),
     ...(patch.authPath !== undefined ? { authPath: patch.authPath } : {}),
     ...(patch.location !== undefined ? { location: patch.location } : {}),
+    ...(patch.artifactLocation !== undefined ? { artifactLocation: patch.artifactLocation } : {}),
     ...(patch.evidence !== undefined ? { evidence: patch.evidence } : {}),
     ...(patch.reasoning !== undefined ? { reasoning: patch.reasoning } : {}),
     ...(patch.poc !== undefined ? { poc: patch.poc } : {}),
+    ...(patch.executionIds !== undefined ? { executionIds: patch.executionIds } : {}),
     ...(patch.impact !== undefined ? { impact: patch.impact } : {}),
     // An EMPTY assumptions array CLEARS them, which is the whole point: `normalizeFinding` drops an empty
     // list on the way back in, so the finding ends up with no assumptions and the state math sees that.

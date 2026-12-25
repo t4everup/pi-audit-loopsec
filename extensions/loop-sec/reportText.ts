@@ -381,7 +381,7 @@ const SEC_ZH: SecStrings = {
   verifyHeading: "**验证**",
   verifyRedacted: "_输出里识别到口令 / token / JWT 的形态，已替换为 \`***\` —— **尽力而为**，原值未保存，也不保证全部识别。_",
   verifyPrecondition: "前提",
-  verifyReproduced: "**已复现** —— 跑过命令，结果**符合**跑之前声明的预期",
+  verifyReproduced: "**已复现** —— 命令结果命中了跑前声明的可检查断言",
   verifyDisconfirmed: "**已证伪** —— 跑完了，结果**不符合**跑之前声明的预期：要么发现是错的，要么预期是错的",
   verifyInconclusive: (cause) =>
     cause === "precondition"
@@ -390,6 +390,12 @@ const SEC_ZH: SecStrings = {
         ? "**无法判定** —— 命令**在时间预算内没有跑完**，被杀了。没有跑完不等于不成立。"
         : cause === "signal"
           ? "**无法判定** —— 命令被信号终止，没有退出码。没有跑完不等于不成立。"
+          : cause === "assertion"
+            ? "**无法判定** —— 未声明可检查的效果断言；命令退出成功不等于漏洞复现。"
+            : cause === "truncated"
+              ? "**无法判定** —— 输出已截断，未看到断言不能证明效果不存在。"
+              : cause === "provenance"
+                ? "**无法判定** —— 自由命令结果缺少当前目标文件指纹或可核对的程序身份，不能作为漏洞复现证明。"
           : "**无法判定** —— 这次运行无法判定。",
   contractTitle: "## 验收标准（本次运行按这个算结果）",
   contractNote:
@@ -592,7 +598,7 @@ const SEC_EN: SecStrings = {
   verifyHeading: "**Verification**",
   verifyRedacted: "_Credentials (password / token / JWT shapes) were replaced with \`***\` — **best-effort**, the original was not kept, and it is not guaranteed to catch everything._",
   verifyPrecondition: "Precondition",
-  verifyReproduced: "**Reproduced** — ran, and the result matched the expectation stated before the run",
+  verifyReproduced: "**Reproduced** — the run matched a checkable assertion declared before execution",
   verifyDisconfirmed: "**Disconfirmed** — it ran, and the result contradicted the stated expectation: either the finding is wrong or the expectation was",
   verifyInconclusive: (cause) =>
     cause === "precondition"
@@ -601,6 +607,12 @@ const SEC_EN: SecStrings = {
         ? "**Inconclusive** — the command **did not finish inside the time budget** and was killed. Not finishing is not the same as not holding."
         : cause === "signal"
           ? "**Inconclusive** — the command was terminated by a signal and produced no exit code. Not finishing is not the same as not holding."
+          : cause === "assertion"
+            ? "**Inconclusive** — no checkable effect assertion was declared; command success does not reproduce a vulnerability."
+            : cause === "truncated"
+              ? "**Inconclusive** — output was truncated, so the missing assertion cannot refute the effect."
+              : cause === "provenance"
+                ? "**Inconclusive** — the free-form command result lacks a current target fingerprint or a checkable program identity."
           : "**Inconclusive** — this run could not settle it.",
   contractTitle: "## Acceptance bar (what counted as a result)",
   contractNote:
