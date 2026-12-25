@@ -78,6 +78,8 @@ import { noteSecToolCall } from "./activity.js";
 import { recordToolResult, suggestExistingPaths, toolResultsForRound } from "./toolTrace.js";
 import { recordUsage, usageTokensForRound } from "./usage.js";
 import { recordExternalBashResult } from "./execution.js";
+import { SubagentBridge } from "./subagentBridge.js";
+import { boardSummary, tasksWaiting } from "./board.js";
 // Re-exported so the command surface (and anything that imported it from here) keeps working; the
 // implementation lives in `args.ts` because that module has no host dependency and is therefore
 // testable in an installed checkout.
@@ -151,7 +153,11 @@ function modelOf(ctx: { model?: unknown; thinkingLevel?: unknown }): { model?: s
 }
 
 export default function loopsecExtension(pi: ExtensionAPI): void {
-  registerSecTools(pi);
+  // Minimal host mocks used by existing round tests omit the optional event bus seam.
+  const events = (pi as ExtensionAPI & { events?: ExtensionAPI["events"] }).events ??
+    { on: () => () => {}, emit: () => {} };
+  const subagents = new SubagentBridge(events);
+  registerSecTools(pi, subagents);
 
   let roundTimer: ReturnType<typeof setTimeout> | undefined;
   let timerClaim: string | undefined;
@@ -651,7 +657,15 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
                   ];
                 })()
               : [];
-            notify([...title, ...renderLoopStatus(snapshot), ...scope, "", ...renderSecFindings(snapshot)].join("\n"), "info");
+            const taskLines = goalMode && goalDir !== undefined ? (() => {
+              const board = boardSummary(cwd, goalDir);
+              if (!board.ok) return [];
+              const tasks = board.value.tasks as Array<{ taskId: string; role: string; state: string; actualModel?: string }>;
+              const reviews = (board.value.proposals as Array<{ review?: { decision?: string } }>) ?? [];
+              return [`Subagents: ${tasks.length} task(s), ${tasksWaiting(snapshot).length} waiting; ${reviews.filter((item) => item.review?.decision === "accepted").length} proposal(s) accepted`,
+                ...tasks.slice(-8).map((task) => `  ${task.taskId} ${task.role} ${task.state}${task.actualModel ? ` model=${task.actualModel}` : ""}`)];
+            })() : [];
+            notify([...title, ...renderLoopStatus(snapshot), ...scope, ...taskLines, "", ...renderSecFindings(snapshot)].join("\n"), "info");
             return;
           }
 
@@ -722,6 +736,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               return;
             }
             notify(result.message, "info");
+            if (goalMode && ctx.sessionManager?.getSessionId) await subagents.reconcileAll(cwd, ctx.sessionManager.getSessionId());
             runRound();
             return;
           }
@@ -736,6 +751,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               result.ok ? "info" : "warning",
             );
             if (result.ok && result.loop && goalDir !== undefined) {
+              if (goalMode && ctx.sessionManager?.getSessionId) await subagents.stopRunTasks(cwd, ctx.sessionManager.getSessionId(), goalDir);
               const stopped = { ...stopSnapshot, loop: result.loop };
               const report = writeSecReport(cwd, stopped, result.loop, {
                 runDir: goalDir,
@@ -1400,6 +1416,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
     const expired = interruptedBudget;
     interruptedBudget = undefined;
     clearRoundTimer();
+    if (ctx.sessionManager?.getSessionId) {
+      try { await subagents.reconcileAll(ctx.cwd, ctx.sessionManager.getSessionId()); }
+      catch (error) { ctx.ui.notify(`Subagent status reconciliation failed: ${String(error)}`, "warning"); }
+    }
     const settling = readTurnClaim(ctx.cwd);
     if (settling?.round !== undefined) roundToolCounts.delete(claimKey(ctx.cwd, settling.dir, settling.round));
     if (expired) {

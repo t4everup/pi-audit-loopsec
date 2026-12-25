@@ -16,7 +16,7 @@ const BENCHMARK_TOOLS = [
   "sec_recon", "sec_finding", "sec_surface", "sec_clear", "sec_dig", "sec_reopen",
   "sec_update", "sec_verify", "sec_observe", "sec_recall", "sec_show",
   "sec_escalate", "sec_research", "sec_goal", "sec_constraint",
-  "sec_exec", "sec_target", "sec_skill", "sec_source_scan", "sec_scope", "sec_artifact_scope", "sec_binary_verify",
+  "sec_exec", "sec_target", "sec_skill", "sec_source_scan", "sec_scope", "sec_artifact_scope", "sec_binary_verify", "sec_delegate", "sec_tasks",
 ];
 
 const root = process.argv[2] ? path.resolve(process.argv[2]) : "";

@@ -33,6 +33,9 @@ import { recordSourceScan } from "./sourceScan.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
+import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, AUDIT_ROLES } from "./board.js";
+import { listRuns, loadSecIn, readActiveRun, readTurnClaim } from "./store.js";
+import type { SubagentBridge } from "./subagentBridge.js";
 
 // The activity counter lives in activity.ts, which imports nothing: a test that needs it must not
 // pull in the host SDK through this file. Third time this bit, so the seam is now structural.
@@ -66,7 +69,94 @@ function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["
 
 
 
-export function registerSecTools(pi: ExtensionAPI): void {
+export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): void {
+  pi.registerTool(defineTool({
+    name: "sec_delegate",
+    label: "Delegate one goalsec evidence question to a configured subagent",
+    description: "Create a run-bound task for one of the five configured Pi subagents. The main session remains the auditor; child output is an unaccepted proposal. This tool never overrides the role's model or blocks native Pi tools.",
+    promptSnippet: "sec_delegate — ask one bounded evidence question of source-flow, reverse, chain, skeptic or exp-builder",
+    parameters: Type.Object({
+      role: Type.Union(AUDIT_ROLES.map((role) => Type.Literal(role))),
+      goalId: Type.String(), threadId: Type.Optional(Type.String()), question: Type.String(),
+      evidenceIds: Type.Optional(Type.Array(Type.String())), targetFiles: Type.Array(Type.String()),
+      constraints: Type.Optional(Type.Array(Type.String())), testTarget: Type.Optional(Type.String()),
+      outputDir: Type.Optional(Type.String()), worktree: Type.Optional(Type.Boolean()),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      if (!subagents) return text("pi-subagents bridge was not registered in this Pi session");
+      const claim = readTurnClaim(ctx.cwd);
+      if (!claim) return text("sec_delegate needs an active /goalsec research turn");
+      const created = createAuditTask(ctx.cwd, claim.dir, ctx.sessionManager.getSessionId(),
+        { role: params.role, goalId: params.goalId, threadId: params.threadId,
+          question: params.question, evidenceIds: params.evidenceIds ?? [], targetFiles: params.targetFiles,
+          constraints: params.constraints ?? [], testTarget: params.testTarget, outputDir: params.outputDir,
+          worktree: params.worktree });
+      if (!created.ok) return text(created.error);
+      const task = await subagents.spawn(ctx.cwd, ctx.sessionManager.getSessionId(), created.value);
+      return text(`${task.taskId} · ${task.role} · ${task.state}${task.subagentRunId ? ` · run ${task.subagentRunId}` : ""}\n${task.note ?? ""}\nUse sec_tasks to inspect the child proposal; only the main run can adopt formal evidence.`,
+        { taskId: task.taskId, state: task.state, subagentRunId: task.subagentRunId });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_tasks",
+    label: "Inspect and review goalsec subagent tasks",
+    description: "List or inspect run-bound tasks and unaccepted proposals; reconcile status or record a main-session accept/reject/reopen linked to formal evidence.",
+    promptSnippet: "sec_tasks — read child proposals and explicitly accept or reject them after checking original evidence",
+    parameters: Type.Object({
+      action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("show"), Type.Literal("reconcile"), Type.Literal("repair"),
+        Type.Literal("accept"), Type.Literal("reject"), Type.Literal("reopen")])),
+      runDir: Type.Optional(Type.String()), taskId: Type.Optional(Type.String()),
+      subagentRunId: Type.Optional(Type.String({ description: "Resolve the goalsec run from a pi-subagents completion run ID." })),
+      proposalId: Type.Optional(Type.String()),
+      formalEvidenceIds: Type.Optional(Type.Array(Type.String())), reason: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const matches = !params.runDir && (params.subagentRunId || params.taskId)
+        ? listRuns(ctx.cwd).filter((run) => (loadSecIn(ctx.cwd, run.dir)?.snapshot.auditTasks ?? [])
+          .some((task) => params.subagentRunId ? task.subagentRunId === params.subagentRunId : task.taskId === params.taskId)) : [];
+      if (matches.length > 1) return text("task or subagent run ID is ambiguous across goalsec runs; provide runDir");
+      if (!params.runDir && (params.subagentRunId || params.taskId) && matches.length === 0) {
+        return text("task or subagent run ID is not linked to a goalsec run yet; reconcile its request alias or provide a known runDir");
+      }
+      const runDir = params.runDir ?? matches[0]?.dir ?? readActiveRun(ctx.cwd)?.dir;
+      if (!runDir) return text("Select a /goalsec run or provide runDir");
+      const action = params.action ?? "list";
+      if (action === "reconcile") {
+        if (!subagents) return text("pi-subagents bridge unavailable");
+        await subagents.reconcileAll(ctx.cwd, ctx.sessionManager.getSessionId());
+      }
+      if (action === "repair") {
+        if (!params.taskId) return text("taskId is required to repair one completed task's torn outbox tail");
+        const task = taskFor(ctx.cwd, runDir, params.taskId);
+        if (!task) return text("task is not in this run");
+        const repaired = repairTaskOutbox(ctx.cwd, runDir, params.taskId);
+        return text(repaired.ok ? `Outbox repaired; dropped ${repaired.value} incomplete byte(s)` : repaired.error);
+      }
+      if (["accept", "reject", "reopen"].includes(action)) {
+        if (!params.taskId || !params.proposalId) return text("taskId and proposalId are required for review");
+        const task = taskFor(ctx.cwd, runDir, params.taskId);
+        if (!task) return text("task is not in this run");
+        if (!readTaskProposals(ctx.cwd, runDir, task.taskId).proposals.some((item) => item.proposalId === params.proposalId)) {
+          return text("proposalId is not in the specified task");
+        }
+        if (task.ownerSessionId !== ctx.sessionManager.getSessionId() && ["queued", "launch_unknown", "running"].includes(task.state)) {
+          return text(`task is still owned by Pi session ${task.ownerSessionId}; inspect its exact subagent run before reviewing`);
+        }
+        const reviewed = reviewProposal(ctx.cwd, runDir, params.proposalId,
+          action === "accept" ? "accepted" : action === "reject" ? "rejected" : "reopened",
+          params.formalEvidenceIds ?? [], params.reason ?? "");
+        return text(reviewed.ok ? `${reviewed.value.proposalId} ${reviewed.value.decision}; formal evidence: ${reviewed.value.formalEvidenceIds.join(", ") || "none"}` : reviewed.error);
+      }
+      const board = boardSummary(ctx.cwd, runDir, params.taskId, params.proposalId);
+      if (!board.ok) return text(board.error);
+      if (action === "show") return text(JSON.stringify(board.value, null, 2));
+      const tasks = (board.value.tasks ?? []) as Array<{ taskId: string; role: string; state: string; subagentRunId?: string; actualModel?: string; ownerSessionId: string; note?: string }>;
+      const sessionId = ctx.sessionManager?.getSessionId?.();
+      return text(tasks.map((task) => `${task.taskId} ${task.role} ${task.state}${task.subagentRunId ? ` run=${task.subagentRunId}` : ""}${task.actualModel ? ` model=${task.actualModel}` : ""} proposals=${readTaskProposals(ctx.cwd, runDir, task.taskId).proposals.length}${task.ownerSessionId !== sessionId ? ` · original session ${task.ownerSessionId}; inspect exact subagent run, do not relaunch automatically` : ""}${task.note ? ` — ${task.note}` : ""}`).join("\n") || "No delegated tasks in this run");
+    },
+  }));
   pi.registerTool(defineTool({
     name: "sec_binary_verify",
     label: "Independently verify direct binary call and argument hops",
@@ -1553,6 +1643,7 @@ pi.registerTool(
 
 /** The tool names a /loopsec brief may name, for the brief builders in loop.ts. */
 export const SEC_TOOL_NAMES = [
+  "sec_delegate", "sec_tasks",
   "sec_binary_verify",
   "sec_artifact_scope",
   "sec_scope",

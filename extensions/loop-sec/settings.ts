@@ -60,6 +60,11 @@ export interface HypothesisSettings {
   maxArtifactBytes: number;
   /** Optional model cost budget in US cents. 0 leaves cost uncapped. */
   maxCostCents: number;
+  /** Enables the audited sec_delegate bridge only; native Pi tools remain available. */
+  subagentMode: "off" | "on";
+  maxActiveSubagents: number;
+  maxSubagentTasksPerRun: number;
+  subagentTimeoutMs: number;
   /** Hard cap on captured output per probe (characters, after truncation). */
   maxOutputChars: number;
   /** Maximum redacted output retained from one sec_exec command. */
@@ -228,6 +233,10 @@ export const DEFAULT_SETTINGS: HypothesisSettings = {
   maxRoundToolCalls: 0,
   maxArtifactBytes: 0,
   maxCostCents: 0,
+  subagentMode: "off",
+  maxActiveSubagents: 3,
+  maxSubagentTasksPerRun: 24,
+  subagentTimeoutMs: 1_800_000,
   maxOutputChars: 20_000,
   maxExecutionOutputBytes: 20_000_000,
   maxGrepMatches: 50,
@@ -580,6 +589,7 @@ function applySettingsObject(o: Record<string, unknown>, settings: HypothesisSet
     }
   };
   str("reportLanguage", isReportLanguage);
+  str("subagentMode", (v) => v === "off" || v === "on");
   // A language tag is a token, not free text: letters, digits, `+`, `-`, `#` and `.`
   // cover every tag a viewer understands (c, cpp, objective-c, c#, f#, sh).
   str("fenceLanguage", (v) => typeof v === "string" && /^[A-Za-z0-9+#.-]*$/.test(v));
@@ -590,6 +600,9 @@ function applySettingsObject(o: Record<string, unknown>, settings: HypothesisSet
   num("maxRoundToolCalls", 0, 100_000);
   num("maxArtifactBytes", 0, 1_000_000_000_000);
   num("maxCostCents", 0, 1_000_000);
+  num("maxActiveSubagents", 1, 16);
+  num("maxSubagentTasksPerRun", 1, 500);
+  num("subagentTimeoutMs", 10_000, 86_400_000);
   num("maxOutputChars", 200, 500_000);
   num("maxExecutionOutputBytes", 1_024, 1_000_000_000);
   num("maxGrepMatches", 1, 5_000);
@@ -647,6 +660,8 @@ export function saveSettings(
       // the default on every read, which looks like the setting is being ignored.
       if (key === "reportLanguage" && !isReportLanguage(value)) {
         errors.push(`reportLanguage must be one of: ${REPORT_LANGUAGES.join(", ")}`);
+      } else if (key === "subagentMode" && value !== "off" && value !== "on") {
+        errors.push("subagentMode must be off or on");
       } else {
         validated[key] = value as never;
       }

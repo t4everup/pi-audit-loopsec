@@ -58,6 +58,8 @@ import * as path from "node:path";
 import {
   type AttackVector,
   type AuditLoopState,
+  type AuditTask,
+  type AuditProposalReview,
   type CombinationKind,
   type CompletionContract,
   type ConsolidationRecord,
@@ -635,6 +637,8 @@ export interface SnapshotPayload {
   surfaces?: SecSurface[];
   /** The `/loopSEC` recon note, or null. */
   secNote?: string | null;
+  auditTasks?: AuditTask[];
+  proposalReviews?: AuditProposalReview[];
 }
 
 export type TreeEvent =
@@ -691,6 +695,9 @@ export type TreeEvent =
   /** One item on the `/loopSEC` attack surface. Append-only, never windowed. */
   | { type: "surface_recorded"; at: string; surface: SecSurface }
   | { type: "surface_updated"; at: string; id: string; patch: SecSurfacePatch }
+  | { type: "audit_task_recorded"; at: string; task: AuditTask }
+  | { type: "audit_task_updated"; at: string; task: AuditTask }
+  | { type: "audit_proposal_reviewed"; at: string; review: AuditProposalReview }
   | { type: "segment_recorded"; at: string; record: SegmentRecord }
   | { type: "snapshot"; at: string; snapshot: SnapshotPayload };
 
@@ -806,6 +813,35 @@ export function parseEvents(text: string): {
 /** Narrow an arbitrary parsed object to a known event, or null. Unknown
  * event types are counted rather than silently dropped, so a newer writer
  * cannot be mistaken for corruption. */
+function normalizeAuditTask(value: unknown): AuditTask | null {
+  if (!value || typeof value !== "object") return null;
+  const task = value as Partial<AuditTask>;
+  const roles = ["source-flow", "reverse", "chain", "skeptic", "exp-builder"];
+  const states = ["queued", "launch_unknown", "running", "completed", "failed", "blocked", "stale", "stopped"];
+  if (task.version !== 1 || !/^D-\d+$/.test(task.taskId ?? "") || typeof task.runDir !== "string" ||
+      !/^G-\d+$/.test(task.goalId ?? "") || !roles.includes(task.role ?? "") ||
+      typeof task.question !== "string" || typeof task.requestId !== "string" ||
+      typeof task.ownerSessionId !== "string" || !states.includes(task.state ?? "") ||
+      !Number.isSafeInteger(task.createdRound) || typeof task.createdAt !== "string" ||
+      typeof task.updatedAt !== "string" || !Array.isArray(task.evidenceIds) ||
+      task.evidenceIds.some((id) => typeof id !== "string") || !Array.isArray(task.constraints) ||
+      task.constraints.some((item) => typeof item !== "string") || !task.targetRef ||
+      typeof task.targetRef.projectRoot !== "string" || !Array.isArray(task.targetRef.files) ||
+      task.targetRef.files.some((item) => typeof item?.file !== "string" || !/^[a-f0-9]{64}$/.test(item.sha256))) return null;
+  return task as AuditTask;
+}
+
+function normalizeAuditProposalReview(value: unknown): AuditProposalReview | null {
+  if (!value || typeof value !== "object") return null;
+  const review = value as Partial<AuditProposalReview>;
+  if (review.version !== 1 || !/^P-[0-9a-f-]{36}$/.test(review.proposalId ?? "") ||
+      !/^D-\d+$/.test(review.taskId ?? "") ||
+      !["accepted", "rejected", "reopened"].includes(review.decision ?? "") ||
+      typeof review.reason !== "string" || typeof review.at !== "string" ||
+      !Array.isArray(review.formalEvidenceIds) || review.formalEvidenceIds.some((id) => typeof id !== "string")) return null;
+  return review as AuditProposalReview;
+}
+
 function normalizeEvent(raw: Record<string, unknown>): TreeEvent | null {
   const at = typeof raw.at === "string" ? raw.at : "";
   switch (raw.type) {
@@ -909,6 +945,15 @@ function normalizeEvent(raw: Record<string, unknown>): TreeEvent | null {
       const surface = normalizeSurface(raw.surface);
       if (!surface) return null;
       return { type: "surface_recorded", at, surface };
+    }
+    case "audit_task_recorded":
+    case "audit_task_updated": {
+      const task = normalizeAuditTask(raw.task);
+      return task ? { type: raw.type, at, task } : null;
+    }
+    case "audit_proposal_reviewed": {
+      const review = normalizeAuditProposalReview(raw.review);
+      return review ? { type: "audit_proposal_reviewed", at, review } : null;
     }
     case "surface_updated": {
       if (typeof raw.id !== "string" || !raw.id) return null;
@@ -2288,6 +2333,8 @@ export function emptySnapshot(): TreeSnapshot {
     findings: [],
     surfaces: [],
     observations: [],
+    auditTasks: [],
+    proposalReviews: [],
     secNote: null,
     maxNodeSeq: 0,
     rounds: 0,
@@ -2329,6 +2376,8 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
   let findings: SecFinding[] = [];
   let surfaces: SecSurface[] = [];
   let observations: SecObservation[] = [];
+  let auditTasks: AuditTask[] = [];
+  let proposalReviews: AuditProposalReview[] = [];
   let secNote: string | null = null;
   let notes: OperatorNote[] = [];
   const order: string[] = [];
@@ -2549,6 +2598,24 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
         if (event.at) updatedAt = event.at;
         break;
       }
+      case "audit_task_recorded": {
+        if (!auditTasks.some((item) => item.taskId === event.task.taskId)) auditTasks = [...auditTasks, event.task];
+        if (event.at) updatedAt = event.at;
+        break;
+      }
+      case "audit_task_updated": {
+        auditTasks = auditTasks.map((item) => item.taskId === event.task.taskId &&
+          item.runDir === event.task.runDir && item.requestId === event.task.requestId &&
+          item.ownerSessionId === event.task.ownerSessionId && item.goalId === event.task.goalId &&
+          item.role === event.task.role ? event.task : item);
+        if (event.at) updatedAt = event.at;
+        break;
+      }
+      case "audit_proposal_reviewed": {
+        proposalReviews = [...proposalReviews.filter((item) => item.proposalId !== event.review.proposalId), event.review];
+        if (event.at) updatedAt = event.at;
+        break;
+      }
       case "segment_recorded": {
         pushSegmentRecord(event.record);
         if (event.at) updatedAt = event.at;
@@ -2580,6 +2647,8 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
         // them, because dropping one would silently shrink the deliverable.
         findings = [...(event.snapshot.findings ?? [])];
         surfaces = [...(event.snapshot.surfaces ?? [])];
+        auditTasks = [...(event.snapshot.auditTasks ?? [])];
+        proposalReviews = [...(event.snapshot.proposalReviews ?? [])];
         secNote = event.snapshot.secNote ?? null;
         for (const node of event.snapshot.nodes) put(node, event.at);
         if (event.at) updatedAt = event.at;
@@ -2597,7 +2666,7 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
 
   return {
     treeId, objective, rootId, nodes, byId, order, selections, consolidations, loop, roundRecords,
-    notes, segments, segmentRecords, reconAt, findings, surfaces, observations, secNote, maxNodeSeq, rounds, tornLines: 0, compactions, updatedAt,
+    notes, segments, segmentRecords, reconAt, findings, surfaces, observations, auditTasks, proposalReviews, secNote, maxNodeSeq, rounds, tornLines: 0, compactions, updatedAt,
   };
 }
 
@@ -2839,6 +2908,8 @@ export function compact(projectRoot: string): boolean {
     reconAt: snapshot.reconAt,
     findings: [...snapshot.findings],
     surfaces: [...snapshot.surfaces],
+    auditTasks: [...snapshot.auditTasks],
+    proposalReviews: [...snapshot.proposalReviews],
     secNote: snapshot.secNote,
   };
   return appendEvent(projectRoot, { type: "snapshot", at: nowIso(), snapshot: payload });

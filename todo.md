@@ -248,3 +248,29 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 2. **P1 / 外部入口与效果证据**（`sec.ts`、`execution.ts`、报告）：为二进制路径补独立的请求入口、认证状态、实际执行效果证据模型，并把证据逐项连到 B-id。只有三类证据和内部路径均匹配同一目标版本时，才考虑允许二进制 finding 满足对应目标；不可用本地 `argv` 或一次反编译输出替代远程入口证明。验收用认证前/认证后、可达/不可达、有效/无效效果成对样本。
 3. **P2 / 扩展架构与格式**：在实际目标需求驱动下加入 AArch64、PE/.NET/JAR 等后端；后端必须留下工具身份、原文件哈希和逐跳机器可复核结果。当前不支持时显示具体 `unknown`/blind spot，不把工具运行成功当作路径证明。
 4. **P2 / 真实目标复测**：在用户授权的干净 Juniper 副本上以受控预算运行 `sec_binary_verify` 并观察模型是否会调用、正确关联 B-id；确认复杂或 stripped 路径如何失败，再扩展规则。完整漏洞召回评估仍需独立真值和完整轮次。
+
+#### 2026-12-25 / A-013 / P1：接入 pi-subagents 的运行级共享黑板与按需委派（分析结论，待实施）
+
+**依据与当前状态**：设计文档位于 `/home/ubuntu/ai/pi-ext/pi-subagents-config/LOOPSEC-SUBAGENTS-RETROFIT.md`；本机 `pi-subagents` 为 0.91.0，五角色已安装，`agentOverrides` 均选 `gpt-free/gpt-6.1-sol`，`modelScope` 已开启 `enforce+strict`。仓库当前为干净的 `5a4cd4e`，文档中 `76909b8` 和“未提交二进制核验改动”已过时。当前 `/goalsec` 可直接调用 Pi 的原生子 agent 工具，但没有 `sec_delegate`、运行级共享黑板、任务/提议状态与结果采纳。现有 `sec_research` 是主运行研究记忆，不能让并发子会话直接写；`secStateDir()` 依赖可变的 `active.json` turn/current 指针。A-012 已加入 B-id，黑板证据索引应包含 B-id。
+
+**必须先固定的设计边界**：主会话仍亲自审计并唯一负责正式 `sec_*` 记录。`sec_delegate` 只是有审计归属的委派入口，不封锁 Pi 原生 `subagent`、`bash` 或其它工具。任务/提议绑定显式 `runDir + taskId + ownerSessionId + 目标指纹`；子会话只使用 child-only `sec_board_read/post` 读短快照、追加本任务提议，不能调用完整 `index.ts` 的轮次驱动。提议中的 O/F/S/E/B 引用是线索；主会话核对原件后用现有工具生成正式记录，再把提议标为采纳并关联正式 ID。E-id 只能来自真实执行记录，不能由“采纳”凭空生成。模型文字、任务完成和目标达成是三个不同状态。
+
+**按依赖顺序整改**：
+
+1. **类型与存储**（`types.ts`、`store.ts`、新增 `board.ts`）：加入版本化任务、提议、采纳/驳回事件，显式 runDir 写入与旧日志折叠兼容；任务状态覆盖 queued、launch_unknown、running、completed、failed、blocked、stale、stopped。每任务独立 append-only outbox，限制记录长度/数量、忽略破损尾行，按 ID 增量读取。校验目标相对路径及真实路径、文件/源码指纹、B/E/O/F/S ID、任务角色和去重；`targetRef` 应允许多文件指纹，单个 `originalFile` 不足以描述源码跨文件问题。
+2. **RPC 桥与任务创建**（新增 `subagentBridge.ts`、`tools.ts`）：先用公开的 `subagents:rpc:v1` 做 `ping`，订阅 reply 再发异步 `spawn`，不传 `model`，保留现有严格 `modelScope`；把 requestId 在发起前持久化。丢回复用 `status(id="rpc-spawn-<requestId>")` 对账，找不到时保持 `launch_unknown`，绝不盲目重发。核对 status 的实际模型、子运行 ID、完成状态和 child-only 扩展加载诊断。仅在活动 `/goalsec` 研究轮次、有效 goal/thread、具体问题及范围下允许 `sec_delegate`；角色按证据缺口选择，默认并发 3 可配置，不做五角色固定流水线。
+3. **轮次等待与唤醒**（`loop.ts`、`index.ts`）：委派轮的“等待任务”要单独记录，计入 maxRounds，但不当成证据进展、不增加或清零 plateau；正常清除 `awaitingRound`/turn claim 并释放项目锁，使另一运行可继续。`pickNextRun` 跳过仍有待完成任务的运行。先订阅 pi-subagents 事件，再查 status；事件只是提示，终态和重启恢复以 status/持久产物为准。完成通知会触发父会话新 turn，必须先按 taskId 找回原 runDir；在该 turn 尚未取得原运行的 turn claim 时，不能让无 runDir 的正式 `sec_*` 写入误落到用户当前选中的另一运行。可采用显式审阅轮或所有采纳操作显式 runDir，并用双运行测试固定行为。
+4. **子端、采纳与安装**（新增 `board-child.ts`、五角色定义、`install.sh`）：通过原生 `extensionBindings` 传小型 JSON；角色保留 `extensions: []`，在 `subagentOnlyExtensions` 加 child-only 路径，并在 tools 列表加 `sec_board_read/post`。子端不得信任模型自填 taskId/runDir；启动时核对 binding 和任务。`sec_tasks list/show/accept/reject/reopen` 的 accept 要求主会话明确关联同运行、同目标版本的正式证据；`refuted` 提议和 PoC 失败不自动否定源码漏洞。现有安装脚本对内容不同的已安装 agent 会直接拒绝覆盖，需加入只升级“与旧模板完全一致”的安全迁移或提供可审阅的逐文件升级步骤，保留用户模型设置。
+5. **展示、配置、回归**（`settings.ts`、简报/状态/报告、README）：提供子任务开关、并发/累计/超时预算和明确 RPC 不可用诊断；开关只控制 `sec_delegate`，不恢复 Pi 工具白名单。报告分列任务完成数、提议采纳数、正式发现/目标达成和子模型成本；现有 `maxCostCents` 只计主会话时须明确标注，不能冒称总成本。先做纯状态机与 mock RPC 测试，再测双运行锁释放、丢回复/重复完成/重启、A 发提议 B 读取、错 run/假 ID/哈希变化、pause/resume/stop，最后做真实 Pi 端到端试跑。
+
+**实现时特别核对**：`pi-subagents` 的 `asyncComplete` 事件仅在当前进程可见，完成通知可能自发唤醒父模型；父会话关闭后不能假设事件重放或管理权自动转移。`extensionBindings` 的命名空间可用 `pi-audit-loopsec/1`，但 `subagent:acknowledge-extension` 的 ID 规则**不允许斜杠**，应另用如 `pi-audit-loopsec-1`。`runtimeAcknowledgedExtensions` 只证明子端注册过扩展，不证明工具可用或结论有效。`reverse`/`exp-builder` 有 `bash`/写工具，当前同一 OS 用户下“只由主会话写正式日志”是协议与复核边界，不能当成文件系统强隔离；若要硬隔离，需要只读目标副本/独立权限及受控 outbox。
+
+**验收底线**：未启用新委派时 `/loopsec` 与 `/goalsec` 旧运行照常读写；两个子任务与两个 goalsec 运行不串号；等待期间不占项目轮次锁、不制造伪 finding、不消耗 plateau；模型错配、启动状态不明或提议未复核时均不能使 goal 达成。当前仅完成现状与接口分析，尚未实施上述代码或真实子 agent 试跑。
+
+**后续实施进展（2026-12-25，覆盖上段“尚未实施”的历史状态）**：已在 `types.ts`/`store.ts` 加入版本化 D-id 任务、P-id 提议审阅事件及旧日志兼容；新增 `board.ts`、`board-child.ts`、`subagentBridge.ts`，以每任务独立 JSONL outbox、显式 runDir 和 pi-subagents 公开 RPC 建立共享黑板。`sec_delegate` 持久化 requestId 后异步 spawn，丢回复按 `rpc-spawn-<requestId>` 对账；`sec_tasks` 可 list/show/reconcile/accept/reject/reopen/repair。子端仅有 `sec_board_read/post`；主会话需先写真实 O/F/S/E/B，再关联采纳；B-id 保留并可被任务引用。委派轮释放锁、等待不花 plateau，末轮等待完成后才执行 maxRounds 暂停。默认 `subagentMode=off` 仅控制新委派入口，Pi 其它工具未被封锁。五角色源定义和当前已安装定义均已增加 child-only 扩展，原有严格 `gpt-free/gpt-6.1-sol` 模型约束未改；安装脚本只自动升级与旧模板哈希完全一致的文件。
+
+**实测与剩余核验**：mock RPC 测试已覆盖目标/角色绑定、两运行锁释放、丢 spawn 回复不重复启动、A 提议供 B 读取但仍未采纳、主会话关联证据后采纳、模型错配、目标哈希变化、破损尾行、stop 请求与终态分离、末轮预算和新会话只读终态恢复。Pi 离线 RPC `ping` 返回成功。无敏感 `/tmp` C fixture 的真实 `gpt-free/gpt-6.1-sol` 子任务已通过顶层 `extensionBindings` 调用 `sec_board_read`/`sec_board_post`，pi-subagents 终态 `complete`、黑板任务 `completed`、1 条 `unresolved` 提议仍未采纳，实际模型和 token 已记录。首次试跑错误地把 RPC binding 放进普通工具的 `options`，导致子端无工具；已修复并用真实运行复测。真实运行的 `runtimeAcknowledgedExtensions` 字段未出现，即使黑板工具实际可用；已把确认事件延至子会话 `session_start`，尚未为这一观测字段单独再跑模型。真实 Pi 的 pause/resume/stop 与父会话重开、多任务并发和各角色组合仍需分批端到端复测；同一 OS 用户的子进程写权限仍不是硬隔离。
+
+多运行调度又补一项：子任务终态到达后，原运行优先取得一次审阅轮；`sec_tasks subagentRunId=<id>` 可根据 Pi 完成通知中的子运行 ID 找回正确的 goalsec 运行，避免按当前选中的另一运行读错板。相应双运行回归已通过。
+
+本次代码通过仓库内 27 个 Node 测试文件、TypeScript `tsc --noEmit`、Pi 离线 RPC 扩展加载；`bun` 未安装，因此 `package.json` 的 `npm test` 脚本（内部调用 bun）未运行。以上真实模型测试只覆盖 `source-flow` 的一条简单任务，不将其外推为五角色的完整审计效果或漏洞发现率。

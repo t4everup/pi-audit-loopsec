@@ -2673,6 +2673,10 @@ export interface TreeSnapshot {
    * because they are the deliverable.
    */
   observations: SecObservation[];
+  /** Versioned /goalsec subagent tasks, folded from this run's event log. */
+  auditTasks: AuditTask[];
+  /** Main-session decisions linking proposals to formal evidence. */
+  proposalReviews: AuditProposalReview[];
   /**
    * The `/loopSEC` recon note, or null.
    *
@@ -2694,6 +2698,65 @@ export interface TreeSnapshot {
   compactions: number;
   /** ISO timestamp of the newest event folded. */
   updatedAt: string;
+}
+
+export type AuditAgentRole = "source-flow" | "reverse" | "chain" | "skeptic" | "exp-builder";
+export type AuditTaskState = "queued" | "launch_unknown" | "running" | "completed" | "failed" | "blocked" | "stale" | "stopped";
+export type AuditProposalVerdict = "supported" | "refuted" | "unresolved" | "blocked";
+
+export interface AuditTask {
+  version: 1;
+  taskId: string;
+  runDir: string;
+  goalId: string;
+  threadId?: string;
+  role: AuditAgentRole;
+  question: string;
+  evidenceIds: string[];
+  targetRef: { projectRoot: string; gitCommit?: string; files: { file: string; sha256: string }[] };
+  constraints: string[];
+  testTarget?: string;
+  outputDir?: string;
+  worktree?: boolean;
+  state: AuditTaskState;
+  createdRound: number;
+  requestId: string;
+  subagentRunId?: string;
+  asyncDir?: string;
+  ownerSessionId: string;
+  requestedModel?: string;
+  actualModel?: string;
+  childTokens?: number;
+  childCostUsd?: number;
+  note?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditProposal {
+  version: 1;
+  proposalId: string;
+  taskId: string;
+  role: AuditAgentRole;
+  verdict: AuditProposalVerdict;
+  experimentOutcome?: "reproduced" | "not-reproduced" | "untested" | "blocked";
+  summary: string;
+  locations: { file: string; line?: number; address?: string; sha256: string; claim: string }[];
+  evidenceIds: string[];
+  missing: string[];
+  nextQuestions: string[];
+  artifactPaths: string[];
+  createdAt: string;
+}
+
+export interface AuditProposalReview {
+  version: 1;
+  proposalId: string;
+  taskId: string;
+  decision: "accepted" | "rejected" | "reopened";
+  formalEvidenceIds: string[];
+  reason: string;
+  at: string;
 }
 
 // -----------------------------------------------------------------

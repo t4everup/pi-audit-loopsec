@@ -109,6 +109,7 @@ import {
   treeLogPath,
   type TreeEvent,
 } from "./store.js";
+import { tasksWaiting } from "./board.js";
 
 // -----------------------------------------------------------------
 // Which log does this loop own?
@@ -865,13 +866,25 @@ export function runIsDue(info: RunInfo): boolean {
  */
 export function pickNextRun(projectRoot: string): RunInfo | null {
   const candidates = listRuns(projectRoot)
-    .filter((r) => runIsDue(r))
+    .filter((r) => runIsDue(r) || (r.status === "running" && (r.maxRounds ?? 0) > 0 && (r.round ?? 0) >= (r.maxRounds ?? 0) &&
+      (loadSecIn(projectRoot, r.dir)?.snapshot.auditTasks ?? []).some((task) => task.createdRound === r.round)))
     .filter((r) => {
       const log = loadSecIn(projectRoot, r.dir);
-      return log !== null && (log.snapshot.loop?.awaitingRound ?? null) === null;
+      return log !== null && (log.snapshot.loop?.awaitingRound ?? null) === null &&
+        tasksWaiting(log.snapshot).length === 0;
     });
   if (candidates.length === 0) return null;
+  const resultReady = (candidate: RunInfo): boolean => {
+    const snapshot = loadSecIn(projectRoot, candidate.dir)?.snapshot;
+    const loop = snapshot?.loop;
+    if (!loop) return false;
+    const loopTime = Date.parse(loop.updatedAt) || 0;
+    return snapshot.auditTasks.some((task) => !["queued", "launch_unknown", "running"].includes(task.state) &&
+      (Date.parse(task.updatedAt) || 0) > loopTime);
+  };
   return [...candidates].sort((a, b) => {
+    const ready = Number(resultReady(b)) - Number(resultReady(a));
+    if (ready !== 0) return ready;
     const ta = Date.parse(a.updatedAt ?? "") || 0;
     const tb = Date.parse(b.updatedAt ?? "") || 0;
     // Millisecond timestamps can tie when two fast rounds settle together. In that case the run
@@ -1034,6 +1047,10 @@ function advanceRunsLocked(projectRoot: string, opts: { at?: string; dryRun?: bo
   // Nothing was sent (paused by a budget, stopped by the plateau, nothing left to work). Release the
   // claim and say why — a silent no-op is indistinguishable from a broken loop.
   releaseTurnClaim(projectRoot);
+  if (!out.settled && ["paused", "stopped", "complete"].includes(result.action)) {
+    out.settled = { run: next.run, dir: next.dir, round: result.round ?? next.round ?? 0,
+      action: result.action, reason: result.reason, ...(result.summary ? { summary: result.summary } : {}) };
+  }
   out.idleReason = `${next.run}: ${result.reason}`;
   return out;
 }
@@ -2151,6 +2168,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       // "Silent" is a DELTA between the counter now and the baseline this round stored at prepare.
       const calls = secToolCallCount() - (record.toolCallsAtStart ?? secToolCallCount());
       previous = evaluateRound(snapshot, record, calls === 0);
+      const delegated = snapshot.auditTasks.some((task) => task.createdRound === record.round);
+      if (delegated && !previous.produced) {
+        previous = { ...previous, silent: false, detail: tasksWaiting(snapshot).length > 0
+          ? "delegated an evidence question; waiting for child result, no audit claim accepted"
+          : "delegated an evidence question; child result awaits main-session review" };
+      }
       // THE ROUND'S DIARY, PERSISTED. `judgeRound` computes what the round actually did (`detail`) and whether
       // it moved the audit (`produced`), and until now both were used for the stall math and then thrown away —
       // so every report could say "round 12: research" and never "round 12: research memory updated — 方向 X".
@@ -2188,12 +2211,12 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       // bounded at `surfaceRounds` — counting one would spend plateau budget on the tool's own phase
       // structure, for a round the model could not have filled if it was still reading.
       const phaseRound = record.kind === "surface" && record.surfacePhase === true;
-      const counts = !previous.produced && !phaseRound && (!previous.silent || silentStreak > 1);
+      const counts = !delegated && !previous.produced && !phaseRound && (!previous.silent || silentStreak > 1);
       current = {
         ...current,
         awaitingRound: null,
         silentStreak,
-        researchIdleRounds: record.kind === "research" && !previous.silent
+        researchIdleRounds: delegated ? (current.researchIdleRounds ?? 0) : record.kind === "research" && !previous.silent
           ? previous.produced ? 0 : (snapshot.loop?.research?.threadRound ?? 0) <= 1
             ? 1 : (current.researchIdleRounds ?? 0) + 1
           : 0,
@@ -2224,7 +2247,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     if (current !== loop) writeLoop(projectRoot, current, at);
     // The scheduler will not pick a run already at its cap, so no later dispatch tick can
     // reach the completion or budget checks below. Finalize this goal run now.
-    if (!opts.dryRun && Array.isArray(current.goals) && current.maxRounds > 0 &&
+    if (!opts.dryRun && tasksWaiting(snapshot).length === 0 && Array.isArray(current.goals) && current.maxRounds > 0 &&
         current.round >= current.maxRounds) {
       return tickLoop(projectRoot, { ...snapshot, loop: current }, { at });
     }
