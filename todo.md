@@ -282,3 +282,11 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 **观察结果**：`sec_delegate` 成功建立 `D-0001` 并由 pi-subagents 启动子运行 `65fb38f8-4484-4721-aac7-2bd226195b5d`；子端 `board-child` 的运行时确认 ID 为 `pi-audit-loopsec-1`，实际模型与配置一致，故委派/RPC/子端加载已连通。子模型服务随后返回 HTTP 503 `model_not_found`（当前 `vip` 组没有此模型的可用 channel），pi-subagents 终态 `failed`，黑板任务同步为 `failed`，提议数 0。因模型服务未完成推理，这次**不能**验证当前模型下 `sec_board_post` 的结果质量，也不代表五角色全部成功。上一轮用户授权的 `gpt-free/gpt-6.1-sol` 无敏感 fixture 曾完整跑通 `source-flow` 的读板/发布/终态，但本次严格 modelScope 不允许擅自替换当前配置。
 
 **本次小修与验收**：`subagentBridge.ts` 现在把经脱敏、限长的提供商错误写入任务 note，`/goalsec status` 展示该原因；模拟 503 回归确认失败不自动重启子任务。待当前 provider/channel 恢复，或用户自行确认并调整角色允许的模型后，重跑同一最小任务，再依次测其它四角色与 pause/resume/stop。不要因 Pi 模型目录列出模型，就把外部服务的真实可用性判为通过。
+
+#### 2026-12-25 / A-015 / P1：改用当前 gpt-free/gpt-6.2-sol 后，真实子任务闭环通过
+
+**与 A-014 的关系**：用户已把五角色的 `agentOverrides` 与严格 `modelScope` 改为 `gpt-free/gpt-6.2-sol`；本条是新配置下的独立重测，不抹去 A-014 对旧 `tg-newapi` 通道 503 的历史观察。未向子任务传 `model` 覆盖参数，也未更改用户 settings.json。
+
+**测试及结果**：在新建无敏感 `/tmp/goalsec-current-model-85kijn_p/service.c` 上，通过真实 Pi RPC 调用插件注册的 `sec_delegate` 派发 `source-flow`。它建立 `D-0001`、启动 pi-subagents 运行 `9a724eb2-3b1a-4cd9-8407-052b01481017`，实际模型为 `gpt-free/gpt-6.2-sol`，子端扩展确认 ID `pi-audit-loopsec-1`。子会话实际调用 `sec_board_read`、读取目标文件、调用 `sec_board_post`；pi-subagents 终态 `complete`，进程终止证明为 `observed`，goalsec 任务同步 `completed`。outbox 有 1 条绑定 `D-0001`、定位到 `service.c` 的 `unresolved` 提议；正式采纳记录仍为 0，目标未因子任务完成而自动达成。测试脚本只读取状态元数据，结束后无测试进程遗留。
+
+**当前结论与后续**：当前配置已证明可以实际启动子 agent 并完成一条黑板读/发布闭环。测试命令直接调用 `sec_delegate` 的真实工具实现，不证明主模型在一般 `/goalsec` 轮次中一定会自主选择委派。下一步按需验证 `reverse`、`chain`、`skeptic`、`exp-builder` 各自的工具/产物/PoC 边界，以及真实多任务并发、pause/resume/stop、父会话重开；这些不能从单个 `source-flow` 正例外推。
