@@ -16,9 +16,11 @@ assembly.
 ## Install
 
 ```bash
-git clone https://github.com/t4everup/pi-audit-loopsec
-# symlink or copy it where pi loads extensions, then /reload
+pi install https://github.com/t4everup/pi-audit-loopsec
+# In an existing Pi session: /reload
 ```
+
+Pi keeps this Git package under its agent directory's `git/github.com/t4everup/pi-audit-loopsec/`. After a new commit is published, run `pi update https://github.com/t4everup/pi-audit-loopsec` and `/reload`. A separate Git clone can still be used as a development workspace; configure that local path only when you intentionally want Pi to run uncommitted development code.
 
 ## The round loop
 
@@ -63,7 +65,7 @@ A successful binary E-id tied to the current original artifact hash may support 
 
 ### Optional pi-subagents board for `/goalsec`
 
-Install `pi-subagents` and configure the five roles `source-flow`, `reverse`, `chain`, `skeptic` and `exp-builder`. In this environment, their definitions and safe upgrade scripts are at `/home/ubuntu/ai/pi-ext/pi-subagents-config`. Each role keeps `extensions: []`, adds `sec_board_read, sec_board_post` to its `tools`, and sets `subagentOnlyExtensions` to the absolute path of this repository's `extensions/loop-sec/board-child.ts`; reload Pi after changing the roles. In the audited project, run `/goalsec config subagentMode=on`. This enables `sec_delegate`; it does not restrict Pi's native subagent, bash, MCP or other tools. The role's configured `agentOverrides` and strict `modelScope` choose the child model; `sec_delegate` never passes a model override.
+Install `pi-subagents` and configure the five roles `source-flow`, `reverse`, `chain`, `skeptic` and `exp-builder`. In this environment, their definitions and safe upgrade scripts are at `/home/ubuntu/ai/pi-ext/pi-subagents-config`. Each role keeps `extensions: []`, adds `sec_board_read, sec_board_post` to its `tools`, and sets `subagentOnlyExtensions` to the absolute path of the **installed Git package's** `extensions/loop-sec/board-child.ts`; reload Pi after changing the roles. Keep that child path on the same installed commit as the main `/goalsec` extension. In the audited project, run `/goalsec config subagentMode=on`. This enables `sec_delegate`; it does not restrict Pi's native subagent, bash, MCP or other tools. The role's configured `agentOverrides` and strict `modelScope` choose the child model; `sec_delegate` never passes a model override.
 
 During an active `/goalsec` work round after goal declaration, `sec_delegate_suggest` can show optional role/task cards with a current G-id and real target files. The main auditor may edit one and call `sec_delegate` with one `role`, `goalId`, concrete `question`, and `targetFiles`. Include only current, located O/F/S/E/B IDs; `threadId` is optional and must already exist. A passive bash E-id without original target `inputHashes` is not located evidence and may be omitted. For `exp-builder`, also provide an existing F-id, `testTarget` and `outputDir`. The tool returns a D-id and a pi-subagents run ID when known. A lost spawn reply leaves the task `launch_unknown`; `sec_tasks action=reconcile` checks the saved request alias without launching a duplicate.
 

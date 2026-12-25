@@ -328,3 +328,11 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 6. **普通 `/goalsec` 自主委派实测**：无敏感多文件 C/ELF、当前模型、受控单轮预算下，主模型曾自主调用 `subagent_agents` 和 `sec_delegate`；首批请求因虚构 T-id、无目标指纹的被动 bash E-id 被正确拒绝。改进字段级反馈并新增只读 `sec_delegate_suggest` 后，在 `/tmp/goalsec-autonomous-current-sti544kf` 的真实研究轮，主模型调用 suggest，自选 `source-flow` 与 `auth.c/entry.c/adapter.c`，成功建立 D-id，并两次查看 `sec_tasks`。子任务超时但留下 3 条可定位 P-id；主轮因 50 万 token 测试预算暂停，未采纳。后续追索 F-id 的真实轮次里，模型想委派 reverse，被旧“research-only”规则拒绝；按用户“工具按需可用”的目标，现改为任何活动 `/goalsec` 工作轮均可委派，goal 声明轮仍不可委派，正反测试通过。再续跑的正常追索轮用 `sec_tasks action=show` 阅读两条待审 P-id，但在 30 万 token 预算处暂停，未形成正式采纳或 goal 达成。简报现直接列出待审 P-id/命题并给出精确 show 入口；`sec_tasks show proposalId=...` 也缩为单条提议/所属任务，避免重复发送整块黑板，此项经确定性回归，尚未再用模型量化 token 收益。模型是否在更大或真实目标中及时完成主审阅，仍是**未通过的端到端效率项**，不能宣称自动漏洞发现闭环已完成。
 
 **验证与剩余风险**：仓库内 27 个 Node 测试文件、TypeScript `tsc --noEmit`、Pi 离线 RPC 扩展加载通过；真实模型只在用户授权的 `/tmp` 无敏感 CTF fixture 上运行，原始 Juniper/Afterlogic 目录未修改。`bun` 未安装，故 `package.json` 的 `npm test`（bun）入口未运行。下一步应在固定提交和干净目标副本上做完整轮次、人工作为真值的评测；重点统计自主委派到首次 P-id、主审阅/采纳、预算耗尽原因、模型 token/费用与目标达成率。当前子端和主轮仍可能耗尽可选 token 预算，这属于已观测的性能/调度限制，不应靠把提议自动采纳来掩盖。
+
+#### 2026-12-25 / A-018 / P1：Pi package 来源由本地开发目录切为 GitHub URL
+
+**原因**：此前为让 Pi 实时加载未提交的 goalsec 代码，把全局 `packages` 指向 `/home/ubuntu/ai/pi-audit-loopsec`。用户现要求正式加载 `https://github.com/t4everup/pi-audit-loopsec`。Pi 当前文档确认 HTTPS GitHub URL 是 Git package 源；本机原有该包的 Git 缓存仅在旧提交 `aec3d5b`，缺 `board-child.ts`，不能只替换 settings 字符串。
+
+**实施**：先备份原 settings 到权限 600 的 `/tmp/pi-settings-before-loopsec-git.json`，核对 HTTPS 远端 HEAD 为 `991b761`；执行 `pi install https://github.com/t4everup/pi-audit-loopsec` 更新缓存与运行依赖，再执行 `pi remove /home/ubuntu/ai/pi-audit-loopsec`。全局 packages 现在只含一个 goalsec 项，即用户指定 URL；Git 缓存位于 `/home/ubuntu/.pi/agent/git/github.com/t4everup/pi-audit-loopsec`。五个子 agent 的 `subagentOnlyExtensions` 已从本地开发目录同步改指此缓存内 `extensions/loop-sec/board-child.ts`，源定义与安装定义逐一核对一致；严格 `gpt-free/gpt-6.2-sol` 模型映射未动。更新配置目录 README 与 retrofit 文档，仓库 README 改为 URL 安装和 `pi update` 操作。
+
+**验收**：`pi list` 只列出 GitHub URL 一项 goalsec；Pi 全局离线 RPC 注册 `/goalsec` 和 `/loopsec` 各一份。无敏感 `/tmp/goalsec-remote-package-upiivqad` 实测从 Git 缓存导入主工具并用同一缓存的 child-only 扩展启动 `source-flow`：实际模型 `gpt-free/gpt-6.2-sol`、子端确认成功、任务自然 `complete`、1 条 `external-entry` 提议回传。当前打开的 Pi 交互会话仍需 `/reload`；以后 GitHub 新提交发布后先 `pi update https://github.com/t4everup/pi-audit-loopsec` 再 `/reload`，否则 Pi 继续运行旧缓存。
