@@ -17,6 +17,7 @@ class MockBus {
   private handlers = new Map<string, Set<(value: unknown) => void>>();
   state = "running";
   model = "gpt-free/gpt-6.1-sol";
+  error?: string;
   spawns = 0;
   dropSpawnReply = false;
   on(channel: string, handler: (value: unknown) => void): () => void {
@@ -37,6 +38,7 @@ class MockBus {
       }
       const data = request.method === "spawn" ? { details: { runId: "child-1", state: "running" } }
         : request.method === "status" ? { details: { runId: "child-1", state: this.state, model: this.model,
+          ...(this.error ? { error: this.error } : {}),
           requestedModel: "gpt-free/gpt-6.1-sol", runtimeAcknowledgedExtensions: { version: 1, ids: ["pi-audit-loopsec-1"] } } }
           : { methods: ["ping", "spawn", "status", "stop"], events: { asyncComplete: "subagent:async-complete" } };
       this.emit(`subagents:rpc:v1:reply:${request.requestId}`, { version: 1, requestId: request.requestId, success: true, data });
@@ -298,5 +300,23 @@ test("a new Pi session can read a terminal artifact without taking over or relau
   await replacement.reconcileAll(root, "new-session");
   assert.equal(taskFor(root, ".", created.value.taskId)?.state, "completed");
   assert.match(taskFor(root, ".", created.value.taskId)?.note ?? "", /no child was relaunched/);
+  assert.equal(bus.spawns, 1);
+});
+
+test("provider failure is recorded with a diagnostic and never retries the child automatically", async () => {
+  const { root, goalId } = fixture();
+  const bus = new MockBus();
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const created = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Check the synthetic handler's request source", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  await bridge.spawn(root, "parent-session", created.value);
+  bus.state = "failed";
+  bus.error = '503: {"code":"model_not_found","message":"No available channel"}';
+  await bridge.reconcileAll(root, "parent-session");
+  const task = taskFor(root, ".", created.value.taskId);
+  assert.equal(task?.state, "failed");
+  assert.match(task?.note ?? "", /model_not_found/);
+  await bridge.reconcileAll(root, "parent-session");
   assert.equal(bus.spawns, 1);
 });

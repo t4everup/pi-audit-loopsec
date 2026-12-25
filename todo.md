@@ -274,3 +274,11 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 多运行调度又补一项：子任务终态到达后，原运行优先取得一次审阅轮；`sec_tasks subagentRunId=<id>` 可根据 Pi 完成通知中的子运行 ID 找回正确的 goalsec 运行，避免按当前选中的另一运行读错板。相应双运行回归已通过。
 
 本次代码通过仓库内 27 个 Node 测试文件、TypeScript `tsc --noEmit`、Pi 离线 RPC 扩展加载；`bun` 未安装，因此 `package.json` 的 `npm test` 脚本（内部调用 bun）未运行。以上真实模型测试只覆盖 `source-flow` 的一条简单任务，不将其外推为五角色的完整审计效果或漏洞发现率。
+
+#### 2026-12-25 / A-014 / P1：按用户当前 settings.json 实测子 agent 启动
+
+**当前配置与测试范围**：五角色的 `agentOverrides` 现均为 `tg-newapi/qax-deepseek-v4.1-flash`，`modelScope.enforce=true`、`strict=true`；Pi 模型目录能列出该模型。没有更改或绕过模型映射。测试目标是新建无敏感 `/tmp/goalsec-current-model-tuiz8zei/service.c`，通过真实 Pi RPC 环境调用插件注册的 `sec_delegate`，只派发一项 `source-flow` 问题。
+
+**观察结果**：`sec_delegate` 成功建立 `D-0001` 并由 pi-subagents 启动子运行 `65fb38f8-4484-4721-aac7-2bd226195b5d`；子端 `board-child` 的运行时确认 ID 为 `pi-audit-loopsec-1`，实际模型与配置一致，故委派/RPC/子端加载已连通。子模型服务随后返回 HTTP 503 `model_not_found`（当前 `vip` 组没有此模型的可用 channel），pi-subagents 终态 `failed`，黑板任务同步为 `failed`，提议数 0。因模型服务未完成推理，这次**不能**验证当前模型下 `sec_board_post` 的结果质量，也不代表五角色全部成功。上一轮用户授权的 `gpt-free/gpt-6.1-sol` 无敏感 fixture 曾完整跑通 `source-flow` 的读板/发布/终态，但本次严格 modelScope 不允许擅自替换当前配置。
+
+**本次小修与验收**：`subagentBridge.ts` 现在把经脱敏、限长的提供商错误写入任务 note，`/goalsec status` 展示该原因；模拟 503 回归确认失败不自动重启子任务。待当前 provider/channel 恢复，或用户自行确认并调整角色允许的模型后，重跑同一最小任务，再依次测其它四角色与 pause/resume/stop。不要因 Pi 模型目录列出模型，就把外部服务的真实可用性判为通过。

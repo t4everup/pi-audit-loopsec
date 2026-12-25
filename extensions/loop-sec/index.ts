@@ -660,10 +660,10 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             const taskLines = goalMode && goalDir !== undefined ? (() => {
               const board = boardSummary(cwd, goalDir);
               if (!board.ok) return [];
-              const tasks = board.value.tasks as Array<{ taskId: string; role: string; state: string; actualModel?: string }>;
+              const tasks = board.value.tasks as Array<{ taskId: string; role: string; state: string; actualModel?: string; note?: string }>;
               const reviews = (board.value.proposals as Array<{ review?: { decision?: string } }>) ?? [];
               return [`Subagents: ${tasks.length} task(s), ${tasksWaiting(snapshot).length} waiting; ${reviews.filter((item) => item.review?.decision === "accepted").length} proposal(s) accepted`,
-                ...tasks.slice(-8).map((task) => `  ${task.taskId} ${task.role} ${task.state}${task.actualModel ? ` model=${task.actualModel}` : ""}`)];
+                ...tasks.slice(-8).map((task) => `  ${task.taskId} ${task.role} ${task.state}${task.actualModel ? ` model=${task.actualModel}` : ""}${task.note ? ` · ${clip(task.note, 180)}` : ""}`)];
             })() : [];
             notify([...title, ...renderLoopStatus(snapshot), ...scope, ...taskLines, "", ...renderSecFindings(snapshot)].join("\n"), "info");
             return;

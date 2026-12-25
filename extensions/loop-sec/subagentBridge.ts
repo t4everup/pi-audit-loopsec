@@ -8,6 +8,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { boardSummary, readTaskProposals, taskFor, taskTargetFresh, updateTask } from "./board.js";
 import { listRuns, loadSecIn } from "./store.js";
 import { loadSettings } from "./settings.js";
+import { redactSecrets } from "./redaction.js";
 import type { AuditAgentRole, AuditTask, AuditTaskState } from "./types.js";
 
 type Bus = Pick<ExtensionAPI, "events">["events"];
@@ -21,6 +22,10 @@ function modelName(value: unknown): string | undefined {
   if (typeof value === "string") return value;
   const row = object(value);
   return str(row.provider) && str(row.id) ? `${row.provider}/${row.id}` : str(row.id);
+}
+function safeStatusError(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim()
+    ? redactSecrets(value.replace(/\s+/g, " ")).text.slice(0, 400) : undefined;
 }
 function details(data: unknown): Record<string, unknown> {
   const top = object(data);
@@ -208,6 +213,7 @@ export class SubagentBridge {
     if (nextState === "completed" && !acknowledged && proposals.length === 0) nextState = "blocked";
     const tokens = typeof info.totalTokens === "number" ? info.totalTokens : object(info.totalTokens).total;
     const cost = typeof info.totalCost === "number" ? info.totalCost : object(info.totalCost).costUsd;
+    const failure = safeStatusError(info.error);
     const patch: Partial<AuditTask> = { state: nextState,
       ...(runId ? { subagentRunId: runId } : {}),
       ...(str(info.asyncDir) ? { asyncDir: str(info.asyncDir) } : {}),
@@ -218,6 +224,7 @@ export class SubagentBridge {
         ? `model mismatch: expected ${expected}, actual ${actualModel ?? "unknown"}`
         : nextState === "blocked" && ["complete", "completed"].includes(state ?? "") && !acknowledged && proposals.length === 0
           ? "child completed without a blackboard proposal or runtime extension acknowledgement"
+        : ["failed", "blocked"].includes(nextState) && failure ? `pi-subagents ${state}: ${failure}`
         : state ? `pi-subagents status: ${state}` : "status returned no lifecycle state" };
     if (Object.entries(patch).every(([key, value]) => (task as unknown as Record<string, unknown>)[key] === value)) return task;
     updateTask(projectRoot, task.runDir, task.taskId, patch);
@@ -241,11 +248,12 @@ export class SubagentBridge {
     if (next === "stopped" && object(status.processTerminal).status !== "observed") next = "blocked";
     const tokens = typeof status.totalTokens === "number" ? status.totalTokens : object(status.totalTokens).total;
     const cost = typeof status.totalCost === "number" ? status.totalCost : object(status.totalCost).costUsd;
+    const failure = safeStatusError(status.error);
     updateTask(projectRoot, task.runDir, task.taskId, { state: next,
       ...(actualModel ? { actualModel } : {}),
       ...(typeof tokens === "number" ? { childTokens: tokens } : {}),
       ...(typeof cost === "number" ? { childCostUsd: cost } : {}),
-      note: `recovered ${state} from persisted status of original Pi session ${task.ownerSessionId}; no child was relaunched` });
+      note: `recovered ${state} from original Pi session ${task.ownerSessionId}; no child was relaunched${failure ? `; ${failure}` : ""}` });
   }
 
   async reconcileAll(projectRoot: string, sessionId: string): Promise<void> {
