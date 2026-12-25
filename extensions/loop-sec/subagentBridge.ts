@@ -5,8 +5,8 @@ import * as os from "node:os";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { boardSummary, readTaskProposals, taskFor, taskTargetFresh, updateTask } from "./board.js";
-import { listRuns, loadSecIn, nowIso } from "./store.js";
+import { boardSummary, readTaskProposals, taskFor, taskOutputDirSafe, taskTargetFresh, updateTask } from "./board.js";
+import { listRuns, loadSecIn, nowIso, resolveRunDir } from "./store.js";
 import { loadSettings } from "./settings.js";
 import { redactSecrets } from "./redaction.js";
 import type { AuditAgentRole, AuditTask, AuditTaskState } from "./types.js";
@@ -40,8 +40,9 @@ function statusArtifact(task: AuditTask): Record<string, unknown> {
   try {
     const directory = fs.realpathSync(task.asyncDir);
     const temp = fs.realpathSync(os.tmpdir());
+    const projectState = fs.realpathSync(path.join(task.targetRef.projectRoot, ".pi-loopsec"));
     if (path.basename(directory) !== task.subagentRunId || path.basename(path.dirname(directory)) !== "async-subagent-runs" ||
-        !directory.startsWith(temp + path.sep)) return {};
+        !directory.startsWith(temp + path.sep) && !directory.startsWith(projectState + path.sep)) return {};
     const status = object(JSON.parse(fs.readFileSync(path.join(directory, "status.json"), "utf8")));
     return status.runId === task.subagentRunId && status.sessionId === task.ownerSessionId ? status : {};
   } catch { return {}; }
@@ -159,13 +160,24 @@ export class SubagentBridge {
         { state: "blocked", note: "pi-subagents RPC lacks spawn/status/async completion capabilities" });
       return taskFor(projectRoot, task.runDir, task.taskId)!;
     }
-    try { if (task.outputDir) fs.mkdirSync(task.outputDir, { recursive: true }); }
+    const outputDir = taskOutputDirSafe(projectRoot, task);
+    if (!outputDir) {
+      updateTask(projectRoot, task.runDir, task.taskId, { state: "blocked", note: "task output directory escaped the Pi launch project" });
+      return taskFor(projectRoot, task.runDir, task.taskId) ?? task;
+    }
+    try { fs.mkdirSync(outputDir, { recursive: true }); }
     catch { /* The child may report an output failure. */ }
     const bindings = { "pi-audit-loopsec/1": { version: 1, projectRoot: task.targetRef.projectRoot,
       runDir: task.runDir, taskId: task.taskId, role: task.role, ownerSessionId: task.ownerSessionId } };
+    const runRoot = resolveRunDir(projectRoot, task.runDir);
+    if (!runRoot) {
+      updateTask(projectRoot, task.runDir, task.taskId, { state: "blocked", note: "task run directory is invalid" });
+      return taskFor(projectRoot, task.runDir, task.taskId) ?? task;
+    }
     const params: Record<string, unknown> = { agent: task.role, task: this.taskText(projectRoot, task),
       cwd: projectRoot, context: "fresh", async: true, timeoutMs: loadSettings(projectRoot, task.runDir).settings.subagentTimeoutMs,
-      output: false, extensionBindings: bindings, ...(task.worktree ? { worktree: true } : {}) };
+      output: false, sessionDir: path.join(runRoot, "blackboard", "sessions", task.taskId),
+      extensionBindings: bindings, ...(task.worktree ? { worktree: true } : {}) };
     const reply = await this.call("spawn", params, task.requestId, this.spawnReplyTimeoutMs);
     if (!reply.success) {
       const unknown = reply.error?.code === "rpc_timeout" || reply.error?.code === "rpc_emit_error";

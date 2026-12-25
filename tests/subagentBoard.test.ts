@@ -28,6 +28,7 @@ class MockBus {
   model = "gpt-free/gpt-6.1-sol";
   error?: string;
   spawns = 0;
+  lastSpawnParams?: Record<string, unknown>;
   stops: string[] = [];
   proofState: "observed" | "pending" | "unknown" = "unknown";
   failNextStop = false;
@@ -43,6 +44,7 @@ class MockBus {
       const request = value as { requestId: string; method: string; params: Record<string, unknown> };
       if (request.method === "spawn") {
         this.spawns++;
+        this.lastSpawnParams = request.params;
         assert.equal(request.params.model, undefined);
         assert.equal((request.params.extensionBindings as Record<string, unknown>)["pi-audit-loopsec/1"] !== undefined, true);
         assert.equal(request.params.options, undefined);
@@ -98,6 +100,7 @@ test("delegated task waits without spending plateau; child proposal remains unac
   const task = await bridge.spawn(root, "parent-session", created.value);
   assert.equal(task.state, "running");
   assert.equal(bus.spawns, 1);
+  assert.equal(bus.lastSpawnParams?.sessionDir, path.join(root, ".pi-loopsec", "blackboard", "sessions", task.taskId));
   const repeated = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
     question: "Does handler receive attacker-controlled input?", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
   assert.equal(repeated.ok, false);
@@ -377,6 +380,24 @@ test("a new Pi session can read a terminal artifact without taking over or relau
   assert.equal(bus.spawns, 1);
 });
 
+test("orphan recovery also reads pi-subagents status from this project's runtime directory", async () => {
+  const { root, goalId } = fixture();
+  const bus = new MockBus();
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const created = createAuditTask(root, ".", "parent-session", { role: "skeptic", goalId,
+    question: "Check a synthetic source premise", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  await bridge.spawn(root, "parent-session", created.value);
+  const statusDir = path.join(root, ".pi-loopsec", "runtime", "subagents", "async-subagent-runs", "child-1");
+  fs.mkdirSync(statusDir, { recursive: true });
+  fs.writeFileSync(path.join(statusDir, "status.json"), JSON.stringify({ runId: "child-1", sessionId: "parent-session",
+    state: "complete", steps: [{ model: "gpt-free/gpt-6.1-sol" }],
+    runtimeAcknowledgedExtensions: { ids: ["pi-audit-loopsec-1"] } }));
+  assert.equal(updateTask(root, ".", created.value.taskId, { asyncDir: statusDir }).ok, true);
+  await new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol").reconcileAll(root, "new-session");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.state, "completed");
+});
+
 test("provider failure is recorded with a diagnostic and never retries the child automatically", async () => {
   const { root, goalId } = fixture();
   const bus = new MockBus();
@@ -536,6 +557,29 @@ test("sec_delegate explains stale thread and unbound bash-style E-id references 
   }
   const independent = createAuditTask(root, ".", "parent-session", input);
   assert.equal(independent.ok, true);
+});
+
+test("delegated output directories stay inside Pi's launch project and exp-builder gets a local default", () => {
+  const { root, goalId } = fixture();
+  const outside = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Check a synthetic source function", evidenceIds: [], targetFiles: ["service.c"], constraints: [],
+    outputDir: path.join(os.tmpdir(), "outside-goalsec-output") });
+  assert.equal(outside.ok, false);
+  if (!outside.ok) assert.match(outside.error, /inside the directory where Pi started/);
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-output-escape-"));
+  fs.symlinkSync(outsideRoot, path.join(root, "output-link"));
+  const escaped = createAuditTask(root, ".", "parent-session", { role: "source-flow", goalId,
+    question: "Check a synthetic source function", evidenceIds: [], targetFiles: ["service.c"], constraints: [],
+    outputDir: path.join(root, "output-link", "run") });
+  assert.equal(escaped.ok, false);
+  if (!escaped.ok) assert.match(escaped.error, /inside the directory where Pi started/);
+  const finding = recordFinding(root, { title: "Synthetic test candidate", category: "test-only", file: "service.c", line: 1 });
+  if (!finding.ok) return assert.fail(finding.errors.join("; "));
+  const exp = createAuditTask(root, ".", "parent-session", { role: "exp-builder", goalId,
+    question: "Test only a harmless local fixture output", evidenceIds: [finding.value.id],
+    targetFiles: ["service.c"], constraints: [], testTarget: path.join(root, "service.c") });
+  if (!exp.ok) return assert.fail(exp.error);
+  assert.equal(exp.value.outputDir, path.join(root, ".pi-loopsec", "blackboard", "artifacts", exp.value.taskId));
 });
 
 test("an active pursue round may delegate an independent gate check and names pending proposals", () => {

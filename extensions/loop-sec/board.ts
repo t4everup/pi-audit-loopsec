@@ -50,6 +50,28 @@ function safeRunDirectory(projectRoot: string, runDir: string): string | undefin
   } catch { return undefined; }
 }
 
+function safeProjectOutputDir(projectRoot: string, requested: string): string | undefined {
+  try {
+    const root = fs.realpathSync(projectRoot);
+    const candidate = path.resolve(root, requested);
+    if (!within(root, candidate)) return undefined;
+    let existing = candidate;
+    while (!fs.existsSync(existing)) {
+      const parent = path.dirname(existing);
+      if (parent === existing) return undefined;
+      existing = parent;
+    }
+    const ancestor = fs.realpathSync(existing);
+    if (!within(root, ancestor)) return undefined;
+    const canonical = path.resolve(ancestor, path.relative(existing, candidate));
+    return within(root, canonical) ? canonical : undefined;
+  } catch { return undefined; }
+}
+
+export function taskOutputDirSafe(projectRoot: string, task: AuditTask): string | undefined {
+  return task.outputDir ? safeProjectOutputDir(projectRoot, task.outputDir) : undefined;
+}
+
 function projectFileStamp(projectRoot: string, file: string): BoardResult<{ file: string; absolute: string; sha256: string }> {
   try {
     if (typeof file !== "string" || !file.trim() || file.split(/[\\/]/).includes("..")) {
@@ -206,8 +228,8 @@ export function createAuditTask(projectRoot: string, runDir: string, ownerSessio
   const files = [...new Map(stampedFiles.filter((item): item is { ok: true; value: { file: string; absolute: string; sha256: string } } => item.ok)
     .map((item) => [item.value.file, { file: item.value.file, sha256: item.value.sha256 }])).values()];
   if (input.role === "exp-builder" && (!input.evidenceIds.some((id) => /^F-/.test(id)) ||
-      !input.testTarget?.trim() || !input.outputDir?.trim())) {
-    return { ok: false, error: "exp-builder needs an existing F-id, a specific test target and an output directory" };
+      !input.testTarget?.trim())) {
+    return { ok: false, error: "exp-builder needs an existing F-id and a specific local test target; outputDir defaults to this run's artifact directory" };
   }
   if (input.worktree) {
     if (!fs.existsSync(path.join(projectRoot, ".git"))) return { ok: false, error: "worktree requires a Git target" };
@@ -228,11 +250,10 @@ export function createAuditTask(projectRoot: string, runDir: string, ownerSessio
   const at = nowIso();
   const taskId = `D-${String(seq).padStart(4, "0")}`;
   const runBase = safeRunDirectory(projectRoot, runDir)!;
-  const outputDir = input.outputDir?.trim()
-    ? path.resolve(projectRoot, input.outputDir.trim())
-    : path.join(runBase, "blackboard", "artifacts", taskId);
-  if (!within(path.resolve("/tmp"), outputDir) && !within(path.join(runBase, "blackboard", "artifacts"), outputDir)) {
-    return { ok: false, error: "outputDir must be under /tmp or this run's blackboard artifacts" };
+  const outputDir = safeProjectOutputDir(projectRoot, input.outputDir?.trim() ||
+    path.join(runBase, "blackboard", "artifacts", taskId));
+  if (!outputDir) {
+    return { ok: false, error: "outputDir must be inside the directory where Pi started; omit it to use this run's blackboard artifacts" };
   }
   const task: AuditTask = { version: 1, taskId, runDir, goalId: input.goalId,
     ...(input.threadId ? { threadId: input.threadId } : {}), role: input.role, question,
@@ -340,6 +361,7 @@ export function postTaskProposal(projectRoot: string, runDir: string, taskId: st
   if (!task || !outbox || !snapshot || task.role !== role || !ACTIVE_STATES.includes(task.state)) {
     return { ok: false, error: "this child does not own an active task in the bound run" };
   }
+  if (!taskOutputDirSafe(projectRoot, task)) return { ok: false, error: "task output directory escaped the Pi launch project" };
   if (!taskTargetFresh(projectRoot, task)) return { ok: false, error: "target changed since delegation; task is stale" };
   if (!input.summary?.trim() || input.summary.length > 4_000 ||
       !["supported", "refuted", "unresolved", "blocked"].includes(input.verdict) ||
@@ -451,6 +473,7 @@ export function reviewProposal(projectRoot: string, runDir: string, proposalId: 
     .find((item) => item.proposalId === proposalId);
   if (!snapshot || !proposal || !reason.trim()) return { ok: false, error: "proposal or review reason missing" };
   const task = snapshot.auditTasks.find((item) => item.taskId === proposal.taskId)!;
+  if (!taskOutputDirSafe(projectRoot, task)) return { ok: false, error: "task output directory escaped the Pi launch project" };
   if (!taskTargetFresh(projectRoot, task) ||
       proposal.locations.some((item) => !artifactHashMatches(projectRoot, item.file, item.sha256))) {
     return { ok: false, error: "target changed; proposal must be reviewed against fresh evidence" };

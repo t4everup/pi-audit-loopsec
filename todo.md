@@ -336,3 +336,13 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 **实施**：先备份原 settings 到权限 600 的 `/tmp/pi-settings-before-loopsec-git.json`，核对 HTTPS 远端 HEAD 为 `991b761`；执行 `pi install https://github.com/t4everup/pi-audit-loopsec` 更新缓存与运行依赖，再执行 `pi remove /home/ubuntu/ai/pi-audit-loopsec`。全局 packages 现在只含一个 goalsec 项，即用户指定 URL；Git 缓存位于 `/home/ubuntu/.pi/agent/git/github.com/t4everup/pi-audit-loopsec`。五个子 agent 的 `subagentOnlyExtensions` 已从本地开发目录同步改指此缓存内 `extensions/loop-sec/board-child.ts`，源定义与安装定义逐一核对一致；严格 `gpt-free/gpt-6.2-sol` 模型映射未动。更新配置目录 README 与 retrofit 文档，仓库 README 改为 URL 安装和 `pi update` 操作。
 
 **验收**：`pi list` 只列出 GitHub URL 一项 goalsec；Pi 全局离线 RPC 注册 `/goalsec` 和 `/loopsec` 各一份。无敏感 `/tmp/goalsec-remote-package-upiivqad` 实测从 Git 缓存导入主工具并用同一缓存的 child-only 扩展启动 `source-flow`：实际模型 `gpt-free/gpt-6.2-sol`、子端确认成功、任务自然 `complete`、1 条 `external-entry` 提议回传。当前打开的 Pi 交互会话仍需 `/reload`；以后 GitHub 新提交发布后先 `pi update https://github.com/t4everup/pi-audit-loopsec` 再 `/reload`，否则 Pi 继续运行旧缓存。
+
+#### 2026-12-25 / A-019 / P1：子 agent 运行文件归到 Pi 启动目录，主会话保持全局默认
+
+**用户范围修正**：用户希望从 `/home/ubuntu/abc` 启动 Pi 时，挖掘产生的子 agent 文件写在该目录下；随后明确 Pi **主会话**继续使用默认 `~/.pi/agent/sessions` 没问题，重点是子 agent 不要在 `/tmp` 四散落盘。本条覆盖最初考虑把主会话 sessionDir 也重定向的方案；不得设置全局 `sessionDir` 或 `PI_CODING_AGENT_SESSION_DIR`。
+
+**实施**：新增 `scripts/pi-cwd-output.sh` 供本机 `/home/ubuntu/a_tools/bin/pi` 启动器使用。它在 Pi 的 Node 进程加载 pi-subagents 前，根据启动目录设定 `PI_SUBAGENTS_TEMP_ROOT=<cwd>/.pi-loopsec/runtime/subagents`、`TMPDIR=<cwd>/.pi-loopsec/runtime/tmp`、`PI_SUBAGENTS_WORKTREE_DIR=<cwd>/.pi-loopsec/runtime/worktrees`，并让子进程沿用同一启动根目录；包管理命令维持原本行为。主 Pi 会话设置不改。goalsec 的 `subagentBridge.spawn` 另给每个 D-id 显式传 `<cwd>/.pi-loopsec/runs/<run>/blackboard/sessions/<D-id>`，使子会话和默认子产物跟审计运行同目录。`exp-builder` 不传 `outputDir` 时默认运行内 `blackboard/artifacts/<D-id>`；显式目录须在 Pi 启动目录内，符号链接逃逸被拒。重启对账既支持旧 `/tmp` 状态路径，也支持新的项目内 async 状态路径。已安装及源 `reverse` 定义的 `/tmp` 后备说明改为 `$TMPDIR`。
+
+**已做的确定性验证**：从全新 `/tmp/goalsec-runtime-paths-xaup0uwr` 经新启动器进入真实 Pi RPC，探针确认主会话仍落在 `~/.pi/agent/sessions`，而子任务 async 根和 `TMPDIR` 均在启动目录；子运行会话路径、默认产物、外部目录/符号链接拒绝和项目内状态恢复的回归通过。尚需在提交、GitHub 包更新并安装本机启动器后，再发起一次真实子 agent 以核对 asyncDir/sessionFile/outbox 全部归到当前目录。
+
+**边界**：这控制 goalsec/正常 pi-subagents 的默认运行文件，不是 OS 沙箱。Pi 的 `bash`、`write/edit` 或第三方工具若被明确要求写 `/tmp`、用户家目录或别的绝对路径，插件在保持工具自由的前提下不能强制改写；外部工具凭据、Pi 包缓存和主 Pi 会话继续使用各自的全局路径。报告和任务卡应引导新生成产物使用当前运行的 `artifacts/`，不能把“默认归档”宣传成任意命令的硬隔离。
