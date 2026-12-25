@@ -290,3 +290,28 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 **测试及结果**：在新建无敏感 `/tmp/goalsec-current-model-85kijn_p/service.c` 上，通过真实 Pi RPC 调用插件注册的 `sec_delegate` 派发 `source-flow`。它建立 `D-0001`、启动 pi-subagents 运行 `9a724eb2-3b1a-4cd9-8407-052b01481017`，实际模型为 `gpt-free/gpt-6.2-sol`，子端扩展确认 ID `pi-audit-loopsec-1`。子会话实际调用 `sec_board_read`、读取目标文件、调用 `sec_board_post`；pi-subagents 终态 `complete`，进程终止证明为 `observed`，goalsec 任务同步 `completed`。outbox 有 1 条绑定 `D-0001`、定位到 `service.c` 的 `unresolved` 提议；正式采纳记录仍为 0，目标未因子任务完成而自动达成。测试脚本只读取状态元数据，结束后无测试进程遗留。
 
 **当前结论与后续**：当前配置已证明可以实际启动子 agent 并完成一条黑板读/发布闭环。测试命令直接调用 `sec_delegate` 的真实工具实现，不证明主模型在一般 `/goalsec` 轮次中一定会自主选择委派。下一步按需验证 `reverse`、`chain`、`skeptic`、`exp-builder` 各自的工具/产物/PoC 边界，以及真实多任务并发、pause/resume/stop、父会话重开；这些不能从单个 `source-flow` 正例外推。
+
+#### 2026-12-25 / A-016 / P0-P2：五角色与子任务生命周期实测后的整改清单
+
+**测试条件**：用户当前五角色均映射 `gpt-free/gpt-6.2-sol`，严格 `modelScope` 保持开启；每次通过真实 Pi RPC 调用插件注册的 `sec_delegate`，未覆盖子任务模型。测试目标均为新建 `/tmp` 无敏感 C 源码与小 ELF；没有修改用户原始审计目录。测试命令直接调用真实工具实现，不能代替“主模型在普通 `/goalsec` 轮次会自主选用委派”的评测。下面的 `supported/refuted/reproduced` 均是**未采纳提议的字段**，不代表正式漏洞或目标达成。
+
+**五角色结果**：
+
+| 角色 | 实测结果 | 证据边界 |
+|---|---|---|
+| `source-flow` | A-015 已完成，读板、读原件、发布 1 条 `unresolved` 提议，任务 `completed` | 提议未自动采纳，目标未达成 |
+| `reverse` | 深度 ELF 任务第一次调用 `sec_board_post` 两次，但项目内绝对文件路径被拒、120 秒超时；相对路径重测在时限内未发布、仍超时；缩成一次 ELF 格式检查后 `completed` 并发布 1 条 `unresolved` | 角色/逆向工具/黑板能工作，复杂逆向任务交接尚未通过；见 `/tmp/goalsec-reverse-v14belrc`、`/tmp/goalsec-reverse-connectivity-3olbo49n` |
+| `chain` | `completed`，读板并发布 1 条 `supported`，正文只支持内部 handler→sink，明确外部入口缺失 | 它仍填入 `experimentOutcome=reproduced`，此字段不应由非 PoC 角色声明；见 `/tmp/goalsec-chain-nwdxjtif` |
+| `skeptic` | `completed`，读板并发布 1 条 `refuted`，指出只有本地 argv→puts，不能成立远程 RCE | 它仍填入 `experimentOutcome=untested`，同属角色字段越界；见 `/tmp/goalsec-skeptic-rs8pf1jv` |
+| `exp-builder` | 第一次本地 PoC 脚本/日志已生成，但绝对路径及派生产物混进 `locations` 后发布被拒、120 秒超时；相对原件坐标重测成功发布 1 条 `unresolved`、`experimentOutcome=reproduced` 与两件本地产物，之后仍超时，任务记 `failed` | 可复现的是本地 argv 输出，不是 RCE；有效 P-id 因任务最终 failed 暂不能走现有 accept 门；见 `/tmp/goalsec-exp-builder-retry-fhn244l_` |
+
+**生命周期结果**：两个独立任务 `chain`/`skeptic` 并发完成，各自 outbox 中的 P-id 均匹配原 D-id；真实 pause→resume 成功，父轮次锁释放，原件哈希不变（`/tmp/goalsec-lifecycle-concurrency-pause-p0ns6udj`）。父 Pi 会话退出后，`source-flow` 子任务继续完成并写提议；新 Pi 会话只读持久 status 恢复同一任务为 `completed`，没有重复启动（`/tmp/goalsec-lifecycle-restart-r81qu_ar`）。主会话另在已完成样本上写 O-id，再通过真实 `sec_tasks accept` 关联 P-id；报告写出、goal 仍未达成。相反，对 `exp-builder` 的 failed 任务，即使已有完整 P-id 和新 O-id，真实 `sec_tasks accept` 仍返回“需要 completed task”，没有建立审阅记录。stop 测试则发现正式桥接器传 `stop({ids:[runId]})`，实际公开 RPC 需要单个 `id`/`runId`：无论紧接 spawn 或等到 running，均返回找不到异步运行，子任务继续运行。测试专用 `stop({id:runId})` 返回 `stopping` 并使任务/子状态变 `stopped`；在父 Pi 继续保持 15 秒后，`processTerminal` 仍为 `unknown`（`/tmp/goalsec-stop-proof-i5np4h1l`），不能把 stop 回执或 stopped 字样当成独立进程终止证明。
+
+**按优先级整改（先修证据和生命周期正确性，再优化效率）**：
+
+1. **P0 / 修正 stop RPC 参数及终止判定**（`subagentBridge.ts`、`index.ts`）：改为公开 RPC 的单个 `id`，只停止当前 goalsec 运行登记且由本父会话拥有的任务；`stopping` 只算请求回执。状态 `stopped` 但 `processTerminal` 未 `observed` 时在任务/报告显式标注“终止未独立证明”，后续 status/进程终止事件对账。用 queued、running、已完成、丢回复、未知证明成对测试，并做一次真实 stop 复测。
+2. **P0 / 修正黑板坐标与派生产物模型**（`board.ts`、`board-child.ts`、任务卡）：允许项目根内的绝对路径经 `realpath` 安全归一化为相对路径，继续拒绝路径逃逸、符号链接逃逸和哈希变化。`locations` 表示原件源码/二进制证据；PoC 脚本、日志只放受控 `artifactPaths`（或单独的派生位置字段），不得混作原件坐标。错误返回应指出第几个 `locations.file` 与具体原因，避免模型对同一无效参数重复尝试。用 reverse/exp-builder 的真实失败参数做回归。
+3. **P1 / 允许审阅失败任务留下的有效提议**（`board.ts`、`sec_tasks`、报告）：`exp-builder` 已发出有效 P-id 却在结束前超时；任务失败与提议是否可被主会话独立复核是两回事。允许对 failed/blocked/stopped 任务的完整、当前哈希匹配提议进行显式审阅，但必须记录“子任务未完成”、主会话新增的正式 O/F/S/E/B、PoC 原始输出和复核理由；不得因部分提议自动标记 reproduced 或达成 goal。
+4. **P1 / 按角色约束提议字段与结论作用域**（`board-child.ts`、`types.ts`、报告）：只有 `exp-builder` 能填写 `experimentOutcome`；`source-flow/reverse/chain/skeptic` 提交此字段应给明确错误或不向其暴露。给提议增加被核验的具体命题/范围，避免把 `chain` 的“内部调用 supported”读作“外部 RCE supported”。本地 argv/puts 的 `reproduced` 只描述本地观察，不升级为目标效果。
+5. **P1 / 改善长逆向与 PoC 任务的交接**（任务卡、子端工具、预算）：深度 reverse 两次到 120 秒仍未完成，exp-builder 发布 P-id 后继续耗时至超时。把大逆向拆成一个可答问题，支持先发布阶段性 `unresolved`/地址线索，再继续；成功发布后的工具反馈明确提示收束并返回，不封锁子 agent 原有工具。测“首次黑板提议耗时、失败工具重复率、完成率、子模型 token/费用”，再决定默认超时和预算。
+6. **P2 / 普通 `/goalsec` 自主委派评测**：以上通过测试探针直接调用真实 `sec_delegate`，尚未证明主模型能从 `sec_research` 缺口自行挑角色、组织任务、审阅提议和转入下一轮。用排除旧答案的干净目标和受控预算测这个闭环，分别统计任务完成、提议采纳、正式发现与 goal 达成，不用小 C fixture 推断漏洞召回率。
