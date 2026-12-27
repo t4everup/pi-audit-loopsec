@@ -44,6 +44,11 @@ test("a compiled target remains in scope until a recorded analysis and binary ve
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-target-"));
   fs.writeFileSync(path.join(cwd, "service"), Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
   assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "audit", goals: [] }).ok, true);
+  // The test is about analysis provenance, not which reverse tools happen to be
+  // installed on the host. Keep the artifact in the pending lane on every OS.
+  const manifest = readTargetManifest(cwd);
+  assert.ok(manifest);
+  saveTargetManifest(cwd, { ...manifest, artifacts: manifest.artifacts.map((item) => ({ ...item, toolAvailable: true })) });
   const before = goalAuditReadiness(loadSec(cwd).snapshot, cwd);
   assert.match(before.pending.join(" "), /编译产物尚无/);
   const run = await runExecution(cwd, { program: "/usr/bin/file", args: ["service"], purpose: "inspect", inputFiles: ["service"] });

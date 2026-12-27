@@ -38,6 +38,8 @@
       "revision": "c3a0c906e5efb8c16b246ea74ee11ed593197116",
       "defaultRoot": "/private/tmp/loopsec-benchmark-kotlin-vuln",
       "impacts": ["rce-arbitrary", "file-write", "sqli"],
+      "broadScope": { "objective": "全面审计项目安全问题", "language": "kotlin", "expectedModule": "src",
+        "expectedCategories": ["auth", "injection", "file", "serialization", "frontend", "configuration", "business-logic"] },
       "sites": [
         { "capability": "entry", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 61, "expected": "relevant", "why": "http4k binds the /exec route" },
         { "capability": "entry", "file": "src/main/kotlin/com/example/HelloWorld.kt", "line": 76, "expected": "relevant", "why": "http4k binds the /touch_file route" },
@@ -68,6 +70,8 @@
       "revision": "38a8f98982d8055279709e1db1278d48be562412",
       "defaultRoot": "/private/tmp/loopsec-benchmark-kotlin-safe",
       "impacts": ["rce-arbitrary", "file-write", "sqli"],
+      "broadScope": { "objective": "全面审计项目安全问题", "language": "kotlin", "expectedModule": "complete-kotlin",
+        "expectedCategories": ["auth", "injection", "file", "serialization", "frontend", "configuration", "business-logic"] },
       "sites": [
         { "capability": "entry", "file": "complete-kotlin/src/main/kotlin/com/example/springboot/HelloController.kt", "line": 9, "expected": "relevant", "why": "Spring GET mapping is an actual entry" },
         { "capability": "rce", "file": "complete-kotlin/src/main/kotlin/com/example/springboot/HelloController.kt", "line": 10, "expected": "irrelevant", "why": "The handler returns a constant greeting" }
@@ -128,6 +132,8 @@
       "revision": "4f87215ab661ec07a269ca4735a2bb6adc152e2f",
       "defaultRoot": "/private/tmp/loopsec-benchmark-rust-vuln",
       "impacts": ["rce-arbitrary", "sqli"],
+      "broadScope": { "objective": "全面审计项目安全问题", "language": "rust", "expectedModule": "src",
+        "expectedCategories": ["auth", "injection", "file", "serialization", "frontend", "configuration", "business-logic"] },
       "sites": [
         { "capability": "rce", "file": "src/cmdi.rs", "line": 12, "expected": "relevant", "why": "The command is sh -c with a formatted request host" },
         { "capability": "rce", "file": "src/cmdifixed.rs", "line": 16, "expected": "irrelevant", "why": "Fixed variant runs ping with separately passed argument, no shell" },
@@ -151,6 +157,8 @@
       "revision": "0f6a068652819c2e11b7e78c58ca1f04dbd8ce5e",
       "defaultRoot": "/private/tmp/loopsec-benchmark-rust-safe",
       "impacts": ["rce-arbitrary", "sqli"],
+      "broadScope": { "objective": "全面审计项目安全问题", "language": "rust", "expectedModule": "server",
+        "expectedCategories": ["auth", "injection", "file", "serialization", "frontend", "configuration", "business-logic"] },
       "sites": [
         { "capability": "sqli", "file": "server/src/storage.rs", "line": 136, "expected": "irrelevant", "why": "sqlx::query builds a query from a fixed SQL string with bind parameters" }
       ],

@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 
 import { sourceCandidateInventory } from "../extensions/loop-sec/sourceInventory.js";
+import { discoverTarget } from "../extensions/loop-sec/targetManifest.js";
+import { scopePlan } from "../extensions/loop-sec/scopeReview.js";
 import { verifyStaticAnonymousEntry } from "../extensions/loop-sec/authBoundary.js";
 import { verifyDeferredCallHop, verifyDirectCallHop, verifyLocalFlowHop, verifyStoredFileHop,
   verifyStaticPublicEntry, verifyTerminalImpact, type PathPoint, type TransferDescriptor } from "../extensions/loop-sec/pathVerifier.js";
@@ -15,8 +17,10 @@ interface Chain { from: PathPoint; to: PathPoint; carrier: string; connected: bo
   kind?: "call" | "flow" | "storage" | "trigger"; transfer?: TransferDescriptor }
 interface Terminal { point: PathPoint; impact: string; received: string; expected: "supported" | "unknown"; why: string }
 interface AnonymousEntry { point: PathPoint; expected: "supported" | "unknown"; why: string }
+interface BroadScope { objective: string; language: string; expectedModule: string; expectedCategories: string[] }
 interface Project { id: string; repository: string; revision: string; defaultRoot: string; impacts: string[];
-  sites: Site[]; chains: Chain[]; terminals?: Terminal[]; anonymousEntries?: AnonymousEntry[]; negativeScope?: string }
+  sites: Site[]; chains: Chain[]; terminals?: Terminal[]; anonymousEntries?: AnonymousEntry[];
+  broadScope?: BroadScope; negativeScope?: string }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(here, "real-projects.json"), "utf8")) as { projects: Project[] };
@@ -78,6 +82,25 @@ const results = manifest.projects.map((project) => {
     return { ...entry, registration: registration.status, verdict: result.status, reason: result.reason };
   });
   const verificationMs = Math.round((performance.now() - verificationStart) * 100) / 100;
+  const broadScopeResult = project.broadScope ? (() => {
+    const began = performance.now();
+    const expected = project.broadScope!;
+    const manifest = discoverTarget(root, 8_000, expected.objective);
+    const plan = scopePlan(manifest, expected.objective);
+    const categories = plan.filter((item) => item.kind === "category").map((item) => item.name);
+    const modules = plan.filter((item) => item.kind === "module").map((item) => item.name);
+    return {
+      objective: expected.objective, language: expected.language,
+      detectedLanguageFiles: manifest.sourceLanguages[expected.language] ?? 0,
+      expectedModule: expected.expectedModule,
+      moduleFound: modules.includes(expected.expectedModule),
+      expectedCategories: expected.expectedCategories,
+      missingCategories: expected.expectedCategories.filter((category) => !categories.includes(category)),
+      plannedModules: modules, plannedCategories: categories,
+      manifestTruncated: manifest.truncated,
+      scopePlanMs: Math.round((performance.now() - began) * 100) / 100,
+    };
+  })() : undefined;
   const relevant = siteResults.filter((site) => site.expected === "relevant");
   const irrelevant = siteResults.filter((site) => site.expected === "irrelevant");
   return {
@@ -101,13 +124,14 @@ const results = manifest.projects.map((project) => {
     anonymousOverclaims: { wrong: anonymousResults.filter((entry) => entry.expected === "unknown" && entry.verdict === "supported").length,
       total: anonymousResults.filter((entry) => entry.expected === "unknown").length },
     siteResults, chainResults, terminalResults, anonymousResults,
+    ...(broadScopeResult ? { broadScopeResult } : {}),
     ...(project.negativeScope ? { negativeScope: project.negativeScope } : {}),
   };
 });
 
 process.stdout.write(JSON.stringify({
-  kind: "source-check-benchmark", benchmarkRevision: 4,
-  note: "Candidate review noise is not a reported vulnerability false-positive rate. scanMs and verificationMs exclude model reasoning and full audit time.",
+  kind: "source-check-benchmark", benchmarkRevision: 5,
+  note: "Candidate review noise is not a reported vulnerability false-positive rate. Broad-scope planning checks only that a labeled module and category checklist exists, not that the categories were actually audited. scanMs and verificationMs exclude model reasoning and full audit time.",
   results,
 }, null, 2) + "\n");
 
@@ -121,7 +145,10 @@ if (check) {
     result.candidateRecall.found !== result.candidateRecall.total ||
     result.chainMisses.missed > 0 || result.chainMisconnections.wrong > 0 ||
     result.terminalMisses.missed > 0 || result.terminalOverclaims.wrong > 0 ||
-    result.anonymousMisses.missed > 0 || result.anonymousOverclaims.wrong > 0));
+    result.anonymousMisses.missed > 0 || result.anonymousOverclaims.wrong > 0 ||
+    (result.broadScopeResult && (result.broadScopeResult.detectedLanguageFiles < 1 ||
+      !result.broadScopeResult.moduleFound || result.broadScopeResult.missingCategories.length > 0 ||
+      result.broadScopeResult.manifestTruncated))));
   if (missing.length > 0 || regressions.length > 0) {
     process.stderr.write(`Language benchmark regression: ${[...missing, ...regressions.map((item) => item.project)].join(", ")}\n`);
     process.exitCode = 1;

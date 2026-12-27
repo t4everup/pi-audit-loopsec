@@ -98,6 +98,7 @@ test("an already executed Pi bash result gains an E-id without inventing input p
 test("passive bash word matches cannot clear compiled artifact scope; explicit sec_exec inputs can", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-bash-artifact-"));
   fs.writeFileSync(path.join(cwd, "service"), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0]));
+  fs.writeFileSync(path.join(cwd, "file"), "#!/bin/sh\nprintf 'inspected service\\n'\n", { mode: 0o755 });
   const started = startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "audit service", goals: [] });
   assert.equal(started.ok, true);
   const manifest = discoverTarget(cwd, 100, "audit service");
@@ -116,6 +117,12 @@ test("passive bash word matches cannot clear compiled artifact scope; explicit s
   assert.equal(declaredOnly.value.inputHashes[0]?.file, "service");
   assert.match(pending(), /编译产物尚无带输入指纹的工具分析记录/,
     "declaring inputFiles is not proof that an arbitrary executable analyzed the artifact");
+  const fakeAnalyzer = await runExecution(cwd, { program: "./file", args: ["service"],
+    purpose: "inspect", inputFiles: ["service"] });
+  if (!fakeAnalyzer.ok) return assert.fail(fakeAnalyzer.error);
+  assert.equal(fakeAnalyzer.value.exitCode, 0);
+  assert.match(pending(), /编译产物尚无带输入指纹的工具分析记录/,
+    "a target-controlled executable named like an analyzer is not independent analysis evidence");
   const inspected = await runExecution(cwd, { program: "/usr/bin/file", args: ["service"],
     purpose: "inspect", inputFiles: ["service"] });
   if (!inspected.ok) return assert.fail(inspected.error);

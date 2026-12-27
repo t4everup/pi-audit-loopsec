@@ -6013,6 +6013,10 @@ test("a goal stays open when two real evidenced locations have no call or data h
   assert.equal(goalStates(disconnected, [goal.value], cwd)[0]!.met, false);
   assert.match(closestToGoal(disconnected, goal.value, cwd)!.gaps.join("; "), /源码关系未证实/);
   fs.writeFileSync(path.join(cwd, "routes.ts"), 'import { handler } from "./sink";\napp.get("/run", handler);\n');
+  assert.equal(updateFinding(cwd, finding.value.id, { path: supportedGoalPath(cwd, [
+    { file: "routes.ts", line: 2, detail: "route now binds the handler" },
+    { file: "sink.ts", line: 1, detail: "handler executes request" },
+  ], "req") }).ok, true);
   assert.equal(goalStates(loadSec(cwd).snapshot, [goal.value], cwd)[0]!.met, true);
   const connected = loadSec(cwd).snapshot.findings.find((item) => item.id === finding.value.id)!.path!;
   assert.equal(updateFinding(cwd, finding.value.id, { path: [{ ...connected[0]!, toNext: {
@@ -8992,6 +8996,10 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
     i === 9 ? "def handle(value): exec(value)" : `# line ${i + 1}`).join("\n"));
   fs.writeFileSync(path.join(cwd, "deploy.conf"), "service=on\nlisten=0.0.0.0\npublic=true\n");
   fs.writeFileSync(path.join(cwd, "manifest.yml"), "name: fixture\nversion: 1.2.3\nsource: pinned\nmatch: true\n");
+  assert.equal(updateFinding(cwd, direct.value.id, { path: supportedGoalPath(cwd, [
+    { file: "routes.py", line: 5, detail: "current public route" },
+    { file: "sink.py", line: 10, detail: "current interpreter call" },
+  ], "value") }).ok, true);
   const deployedNow = recordObservation(cwd, { text: "The currently readable deployment file confirms a public listener",
     location: { file: "deploy.conf", line: 3 } });
   const baselineNow = recordObservation(cwd, { text: "The currently readable manifest ties version 1.2.3 to this fixture",

@@ -337,6 +337,9 @@ function pythonModulePath(projectRoot: string, fromFile: string, module: string)
   return path.resolve(base, ...parts) + ".py";
 }
 
+/** Braceless PHP control statements can guard the next line while brace depth stays zero. */
+const PHP_CONTROL_BEFORE = /\b(?:if|elseif|else|for|foreach|while|do|switch|try|catch)\b\s*(?:\(|:|\b)/i;
+
 function phpRequiredFile(projectRoot: string, from: PathPoint, to: PathPoint,
   source: SourceFile, target: SourceFile): boolean {
   const caller = enclosingDefinition(source, from.line - 1);
@@ -351,7 +354,8 @@ function phpRequiredFile(projectRoot: string, from: PathPoint, to: PathPoint,
   if (!matched || !/^\s*require_once\s*(?:\(\s*)?__DIR__\s*\./.test(source.codeLines[index] ?? "")) return false;
   const preceding = source.codeLines.slice(0, index).join("\n");
   const depth = [...preceding].reduce((sum, char) => sum + (char === "{" ? 1 : char === "}" ? -1 : 0), 0);
-  if (depth !== 0 || /\b(?:return|exit|die|goto)\s*(?:\(|;|\b)/.test(preceding)) return false;
+  if (depth !== 0 || PHP_CONTROL_BEFORE.test(preceding) ||
+      /\b(?:return|exit|die|goto)\s*(?:\(|;|\b)/.test(preceding)) return false;
   const relative = matched[2]!.startsWith("/") ? `.${matched[2]}` : matched[2]!;
   try {
     const required = fs.realpathSync(path.resolve(projectRoot, path.dirname(from.file), relative));
@@ -600,7 +604,8 @@ function phpTopLevelSessionStart(source: SourceFile, beforeLine: number): number
   const index = starts[0]!;
   const before = source.codeLines.slice(0, index).join("\n");
   const depth = [...before].reduce((sum, char) => sum + (char === "{" ? 1 : char === "}" ? -1 : 0), 0);
-  return depth === 0 && !/\b(?:return|exit|die|goto)\s*(?:\(|;|\b)/.test(before) ? index : undefined;
+  return depth === 0 && !PHP_CONTROL_BEFORE.test(before) &&
+    !/\b(?:return|exit|die|goto)\s*(?:\(|;|\b)/.test(before) ? index : undefined;
 }
 
 /** Bind one literal PHP session key across files; same client session and HTTP reachability remain separate premises. */

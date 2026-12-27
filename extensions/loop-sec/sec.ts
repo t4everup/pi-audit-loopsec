@@ -51,7 +51,7 @@ import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.js"
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { SEC_STATE_DIR_NAME, appendSecEvent, loadSec, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
+import { SEC_STATE_DIR_NAME, appendSecEvent, listRuns, loadSec, loadSecIn, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
@@ -1488,14 +1488,25 @@ function locatedChain(f: SecFinding): boolean {
     typeof step.line === "number" && Number.isInteger(step.line) && step.line > 0);
 }
 
-function reproducedWithCurrentProvenance(f: SecFinding, projectRoot?: string): boolean {
+function executionForSnapshot(projectRoot: string, snapshot: TreeSnapshot | undefined,
+  executionId: string): ExecutionRecord | undefined {
+  if (!snapshot?.loop) return readExecutions(projectRoot).find((item) => item.id === executionId);
+  const matching = listRuns(projectRoot).filter((run) => {
+    const loop = loadSecIn(projectRoot, run.dir)?.snapshot.loop;
+    return loop?.startedAt === snapshot.loop!.startedAt && loop?.objective === snapshot.loop!.objective &&
+      loop?.projectStamp === snapshot.loop!.projectStamp;
+  });
+  return matching.length === 1 ? readExecutions(projectRoot, matching[0]!.dir).find((item) => item.id === executionId) : undefined;
+}
+
+function reproducedWithCurrentProvenance(f: SecFinding, projectRoot?: string, snapshot?: TreeSnapshot): boolean {
   const verification = f.verification;
   if (verification?.verdict !== "reproduced" || verification.proofEligible === false) return false;
   if (!projectRoot) return true;
   if (verification.targetFingerprint && f.location &&
       sourceFileFingerprint(projectRoot, f.location.file) !== verification.targetFingerprint) return false;
   if (!verification.executionId) return true;
-  const execution = readExecutions(projectRoot).find((item) => item.id === verification.executionId);
+  const execution = executionForSnapshot(projectRoot, snapshot, verification.executionId);
   if (!execution) return false;
   // Old passive Pi bash records could infer target hashes from words in the command.
   // readExecutions now masks those hashes; a historical reproduced verdict cannot
@@ -1511,12 +1522,16 @@ function verifyPathEdge(projectRoot: string, from: SecFindingStep, to: SecFindin
   }
   const source = { file: from.file, line: from.line };
   const target = { file: to.file, line: to.line };
+  if (link.kind === "storage" && link.transfer?.product === "php-session-value") {
+    const stored = verifyPhpSessionValueHop(projectRoot, source, target, link.carrier, link.transfer);
+    return stored.status === "supported"
+      ? { status: "unknown", reason: `${stored.reason}；尚未独立证明后续 HTTP 入口可达且复用同一 session ID` }
+      : stored;
+  }
   return link.kind === "flow" && link.transfer?.product === "auth-state"
     ? verifyAuthBypassFlowHop(projectRoot, source, target, link.carrier, link.transfer)
     : link.kind === "flow" ? verifyLocalFlowHop(projectRoot, source, target, link.carrier)
-    : link.kind === "storage" && link.transfer?.product === "php-session-value"
-      ? verifyPhpSessionValueHop(projectRoot, source, target, link.carrier, link.transfer)
-      : link.kind === "storage" ? verifyStoredFileHop(projectRoot, source, target, link.carrier, link.transfer)
+    : link.kind === "storage" ? verifyStoredFileHop(projectRoot, source, target, link.carrier, link.transfer)
       : link.kind === "trigger" ? verifyDeferredCallHop(projectRoot, source, target, link.carrier, link.transfer)
         : verifyDirectCallHop(projectRoot, source, target, link.carrier);
 }
@@ -1594,6 +1609,9 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
       const observation = snapshot.observations.find((item) => item.id === id);
       const component = snapshot.findings.find((item) => item.id === id && item.id !== f.id &&
         !item.pursuitClosed && (item.assumptions ?? []).length === 0 && (item.blockers ?? []).length === 0);
+      if (projectRoot && (observation || component) && !sourceEvidenceExists(snapshot, projectRoot, id)) {
+        invalidEvidence = true;
+      }
       const locations = observation?.location ? [observation.location] :
         component ? [component.location, ...(component.path ?? [])] : [];
       const atFrom = locations.some((location) => at(location, from));
@@ -1611,7 +1629,7 @@ function goalPathGaps(f: SecFinding, snapshot: TreeSnapshot, projectRoot?: strin
       const observation = snapshot.observations.find((item) => item.id === id);
       return Boolean(observation?.location && observation.location.file === link.transfer!.trigger!.file &&
         observation.location.line === link.transfer!.trigger!.line &&
-        (!projectRoot || sourceCoordinateExists(projectRoot, observation.location.file, observation.location.line)));
+        (!projectRoot || sourceEvidenceExists(snapshot, projectRoot, id)));
     })) gaps.push(`第 ${index + 1}→${index + 2} 跳缺少独立的触发点证据`);
     if (projectRoot && from.file && from.line && to.file && to.line) {
       const kind = link.kind ?? "call";
@@ -1751,7 +1769,7 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   if (goal.authPath === "either" && !((f.preAuth === true && f.authPath !== "bypass") || bypassChain(f, snapshot, projectRoot))) return false;
   if ((f.assumptions ?? []).length > 0) return false;
   if ((f.blockers ?? []).length > 0) return false;
-  if (requireReproduced && !reproducedWithCurrentProvenance(f, projectRoot)) return false;
+  if (requireReproduced && !reproducedWithCurrentProvenance(f, projectRoot, snapshot)) return false;
   return true;
 }
 
@@ -2328,7 +2346,7 @@ export function approachForGoalFinding(snapshot: TreeSnapshot, goal: SecGoal,
     }
     if (blockers > 0) gaps.push(`${blockers} 个门未开`);
     if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
-    if (goal.requireReproduced === true && !reproducedWithCurrentProvenance(f, projectRoot)) {
+    if (goal.requireReproduced === true && !reproducedWithCurrentProvenance(f, projectRoot, snapshot)) {
       gaps.push("复现证据缺少当前可核验的来源或断言（目标要求 PoC）");
     }
     return {
@@ -2668,8 +2686,54 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
       !run.inputHashes.some((input) => input.file === artifact.file && input.sha256 === artifact.sha256)) return false;
   const executable = path.basename(run.resolvedProgram ?? run.program).toLowerCase();
   if (!ARTIFACT_INSPECTORS.has(executable)) return false;
+  if (run.args.some((arg) => ["--help", "--version", "-h", "-V"].includes(arg))) return false;
+  try {
+    const root = fs.realpathSync(projectRoot);
+    const tool = fs.realpathSync(run.resolvedProgram!);
+    const relative = path.relative(root, tool);
+    // A target repository can contain an executable named "file" or "r2". Its name
+    // and hash alone do not make its own output independent analysis evidence.
+    if (relative === "" || relative !== ".." && !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)) return false;
+  } catch { return false; }
   const original = path.resolve(projectRoot, artifact.file);
   return run.args.some((arg) => !arg.startsWith("-") && path.resolve(run.cwd, arg) === original);
+}
+
+const SCOPE_CATEGORY_SIGNALS: Record<string, readonly string[]> = {
+  auth: ["auth", "authentication", "authorization", "access-control", "session", "permission", "idor", "csrf"],
+  injection: ["injection", "sqli", "sql-injection", "nosqli", "nosql-injection", "command-injection",
+    "template-injection", "ssti", "xss", "xxe", "ldap-injection", "expression-injection"],
+  file: ["file", "file-read", "file-write", "file-upload", "arbitrary-file-read", "arbitrary-file-write",
+    "path-traversal", "directory-traversal", "upload", "download", "lfi", "rfi"],
+  serialization: ["serialization", "deserialization", "unsafe-deserialization", "object-injection", "marshal-load"],
+  frontend: ["frontend", "xss", "dom-xss", "csrf", "open-redirect", "clickjacking"],
+  configuration: ["configuration", "config", "misconfiguration", "secret-exposure", "default-credential", "cors", "tls"],
+  "business-logic": ["business-logic", "workflow", "race-condition", "mass-assignment", "idor", "payment"],
+  "memory-safety": ["memory-safety", "buffer-overflow", "use-after-free", "double-free", "format-string"],
+  "input-parsing": ["input-parsing", "parser", "parser-bug", "decoder", "protocol-parser"],
+  privilege: ["privilege", "permission", "auth-bypass", "privilege-escalation", "sudo"],
+  "command-exec": ["command-exec", "rce", "rce-arbitrary", "rce-via-component", "rce-scheduled",
+    "command-injection", "shell-exec", "code-execution"],
+  dependency: ["dependency", "supply-chain", "package-vulnerability"],
+};
+
+/** A scope category needs an explicit structured class signal, not any unrelated located ID. */
+export function scopeCategoryEvidenceMatches(snapshot: TreeSnapshot, id: string, category: string): boolean {
+  const allowed = SCOPE_CATEGORY_SIGNALS[category];
+  if (!allowed) return false;
+  const finding = snapshot.findings.find((item) => item.id === id);
+  const surface = snapshot.surfaces.find((item) => item.id === id && ["examined", "cleared"].includes(item.status));
+  const observation = snapshot.observations.find((item) => item.id === id);
+  const tags = finding ? [finding.category, finding.impact ?? ""] : surface ? surface.categories ?? [] :
+    observation?.candidateCapability ? [observation.candidateCapability] : [];
+  return tags.some((tag) => {
+    const normalized = tag.toLowerCase().replaceAll("_", "-");
+    return allowed.includes(normalized) ||
+      (category === "auth" && normalized.startsWith("auth-")) ||
+      (category === "file" && normalized.startsWith("file-")) ||
+      (category === "command-exec" && normalized.startsWith("rce-"));
+  });
 }
 
 /** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
@@ -2747,8 +2811,9 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
               : evidenceSourceFiles(snapshot, id);
             const located = /^E-/.test(id) ? executions.some((record) => record.id === id && record.exitCode === 0) :
               sourceEvidenceExists(snapshot, projectRoot, id);
-            return located && (item.kind !== "module" || files.some((file) =>
-              (file.includes("/") ? file.split("/")[0] : ".") === item.name));
+            return located && (item.kind === "category"
+              ? scopeCategoryEvidenceMatches(snapshot, id, item.name)
+              : files.some((file) => (file.includes("/") ? file.split("/")[0] : ".") === item.name));
           });
           if (!supported) missing.push(`${item.kind}:${item.name} 缺少本模块的有效证据`);
         }
@@ -6373,6 +6438,8 @@ function renderGoalPursuitBrief(snapshot: TreeSnapshot, objective: string, round
     ...(snapshot.loop?.research?.handoff?.summary ? [`上轮证据交接：${clip(snapshot.loop.research.handoff.summary, 180)}`] : []),
     `本轮唯一问题：${clip(question, 300)}`,
     "先用源码或已授权的局部实验核对这一点；不能证明时写明缺失的具体事实，不把猜测记为 supported。",
+    ...(opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on"
+      ? ["若守卫或入口可独立核查，可先看 sec_delegate_suggest，再按需用 sec_delegate 委派一个具体问题；提议仍须主会话复核。"] : []),
     "门槛已打开则更新 blocker/路径证据；证伪或继续受阻则写清原因并关闭或停放这条追索。",
     "本轮结束前用 sec_research 留下证据 ID、未解决的跳和下一轮一个具体任务。",
   ];

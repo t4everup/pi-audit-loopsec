@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 import { readExecutions, runExecution } from "./execution.js";
@@ -287,7 +287,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_scope",
     label: "Review a broad goal's module and vulnerability-class scope",
-    description: "Show the automatically proposed module and vulnerability-class checklist for a broad audit, or record an assessed/excluded item with located O/F/S/E evidence. One goal hit does not close unchecked scope.",
+    description: "Show the automatically proposed module and vulnerability-class checklist for a broad audit, or record an assessed/excluded item with located evidence. A category needs a matching structured capability on an O/F/examined S record; an unrelated location cannot close it. One goal hit does not close unchecked scope.",
     promptSnippet: "sec_scope — inspect or update the broad-audit scope checklist",
     parameters: Type.Object({
       kind: Type.Optional(Type.Union([Type.Literal("module"), Type.Literal("category")])),
@@ -304,10 +304,15 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       if (!manifest) return text("Target manifest is missing; run sec_target first.");
       const plan = scopePlan(manifest, snapshot.loop?.objective ?? "");
       if (params.kind && params.name && params.status) {
+        const scopeName = params.name;
         const known = new Set([...snapshot.findings.map((item) => item.id), ...snapshot.observations.map((item) => item.id),
           ...snapshot.surfaces.map((item) => item.id), ...readExecutions(root).map((item) => item.id)]);
         const unknown = (params.evidenceIds ?? []).filter((id) => !known.has(id));
         if (unknown.length > 0) return text(`Unknown evidence IDs: ${unknown.join(", ")}`);
+        if (params.kind === "category" && !(params.evidenceIds ?? []).some((id) =>
+          scopeCategoryEvidenceMatches(snapshot, id, scopeName))) {
+          return text(`Category ${scopeName} needs a located O/F/examined S with a matching structured capability; unrelated evidence IDs do not review this category.`);
+        }
         const result = recordScopeReview(root, plan, { kind: params.kind, name: params.name, status: params.status,
           evidenceIds: params.evidenceIds ?? [], note: params.note ?? "" });
         return result.ok ? text(`Scope ${result.review.kind}:${result.review.name} ${result.review.status} with ${result.review.evidenceIds.join(", ")}`) : text(result.error);
@@ -1058,6 +1063,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         }
         const f = result.value;
         return text([`${f.id} updated: [${f.severity ?? "unrated"}] ${f.category} — ${f.title}`,
+          ...result.warnings.map((warning) => `NOTE: ${warning}`),
           ...findingGoalFeedback(root, f.id)].join("\n"), { findingId: f.id });
       },
     }),

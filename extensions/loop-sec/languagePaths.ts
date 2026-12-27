@@ -113,8 +113,19 @@ function kotlinCallAt(route: KotlinRoute, line: number, expression: RegExp): Nod
 
 export function kotlinHttp4kEntry(source: SourceFile, point: PathPoint): HopVerification | undefined {
   const route = kotlinRouteAt(source, point.line);
-  if (!route || route.lambda.startPosition.row + 1 !== point.line) return undefined;
-  return { status: "supported", reason: `http4k ${route.path} 路由闭包接收 ${route.request}；认证及部署仍需独立核验`, received: route.request };
+  if (!route) return undefined;
+  if (route.lambda.startPosition.row + 1 === point.line) {
+    return { status: "supported", reason: `http4k ${route.path} 路由闭包接收 ${route.request}；认证及部署仍需独立核验`, received: route.request };
+  }
+  const binding = route.lambda.descendantsOfType("property_declaration").find((node) => node !== null &&
+    node.startPosition.row + 1 === point.line &&
+    new RegExp(`^\\s*val\\s+[A-Za-z_]\\w*\\s*=\\s*${exact(route.request)}\\.query\\s*\\(\\s*"[^"\\n]+"\\s*\\)`).test(node.text));
+  const raw = source.lines[point.line - 1] ?? "";
+  const code = source.codeLines[point.line - 1] ?? "";
+  if (!binding || !new RegExp(`^\\s*val\\s+[A-Za-z_]\\w*\\s*=\\s*${exact(route.request)}\\.query\\s*\\(\\s*"[^"\\n]+"\\s*\\)\\s*;?\\s*$`).test(raw) ||
+      !/^\s*val\s+/.test(code) ||
+      GUARD.test(source.codeLines.slice(route.lambda.startPosition.row, point.line - 1).join("\n"))) return undefined;
+  return { status: "supported", reason: `http4k ${route.path} 路由内的请求字段在此赋值；认证及部署仍需独立核验` };
 }
 
 export function kotlinHttp4kTerminal(source: SourceFile, point: PathPoint,

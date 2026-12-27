@@ -22,6 +22,14 @@ test("PHP direct call binds a global function through an unconditional literal r
   assert.equal(verifyDirectCallHop(root, from, to, "$input").status, "unknown");
   fs.writeFileSync(caller, source.replace("require_once __DIR__ . '/sink.php';", "if ($enabled) { require_once __DIR__ . '/sink.php'; }"));
   assert.equal(verifyDirectCallHop(root, from, to, "$input").status, "unknown");
+  const braceless = ["if ($enabled)", "if ($skip) $noop = true;\nelseif ($enabled)",
+    "for ($i = 0; $i < 1; $i++)", "while ($enabled)"];
+  for (const control of braceless) {
+    fs.writeFileSync(caller, source.replace("require_once __DIR__ . '/sink.php';",
+      `${control}\nrequire_once __DIR__ . '/sink.php';`));
+    assert.equal(verifyDirectCallHop(root, { ...from, line: from.line + control.split("\n").length }, to, "$input").status,
+      "unknown", `${control} cannot conditionally load the target and still prove a direct call`);
+  }
 });
 
 test("PHP cross-file method call requires a bound constructed class, not a same-name method", () => {
@@ -74,4 +82,18 @@ test("PHP session value binds one literal key across files, but mismatched or gu
   fs.writeFileSync(reader, readSource);
   fs.writeFileSync(writer, writeSource.replace(" $_SESSION['payload'] = $payload;", " if ($allowed) $_SESSION['payload'] = $payload;"));
   assert.equal(verifyPhpSessionValueHop(root, from, to, "$payload", transfer).status, "unknown");
+  const braceless = ["if ($enabled)", "if ($skip) $noop = true;\nelseif ($enabled)",
+    "for ($i = 0; $i < 1; $i++)", "while ($enabled)"];
+  for (const control of braceless) {
+    const added = control.split("\n").length;
+    fs.writeFileSync(writer, writeSource.replace("session_start();", `${control}\nsession_start();`));
+    fs.writeFileSync(reader, readSource);
+    assert.equal(verifyPhpSessionValueHop(root, { ...from, line: from.line + added }, to, "$payload", transfer).status,
+      "unknown", `${control} cannot conditionally start the writer session`);
+    fs.writeFileSync(writer, writeSource);
+    fs.writeFileSync(reader, readSource.replace("session_start();", `${control}\nsession_start();`));
+    assert.equal(verifyPhpSessionValueHop(root, from, { ...to, line: to.line + added }, "$payload", {
+      ...transfer, trigger: { file: "reader.php", line: transfer.trigger.line + added },
+    }).status, "unknown", `${control} cannot conditionally start the reader session`);
+  }
 });

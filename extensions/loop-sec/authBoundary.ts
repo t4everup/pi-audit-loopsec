@@ -117,7 +117,9 @@ function http4kAnonymous(projectRoot: string, point: PathPoint): HopVerification
   const source = production[0]!;
   const raw = source.lines.join("\n");
   const code = source.code.join("\n");
-  const line = source.lines[point.line - 1] ?? "";
+  const routeIndex = source.lines.findLastIndex((line, index) => index <= point.line - 1 &&
+    /^\s*["'][^"']+["']\s+bind\s+(?:GET|POST|PUT|PATCH|DELETE)\s+to\s*\{/.test(line));
+  const line = source.lines[routeIndex] ?? "";
   const routeFunction = /^\s*fun\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*:\s*HttpHandler\s*\{/.exec(
     source.lines.slice(0, point.line - 1).findLast((item) => /^\s*fun\s+\w+\s*\([^)]*\)\s*:\s*HttpHandler\s*\{/.test(item)) ?? "");
   if (!/^\s*["'][^"']+["']\s+bind\s+(?:GET|POST|PUT|PATCH|DELETE)\s+to\s*\{/.test(line) ||
@@ -129,16 +131,19 @@ function http4kAnonymous(projectRoot: string, point: PathPoint): HopVerification
   let depth = 0;
   let closed = false;
   const body: string[] = [];
-  for (let index = point.line - 1; index < source.code.length; index++) {
+  let lastBodyIndex = routeIndex;
+  for (let index = routeIndex; index < source.code.length; index++) {
     const part = source.code[index]!;
     body.push(part);
-    for (const char of part.slice(index === point.line - 1 ? part.indexOf("{") : 0)) {
+    lastBodyIndex = index;
+    for (const char of part.slice(index === routeIndex ? part.indexOf("{") : 0)) {
       if (char === "{") depth++;
       else if (char === "}" && --depth === 0) { closed = true; break; }
     }
     if (closed) break;
   }
-  if (!closed || /\b(?:auth|authenticate|authorize|session|token|password|credential|currentUser|admin)\b/i.test(body.join("\n"))) {
+  if (!closed || point.line - 1 > lastBodyIndex ||
+      /\b(?:auth|authenticate|authorize|session|token|password|credential|currentUser|admin)\b/i.test(body.join("\n"))) {
     return UNKNOWN("http4k 路由闭包存在未核验的认证逻辑或结构不完整");
   }
   return { status: "supported", reason: "单文件 http4k routes 直接交给 asServer，路由闭包无识别到的认证检查或全局过滤器" };

@@ -54,7 +54,10 @@ function safeProjectOutputDir(projectRoot: string, requested: string): string | 
   try {
     const root = fs.realpathSync(projectRoot);
     const candidate = path.resolve(root, requested);
-    if (!within(root, candidate)) return undefined;
+    // Compare canonical paths only. On macOS /var is a symlink to /private/var:
+    // an absolute outputDir under the same project can look outside a canonical
+    // root until its existing ancestor has been resolved. The final check below
+    // still rejects symlinks that actually escape the project.
     let existing = candidate;
     while (!fs.existsSync(existing)) {
       const parent = path.dirname(existing);

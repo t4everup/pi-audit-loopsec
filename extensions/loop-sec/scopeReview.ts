@@ -22,7 +22,8 @@ export function scopePlan(manifest: TargetManifest, objective: string): ScopeIte
   const modules = Object.keys(manifest.modules ?? {});
   const source = manifest.sourceLanguages;
   const categories = new Set<string>();
-  if (source.php || source.java || source.javascript || source.typescript || source.python || source.go || source.ruby) {
+  if (source.php || source.java || source.javascript || source.typescript || source.python || source.go ||
+      source.ruby || source.kotlin || source.rust) {
     for (const name of ["auth", "injection", "file", "serialization", "frontend", "configuration", "business-logic"]) categories.add(name);
   }
   if (manifest.artifacts.some((artifact) => artifact.kind === "elf" || artifact.kind === "pe")) {

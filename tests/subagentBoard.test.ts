@@ -482,7 +482,7 @@ test("blackboard normalizes project-local absolute coordinates and separates gen
   const posted = postTaskProposal(root, ".", created.value.taskId, "source-flow", input);
   if (!posted.ok) return assert.fail(posted.error);
   assert.equal(posted.value.locations[0]?.file, "service.c");
-  assert.deepEqual(posted.value.artifactPaths, [path.join(outputDir, "run.log")]);
+  assert.deepEqual(posted.value.artifactPaths, [path.join(fs.realpathSync(outputDir), "run.log")]);
   const derived = postTaskProposal(root, ".", created.value.taskId, "source-flow",
     { ...input, locations: [{ file: path.join(outputDir, "run.log"), line: 1, claim: "generated log" }], artifactPaths: [] });
   assert.equal(derived.ok, false);
@@ -628,7 +628,7 @@ test("delegated output directories stay inside Pi's launch project and exp-build
     question: "Test only a harmless local fixture output", evidenceIds: [finding.value.id],
     targetFiles: ["service.c"], constraints: [], testTarget: path.join(root, "service.c") });
   if (!exp.ok) return assert.fail(exp.error);
-  assert.equal(exp.value.outputDir, path.join(root, ".pi-loopsec", "blackboard", "artifacts", exp.value.taskId));
+  assert.equal(exp.value.outputDir, path.join(fs.realpathSync(root), ".pi-loopsec", "blackboard", "artifacts", exp.value.taskId));
 });
 
 test("an active pursue round may delegate an independent gate check and names pending proposals", () => {
