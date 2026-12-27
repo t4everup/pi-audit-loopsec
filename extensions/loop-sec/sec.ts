@@ -555,16 +555,18 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
     return { ok: false, errors: ["sourceFingerprints are managed from the finding's location and path"] };
   }
   let nextPatch = patch;
+  const warnings: string[] = [];
   if (patch.path !== undefined || patch.location !== undefined) {
     const files = [...new Set([patch.location?.file ?? existing.location?.file,
       ...(patch.path ?? existing.path ?? []).map((step) => step.file)]
       .filter((file): file is string => typeof file === "string" && file.length > 0))];
     const stamps = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
     const missing = stamps.filter((item) => !item.fingerprint).map((item) => item.file);
-    if (missing.length > 0) return { ok: false, errors: [
-      `updated source files cannot be fingerprinted: ${missing.join(", ")}; recheck the project path before updating`,
-    ] };
-    nextPatch = { ...patch, sourceFingerprints: stamps as { file: string; fingerprint: string }[] };
+    if (missing.length > 0) warnings.push(
+      `unfingerprinted path files remain unverified: ${missing.join(", ")}; recheck and update this path when the files are available`,
+    );
+    nextPatch = { ...patch, sourceFingerprints: stamps.filter((item): item is { file: string; fingerprint: string } =>
+      typeof item.fingerprint === "string") };
   }
   if (patch.executionIds) {
     const known = new Set(readExecutions(projectRoot).map((record) => record.id));
@@ -600,7 +602,7 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
     return { ok: false, errors: ["the update could not be written to the log"] };
   }
   const after = loadSec(projectRoot).snapshot.findings.find((f) => f.id === id)!;
-  return { ok: true, value: after, warnings: [] };
+  return { ok: true, value: after, warnings };
 }
 
 /**
@@ -2282,13 +2284,9 @@ export function findingsInState(
  * then worse severity, then newer. A closed pursuit does NOT disqualify a finding here — it is exactly what
  * the reader needs to see, and hiding it would turn "this door is bricked up" into "nobody found a door".
  */
-export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot?: string): GoalApproach | null {
-  const sameImpact = snapshot.findings.filter((f) => f.impact === goal.impact);
-  if (sameImpact.length === 0) return null;
-  const matchesTarget = (f: SecFinding): boolean =>
-    goal.preAuth === undefined || f.preAuth === goal.preAuth;
-  const scored = sameImpact.map((f) => {
-    const authOk = matchesTarget(f);
+export function approachForGoalFinding(snapshot: TreeSnapshot, goal: SecGoal,
+  f: SecFinding, projectRoot?: string): GoalApproach {
+    const authOk = goal.preAuth === undefined || f.preAuth === goal.preAuth;
     const blockers = (f.blockers ?? []).length;
     const gaps: string[] = [];
     if (!authOk) {
@@ -2340,11 +2338,17 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
       gaps,
       ...(f.pursuitClosed ? { closed: f.pursuitClosed } : {}),
     };
-  });
+}
+
+export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot?: string): GoalApproach | null {
+  const sameImpact = snapshot.findings.filter((f) => f.impact === goal.impact);
+  if (sameImpact.length === 0) return null;
+  const scored = sameImpact.map((f) => approachForGoalFinding(snapshot, goal, f, projectRoot));
   scored.sort(
     (a, b) =>
       Number(b.matchesTarget) - Number(a.matchesTarget) ||
       a.blockers - b.blockers ||
+      a.gaps.length - b.gaps.length ||
       (a.finding.severity ? severityRank(a.finding.severity) : 9) - (b.finding.severity ? severityRank(b.finding.severity) : 9) ||
       b.finding.round - a.finding.round ||
       a.finding.id.localeCompare(b.finding.id),
@@ -2357,16 +2361,18 @@ export function findingGoalFeedback(projectRoot: string, findingId: string): str
   const snapshot = loadSec(projectRoot).snapshot;
   const goals = snapshot.loop?.goals;
   if (!goals?.length) return [];
+  const finding = snapshot.findings.find((item) => item.id === findingId);
+  if (!finding) return [];
   return goals.flatMap((goal) => {
+    if (finding.impact !== goal.impact) return [];
     const state = goalStates(snapshot, [goal], projectRoot)[0];
     if (state?.matched.includes(findingId)) return [`${goal.id}: ${findingId} 已通过目标的源码与路径核验。`];
-    const nearest = closestToGoal(snapshot, goal, projectRoot);
-    if (nearest?.finding.id !== findingId) return [];
-    const first = nearest.finding.path?.[0];
+    const own = approachForGoalFinding(snapshot, goal, finding, projectRoot);
+    const first = finding.path?.[0];
     const firstLine = first?.file && first.line && sourceCoordinateExists(projectRoot, first.file, first.line)
       ? splitLines(fs.readFileSync(path.resolve(projectRoot, first.file), "utf8"))[first.line - 1]
       : undefined;
-    return [`${goal.id}: ${findingId} 尚未达成目标；${nearest.gaps.slice(0, 4).join("；") || "仍有待核实条件"}。`,
+    return [`${goal.id}: ${findingId} 尚未达成目标；${own.gaps.slice(0, 4).join("；") || "仍有待核实条件"}。`,
       ...(firstLine ? [`路径起点 ${first!.file}:${first!.line} 的实际源码：${clip(firstLine.trim(), 160)}`] : []),
       "请按未证实原因修正 path 或证据。请求字段的赋值语句可以作为攻击者输入起点；路由注册另作入口证据。"];
   });
@@ -2789,10 +2795,13 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
   if (openSurfaces.length > 0) gaps.push(`${openSurfaces.length} 个攻击面仍待评估`);
   const pendingThreads = (loop.research?.threads ?? []).filter((thread) => thread.status !== "closed");
   if (pendingThreads.length > 0) gaps.push(`${pendingThreads.length} 条候选链仍未结案`);
+  const probesAllowed = projectRoot ? loadSettings(projectRoot).settings.allowCommandProbes : false;
   const openLeads = snapshot.findings.filter((finding) =>
+    goalPursuitRelevant(snapshot, finding) &&
     finding.severity && severityRank(finding.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
-    !finding.pursuitClosed && depthReasons(finding, false, authGateRelevant(snapshot)).length > 0);
-  if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案`);
+    !finding.pursuitClosed && depthReasons(finding, probesAllowed, authGateRelevant(snapshot)).length > 0);
+  if (openLeads.length > 0) gaps.push(`${openLeads.length} 条高价值线索仍未结案：${openLeads.slice(0, 5).map((finding) => finding.id).join("、")}`);
+  if (shouldCombine(snapshot)) gaps.push("已有新的发现组合待核对；先完成 combine 轮");
   if (inventory) {
     if (inventory.scannedFiles === 0 && !(projectRoot && readTargetManifest(projectRoot, runDir)?.artifactCount)) {
       blindSpots.push("源码候选点扫描未找到可读源文件，无法核对审计范围");
@@ -5234,6 +5243,17 @@ export function depthReasons(f: SecFinding, probesAllowed: boolean, implicitAuth
   return reasons;
 }
 
+function goalPursuitRelevant(snapshot: TreeSnapshot, finding: SecFinding): boolean {
+  const goals = snapshot.loop?.goals;
+  if (!Array.isArray(goals)) return true;
+  if (finding.deepen === true) return true; // The auditor explicitly chose this intermediate lead.
+  if (goals.some((goal) => goal.impact === finding.impact)) return true;
+  const anchors = [finding.location, finding.path?.at(-1)].filter((item) => item?.file && item.line);
+  return snapshot.findings.some((target) => goals.some((goal) => target.impact === goal.impact) &&
+    target.chainOf?.includes(finding.id) && target.path?.some((step) => anchors.some((anchor) =>
+      step.file === anchor!.file && step.line === anchor!.line)));
+}
+
 /**
  * The finding whose open threads the next round should deepen, or null.
  *
@@ -5260,6 +5280,7 @@ export function nextPursuit(
   const budgetFor = typeof pursuitBudget === "number" ? () => pursuitBudget : pursuitBudget;
   const candidates = snapshot.findings.filter(
     (f) =>
+      goalPursuitRelevant(snapshot, f) &&
       depthReasons(f, probesAllowed, implicitAuth).length > 0 &&
       !f.pursuitClosed &&
       (f.pursuitSpent ?? 0) < budgetFor(f) &&
@@ -5268,7 +5289,10 @@ export function nextPursuit(
   );
   if (candidates.length === 0) return null;
   return [...candidates].sort(
-    (a, b) => severityRank(a.severity!) - severityRank(b.severity!) || b.round - a.round || a.id.localeCompare(b.id),
+    (a, b) =>
+      Number(snapshot.loop?.goals?.some((goal) => goal.impact === b.impact)) -
+        Number(snapshot.loop?.goals?.some((goal) => goal.impact === a.impact)) ||
+      severityRank(a.severity!) - severityRank(b.severity!) || b.round - a.round || a.id.localeCompare(b.id),
   )[0]!;
 }
 
@@ -6318,11 +6342,43 @@ export function renderResearchBrief(
  * loop contributed nothing to any of it.
  *
  * So this brief is NOT "go and think about the gate". It is a PLAYBOOK: the moves that actually
- * break a gate, ordered cheapest-and-most-decisive first, printed in full every round because the
- * failure mode was never "the model repeated an angle" — it was "the model never considered the
- * angles". The previous round's outcome is at the top, so a second round continues rather than
- * repeats.
+ * break a gate, ordered cheapest-and-most-decisive first. A goal run instead receives one
+ * evidence-specific question; the full playbook remains for the general /loopsec sweep.
  */
+function renderGoalPursuitBrief(snapshot: TreeSnapshot, objective: string, round: number,
+  finding: SecFinding, opts: SecBriefOptions): string {
+  const goals = snapshot.loop?.goals ?? [];
+  const goal = goals.find((item) => item.impact === finding.impact) ?? goals.find((item) =>
+    snapshot.findings.some((target) => target.impact === item.impact && target.chainOf?.includes(finding.id)));
+  const gaps = goal && goal.impact === finding.impact
+    ? approachForGoalFinding(snapshot, goal, finding, opts.projectRoot).gaps : [];
+  const gates = gatesOfFinding(finding, authGateRelevant(snapshot));
+  const reason = depthReasons(finding, opts.probesAllowed === true, authGateRelevant(snapshot));
+  const concreteGap = gaps.find((item) => !/\d+ 个门未开|\d+ 条 \[假设\]|未提供项目根目录/.test(item));
+  const question = concreteGap
+    ? `核对 ${concreteGap}；定位造成该断点的入口、守卫或载体。`
+    : gates[0]
+      ? `核对前提「${gates[0]}」是否真的阻断 ${finding.id}；读守卫及其调用方并记录证据。`
+      : reason.includes("unproven")
+        ? `对 ${finding.id} 先声明可检查的预期，再核验实际效果；无可用环境时记录缺少的条件。`
+        : `沿 ${finding.id} 的已定位路径核对下一跳与目标终点的关系。`;
+  const lines = [
+    `[SEC ROUND ${round} — PURSUE ${finding.id}]`,
+    `目标：${objective}`,
+    `本轮发现：${finding.id} [${finding.severity ?? "unrated"}] ${finding.category} — ${finding.title}`,
+    ...(finding.location ? [`位置：${finding.location.file}:${finding.location.line}`] : []),
+    `追索预算：${finding.pursuitSpent ?? 0}/${opts.pursuitBudget ?? 2}`,
+    ...(goal ? [`关联目标：${goal.id}（${goal.impact}）${finding.impact === goal.impact ? "" : "；当前只是中间能力"}`] : []),
+    ...(gates.length > 0 ? [`当前门槛：${clip(gates[0]!, 180)}`] : []),
+    ...(snapshot.loop?.research?.handoff?.summary ? [`上轮证据交接：${clip(snapshot.loop.research.handoff.summary, 180)}`] : []),
+    `本轮唯一问题：${clip(question, 300)}`,
+    "先用源码或已授权的局部实验核对这一点；不能证明时写明缺失的具体事实，不把猜测记为 supported。",
+    "门槛已打开则更新 blocker/路径证据；证伪或继续受阻则写清原因并关闭或停放这条追索。",
+    "本轮结束前用 sec_research 留下证据 ID、未解决的跳和下一轮一个具体任务。",
+  ];
+  return lines.join("\n");
+}
+
 export function renderSecPursuitBrief(
   snapshot: TreeSnapshot,
   objective: string,
@@ -6330,6 +6386,9 @@ export function renderSecPursuitBrief(
   finding: SecFinding,
   opts: SecBriefOptions = {},
 ): string {
+  if (Array.isArray(snapshot.loop?.goals)) {
+    return renderGoalPursuitBrief(snapshot, objective, round, finding, opts);
+  }
   const budget = opts.pursuitBudget ?? 2;
   const spent = finding.pursuitSpent ?? 0;
   const gates = gatesOfFinding(finding, authGateRelevant(snapshot));

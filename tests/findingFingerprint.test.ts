@@ -36,7 +36,10 @@ test("updating a finding path replaces and refreshes its complete source stamp s
   stamps = loadSec(root).snapshot.findings[0]!.sourceFingerprints!;
   assert.deepEqual(stamps.map((item) => item.file), ["entry.php", "next.php"],
     "removed path files must stop contributing stamps");
-  assert.equal(updateFinding(root, finding.value.id, { path: [entry, { file: "missing.php", line: 1, detail: "missing" }] }).ok, false);
+  const unresolved = updateFinding(root, finding.value.id, { path: [entry,
+    { file: "missing.php", line: 1, detail: "missing" }] });
+  assert.equal(unresolved.ok, true, "an unfinished lead remains recordable");
+  if (unresolved.ok) assert.match(unresolved.warnings.join("; "), /unfingerprinted path files remain unverified/);
   assert.deepEqual(loadSec(root).snapshot.findings[0]!.sourceFingerprints?.map((item) => item.file),
-    ["entry.php", "next.php"], "a failed update leaves the prior record intact");
+    ["entry.php"], "an unreadable path file cannot borrow a stale stamp from an earlier path");
 });

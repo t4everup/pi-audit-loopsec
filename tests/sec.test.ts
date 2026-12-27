@@ -9031,9 +9031,11 @@ test("a public pre-auth or bypass RCE objective keeps both reachability and path
   assert.equal(goalAuditReadiness(loadSec(cwd).snapshot, cwd).complete, true,
     goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "));
   const validPath = loadSec(cwd).snapshot.findings.find((finding) => finding.id === direct.value.id)!.path!;
-  updateFinding(cwd, direct.value.id, { path: [{ ...validPath[0]!, file: "../outside.py" }, validPath[1]!] });
+  const outside = updateFinding(cwd, direct.value.id, { path: [{ ...validPath[0]!, file: "../outside.py" }, validPath[1]!] });
+  assert.equal(outside.ok, true, outside.ok ? "" : outside.errors.join("; "));
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /公网调用链引用的项目文件或行号未核实/);
-  updateFinding(cwd, direct.value.id, { path: [validPath[0]!, { ...validPath[1]!, line: 99 }] });
+  const wrongLine = updateFinding(cwd, direct.value.id, { path: [validPath[0]!, { ...validPath[1]!, line: 99 }] });
+  assert.equal(wrongLine.ok, true, wrongLine.ok ? "" : wrongLine.errors.join("; "));
   assert.match(goalAuditReadiness(loadSec(cwd).snapshot, cwd).gaps.join("; "), /公网调用链引用的项目文件或行号未核实/);
   updateFinding(cwd, direct.value.id, { path: validPath });
   assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "complete");
@@ -9272,7 +9274,8 @@ test("a matched goal keeps pursuing and combining queued leads before completion
   assert.match(first.brief ?? "", /PURSUIT|追索/, "the sent brief must match the pursue label");
   if (!lead.ok) return;
   updateFinding(cwd, lead.value.id, { pursuitClosed: "Checked the reachable transitions; no further impact was established" });
-  assert.equal(goalAuditReadiness(loadSec(cwd).snapshot).complete, true);
+  assert.match(goalAuditReadiness(loadSec(cwd).snapshot).pending.join("; "), /新的发现组合待核对/,
+    "the same pending combine that blocks completion must be visible to the operator");
   const second = tickLoop(cwd, loadSec(cwd).snapshot);
   assert.equal(second.action, "sent");
   assert.equal(loadSec(cwd).snapshot.roundRecords.at(-1)?.kind, "combine");
