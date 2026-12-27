@@ -337,6 +337,64 @@ function pythonModulePath(projectRoot: string, fromFile: string, module: string)
   return path.resolve(base, ...parts) + ".py";
 }
 
+function phpRequiredFile(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, target: SourceFile): boolean {
+  const caller = enclosingDefinition(source, from.line - 1);
+  if (!caller || source.codeLines.some((line) => /^\s*namespace\b/.test(line)) ||
+      target.codeLines.some((line) => /^\s*namespace\b/.test(line))) return false;
+  const includes = source.codeLines.flatMap((line, index) =>
+    index < caller.startLine && /^\s*require_once\b/.test(line) ? [index] : []);
+  if (includes.length !== 1) return false;
+  const index = includes[0]!;
+  const raw = source.lines[index] ?? "";
+  const matched = /^\s*require_once\s*(?:\(\s*)?__DIR__\s*\.\s*(["'])(\/?[^"']+\.php)\1\s*\)?\s*;\s*$/.exec(raw);
+  if (!matched || !/^\s*require_once\s*(?:\(\s*)?__DIR__\s*\./.test(source.codeLines[index] ?? "")) return false;
+  const preceding = source.codeLines.slice(0, index).join("\n");
+  const depth = [...preceding].reduce((sum, char) => sum + (char === "{" ? 1 : char === "}" ? -1 : 0), 0);
+  if (depth !== 0 || /\b(?:return|exit|die|goto)\s*(?:\(|;|\b)/.test(preceding)) return false;
+  const relative = matched[2]!.startsWith("/") ? `.${matched[2]}` : matched[2]!;
+  try {
+    const required = fs.realpathSync(path.resolve(projectRoot, path.dirname(from.file), relative));
+    return required === fs.realpathSync(path.resolve(projectRoot, to.file));
+  } catch { return false; }
+}
+
+/** Bind a PHP global function only through one unconditional, literal require_once. */
+function phpRequiredFunction(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, target: SourceFile, name: string): boolean {
+  if (!phpRequiredFile(projectRoot, from, to, source, target) ||
+      source.codeLines.some((line) => new RegExp(`\\bfunction\\s+${exactName(name)}\\s*\\(`).test(line)) ||
+      target.codeLines.filter((line) => new RegExp(`\\bfunction\\s+${exactName(name)}\\s*\\(`).test(line)).length !== 1) return false;
+  const before = target.codeLines.slice(0, to.line - 1).join("\n");
+  return [...before].reduce((depth, char) => depth + (char === "{" ? 1 : char === "}" ? -1 : 0), 0) === 0;
+}
+
+/** A PHP method is bound only when the caller constructs that exact required class locally. */
+function phpRequiredMethod(projectRoot: string, from: PathPoint, to: PathPoint,
+  source: SourceFile, target: SourceFile, name: string, callSite: string): boolean {
+  if (!phpRequiredFile(projectRoot, from, to, source, target)) return false;
+  const classes = target.codeLines.flatMap((line, index) => {
+    const match = /^\s*(?:final\s+)?class\s+([A-Za-z_]\w*)\s*\{\s*$/.exec(line);
+    return match && index < to.line - 1 ? [{ name: match[1]!, index }] : [];
+  });
+  if (classes.length !== 1 || target.codeLines.filter((line) =>
+    new RegExp(`\\bfunction\\s+${exactName(name)}\\s*\\(`).test(line)).length !== 1) return false;
+  const className = classes[0]!.name;
+  const targetPrefix = target.codeLines.slice(0, to.line - 1).join("\n");
+  if ([...targetPrefix].reduce((depth, char) => depth + (char === "{" ? 1 : char === "}" ? -1 : 0), 0) !== 1) return false;
+  const call = new RegExp(`^\\s*(\\$[A-Za-z_]\\w*)\\s*->\\s*${exactName(name)}\\s*\\(`).exec(callSite);
+  if (!call) return false;
+  const object = call[1]!;
+  const caller = enclosingDefinition(source, from.line - 1);
+  if (!caller || hasPriorExit(source, caller.startLine, from, call.index)) return false;
+  const prior = source.codeLines.slice(caller.startLine + 1, from.line - 1);
+  const constructor = new RegExp(`^\\s*${exactName(object)}\\s*=\\s*new\\s+${exactName(className)}\\s*\\(\\s*\\)\\s*;\\s*$`);
+  const bindings = prior.flatMap((line, index) => constructor.test(line) ? [index] : []);
+  if (bindings.length !== 1) return false;
+  return !prior.slice(bindings[0]! + 1).some((line) =>
+    new RegExp(`${exactName(object)}\\s*=(?!=)`).test(line));
+}
+
 function crossFileResolved(projectRoot: string, from: PathPoint, to: PathPoint,
   source: SourceFile, target: SourceFile, name: string, callSite: string): boolean {
   if (path.resolve(projectRoot, from.file) === path.resolve(projectRoot, to.file)) return true;
@@ -351,6 +409,8 @@ function crossFileResolved(projectRoot: string, from: PathPoint, to: PathPoint,
         new RegExp(`${exactName(importedModule!)}\\.${escapedName(name)}\\s*\\(`).test(callSite));
     });
   }
+  if (source.language === "php") return phpRequiredFunction(projectRoot, from, to, source, target, name) ||
+    phpRequiredMethod(projectRoot, from, to, source, target, name, callSite);
   const fromExt = path.extname(from.file).toLowerCase();
   if ([".c", ".h", ".cc", ".cpp"].includes(fromExt)) {
     const prototype = new RegExp(`(?:^|;)\\s*(?:extern\\s+)?(?:void|char|int|long|short|float|double|bool|size_t|struct\\s+[A-Za-z_]\\w*)\\s*\\**\\s*${exactName(name)}\\s*\\([^()]*\\)\\s*;`);
@@ -529,6 +589,59 @@ export function verifyAuthBypassFlowHop(projectRoot: string, from: PathPoint, to
   return effect.status === "supported"
     ? { status: "supported", reason: `失败认证分支仍将 ${carrier} 送入无条件权限授予`, received: carrier }
     : effect;
+}
+
+function phpTopLevelSessionStart(source: SourceFile, beforeLine: number): number | undefined {
+  if (source.language !== "php" || source.codeLines.some((line) =>
+    /\b(?:session_name|session_id|session_regenerate_id|session_destroy|session_save_path|session_abort|session_reset|session_unset|session_write_close)\s*\(|\bunset\s*\(\s*\$_SESSION\b|\bini_set\s*\(|\$_SESSION\s*=/.test(line))) return undefined;
+  const starts = source.codeLines.flatMap((line, index) =>
+    index < beforeLine && /^\s*session_start\s*\(\s*\)\s*;\s*$/.test(line) ? [index] : []);
+  if (starts.length !== 1) return undefined;
+  const index = starts[0]!;
+  const before = source.codeLines.slice(0, index).join("\n");
+  const depth = [...before].reduce((sum, char) => sum + (char === "{" ? 1 : char === "}" ? -1 : 0), 0);
+  return depth === 0 && !/\b(?:return|exit|die|goto)\s*(?:\(|;|\b)/.test(before) ? index : undefined;
+}
+
+/** Bind one literal PHP session key across files; same client session and HTTP reachability remain separate premises. */
+export function verifyPhpSessionValueHop(projectRoot: string, from: PathPoint, to: PathPoint,
+  carrier: string, transfer?: TransferDescriptor): HopVerification {
+  if (from.file === to.file || !/\.php$/i.test(from.file) || !/\.php$/i.test(to.file) ||
+      !/^\$[A-Za-z_]\w*$/.test(carrier) || transfer?.product !== "php-session-value" ||
+      transfer.consumption !== "session-read" || !/^[A-Za-z_]\w*$/.test(transfer.object) ||
+      transfer.trigger?.file !== to.file) {
+    return { status: "unknown", reason: "PHP 跨请求会话交接需要不同文件、字面 session key、产物及读取触发点" };
+  }
+  const source = readSource(projectRoot, from);
+  const target = readSource(projectRoot, to);
+  if (!source || !target || source.language !== "php" || target.language !== "php") {
+    return { status: "unknown", reason: "PHP 会话写入或读取源码不可核验" };
+  }
+  const writer = enclosingDefinition(source, from.line - 1);
+  const reader = enclosingDefinition(target, to.line - 1);
+  const write = /^\s*\$_SESSION\s*\[\s*(["'])([A-Za-z_]\w*)\1\s*\]\s*=\s*(\$[A-Za-z_]\w*)\s*;\s*$/.exec(source.lines[from.line - 1] ?? "");
+  const read = /^\s*(\$[A-Za-z_]\w*)\s*=\s*\$_SESSION\s*\[\s*(["'])([A-Za-z_]\w*)\2\s*\]\s*;\s*$/.exec(target.lines[to.line - 1] ?? "");
+  if (!writer || !reader || !writer.params.includes(carrier) || !write || !read ||
+      write[2] !== transfer.object || read[3] !== transfer.object || write[3] !== carrier ||
+      !/^\s*\$_SESSION\s*\[/.test(source.codeLines[from.line - 1] ?? "") ||
+      !/^\s*\$[A-Za-z_]\w*\s*=\s*\$_SESSION\s*\[/.test(target.codeLines[to.line - 1] ?? "")) {
+    return { status: "unknown", reason: "PHP 会话 key、写入参数或读取赋值未能精确对应" };
+  }
+  const writerStart = phpTopLevelSessionStart(source, writer.startLine);
+  const readerStart = phpTopLevelSessionStart(target, reader.startLine);
+  if (writerStart === undefined || readerStart === undefined || transfer.trigger.line !== readerStart + 1 ||
+      source.lines.filter((line, index) => index !== from.line - 1 &&
+        /\$_SESSION\s*\[\s*(["'])([A-Za-z_]\w*)\1\s*\]\s*=/.exec(line)?.[2] === transfer.object &&
+        /\$_SESSION\s*\[/.test(source.codeLines[index] ?? "")).length > 0 ||
+      target.lines.some((line, index) =>
+        /\$_SESSION\s*\[\s*(["'])([A-Za-z_]\w*)\1\s*\]\s*=/.exec(line)?.[2] === transfer.object &&
+        /\$_SESSION\s*\[/.test(target.codeLines[index] ?? "")) ||
+      hasGuardBefore(sourcePrefix(source, writer, from, 0), Number.MAX_SAFE_INTEGER) ||
+      hasGuardBefore(sourcePrefix(target, reader, to, 0), Number.MAX_SAFE_INTEGER) ||
+      hasPriorExit(source, writer.startLine, from, 0) || hasPriorExit(target, reader.startLine, to, 0)) {
+    return { status: "unknown", reason: "PHP 会话启动、同 key 重写、写读顺序或前置守卫未证实" };
+  }
+  return { status: "supported", reason: `两端均启动 PHP session，${carrier} 写入 $_SESSION['${transfer.object}'] 并由下一请求读为 ${read[1]}；必须另证同一 session ID、入口认证及最终效果`, received: read[1] };
 }
 
 /** Bind an intermediate effect's returned value to the next hop. Each producer form is explicit. */

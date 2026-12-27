@@ -56,7 +56,7 @@ import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry,
-  verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
+  verifyPhpSessionValueHop, verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
 import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
@@ -548,6 +548,24 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
   const snapshot = loadSec(projectRoot).snapshot;
   const existing = snapshot.findings.find((f) => f.id === id);
   if (!existing) return { ok: false, errors: [`${id} is not a finding in this run`] };
+  // Source stamps belong to the effective location and path. Updating a path without
+  // rebuilding this set left newly cited files untracked, so otherwise valid coverage
+  // could never close (and a removed path file could keep a stale stamp forever).
+  if (patch.sourceFingerprints !== undefined && patch.path === undefined && patch.location === undefined) {
+    return { ok: false, errors: ["sourceFingerprints are managed from the finding's location and path"] };
+  }
+  let nextPatch = patch;
+  if (patch.path !== undefined || patch.location !== undefined) {
+    const files = [...new Set([patch.location?.file ?? existing.location?.file,
+      ...(patch.path ?? existing.path ?? []).map((step) => step.file)]
+      .filter((file): file is string => typeof file === "string" && file.length > 0))];
+    const stamps = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
+    const missing = stamps.filter((item) => !item.fingerprint).map((item) => item.file);
+    if (missing.length > 0) return { ok: false, errors: [
+      `updated source files cannot be fingerprinted: ${missing.join(", ")}; recheck the project path before updating`,
+    ] };
+    nextPatch = { ...patch, sourceFingerprints: stamps as { file: string; fingerprint: string }[] };
+  }
   if (patch.executionIds) {
     const known = new Set(readExecutions(projectRoot).map((record) => record.id));
     if (!Array.isArray(patch.executionIds) || patch.executionIds.some((executionId) => !known.has(executionId))) {
@@ -578,7 +596,7 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
   if (!location && !evidence && !existing.artifactLocation && !patch.artifactLocation && !chainArtifact) {
     return { ok: false, errors: [`${id} would be left with no artifact — a finding needs a source location, binary artifactLocation, evidence excerpt, or chain of two or more recorded findings`] };
   }
-  if (!appendSecEvent(projectRoot, { type: "finding_updated", at, id, patch })) {
+  if (!appendSecEvent(projectRoot, { type: "finding_updated", at, id, patch: nextPatch })) {
     return { ok: false, errors: ["the update could not be written to the log"] };
   }
   const after = loadSec(projectRoot).snapshot.findings.find((f) => f.id === id)!;
@@ -1468,6 +1486,22 @@ function locatedChain(f: SecFinding): boolean {
     typeof step.line === "number" && Number.isInteger(step.line) && step.line > 0);
 }
 
+function reproducedWithCurrentProvenance(f: SecFinding, projectRoot?: string): boolean {
+  const verification = f.verification;
+  if (verification?.verdict !== "reproduced" || verification.proofEligible === false) return false;
+  if (!projectRoot) return true;
+  if (verification.targetFingerprint && f.location &&
+      sourceFileFingerprint(projectRoot, f.location.file) !== verification.targetFingerprint) return false;
+  if (!verification.executionId) return true;
+  const execution = readExecutions(projectRoot).find((item) => item.id === verification.executionId);
+  if (!execution) return false;
+  // Old passive Pi bash records could infer target hashes from words in the command.
+  // readExecutions now masks those hashes; a historical reproduced verdict cannot
+  // outlive the provenance rule that produced it.
+  return execution.source !== "pi-bash" ||
+    (execution.inputHashes.length > 0 && !execution.outputTruncated && Boolean(execution.programSha256));
+}
+
 function verifyPathEdge(projectRoot: string, from: SecFindingStep, to: SecFindingStep): HopVerification {
   const link = from.toNext;
   if (!link || !from.file || !from.line || !to.file || !to.line) {
@@ -1478,7 +1512,9 @@ function verifyPathEdge(projectRoot: string, from: SecFindingStep, to: SecFindin
   return link.kind === "flow" && link.transfer?.product === "auth-state"
     ? verifyAuthBypassFlowHop(projectRoot, source, target, link.carrier, link.transfer)
     : link.kind === "flow" ? verifyLocalFlowHop(projectRoot, source, target, link.carrier)
-    : link.kind === "storage" ? verifyStoredFileHop(projectRoot, source, target, link.carrier, link.transfer)
+    : link.kind === "storage" && link.transfer?.product === "php-session-value"
+      ? verifyPhpSessionValueHop(projectRoot, source, target, link.carrier, link.transfer)
+      : link.kind === "storage" ? verifyStoredFileHop(projectRoot, source, target, link.carrier, link.transfer)
       : link.kind === "trigger" ? verifyDeferredCallHop(projectRoot, source, target, link.carrier, link.transfer)
         : verifyDirectCallHop(projectRoot, source, target, link.carrier);
 }
@@ -1713,7 +1749,7 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   if (goal.authPath === "either" && !((f.preAuth === true && f.authPath !== "bypass") || bypassChain(f, snapshot, projectRoot))) return false;
   if ((f.assumptions ?? []).length > 0) return false;
   if ((f.blockers ?? []).length > 0) return false;
-  if (requireReproduced && f.verification?.verdict !== "reproduced") return false;
+  if (requireReproduced && !reproducedWithCurrentProvenance(f, projectRoot)) return false;
   return true;
 }
 
@@ -2294,7 +2330,9 @@ export function closestToGoal(snapshot: TreeSnapshot, goal: SecGoal, projectRoot
     }
     if (blockers > 0) gaps.push(`${blockers} 个门未开`);
     if ((f.assumptions ?? []).length > 0) gaps.push(`${(f.assumptions ?? []).length} 条 [假设] 未证实`);
-    if (goal.requireReproduced === true && f.verification?.verdict !== "reproduced") gaps.push("未复现（目标要求 PoC）");
+    if (goal.requireReproduced === true && !reproducedWithCurrentProvenance(f, projectRoot)) {
+      gaps.push("复现证据缺少当前可核验的来源或断言（目标要求 PoC）");
+    }
     return {
       finding: f,
       matchesTarget: authOk,
@@ -2609,6 +2647,25 @@ export interface GoalAuditReadiness {
   deferred: string[];
 }
 
+/** Only a located, successful inspection of the original file can settle its tool-analysis item. */
+const ARTIFACT_INSPECTORS = new Set([
+  "file", "readelf", "llvm-readelf", "objdump", "llvm-objdump", "nm", "llvm-nm",
+  "strings", "r2", "rabin2", "ghidra", "analyzeheadless", "jadx", "javap",
+  "ilspycmd", "pycdc", "decompyle3", "uncompyle6", "otool", "dumpbin",
+]);
+
+function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
+  artifact: { file: string; sha256?: string }): boolean {
+  if (run.source !== "sec_exec" || !["inspect", "decompile"].includes(run.purpose) ||
+      run.exitCode !== 0 || run.timedOut || !run.programSha256 ||
+      !(run.output.trim() || run.artifacts.length > 0) || !artifact.sha256 ||
+      !run.inputHashes.some((input) => input.file === artifact.file && input.sha256 === artifact.sha256)) return false;
+  const executable = path.basename(run.resolvedProgram ?? run.program).toLowerCase();
+  if (!ARTIFACT_INSPECTORS.has(executable)) return false;
+  const original = path.resolve(projectRoot, artifact.file);
+  return run.args.some((arg) => !arg.startsWith("-") && path.resolve(run.cwd, arg) === original);
+}
+
 /** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
 export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string, runDir?: string): GoalAuditReadiness {
   const loop = snapshot.loop;
@@ -2645,9 +2702,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         const examined = binaryVerifications.some((record) => record.status === "supported" &&
           record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
           artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
-          executions.some((record) => record.exitCode === 0 && !record.timedOut &&
-          (record.output.trim().length > 0 || record.artifacts.length > 0) && record.inputHashes.some((input) =>
-          input.file === artifact.file && artifact.sha256 && input.sha256 === artifact.sha256));
+          executions.some((record) => executionAnalyzedArtifact(projectRoot, record, artifact));
         if (examined) continue;
         const disposition = dispositions.find((item) => item.role === artifact.role);
         if (disposition?.status === "excluded") { excludedArtifacts++; continue; }

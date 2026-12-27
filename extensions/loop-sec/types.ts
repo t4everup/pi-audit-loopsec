@@ -2339,6 +2339,8 @@ export interface SecFindingPatch {
   publicReach?: boolean;
   authPath?: "direct" | "bypass";
   location?: EvidenceLocation;
+  /** Internal source stamps refreshed when a finding's location or path changes. */
+  sourceFingerprints?: { file: string; fingerprint: string }[];
   artifactLocation?: ArtifactAddress;
   binaryVerificationId?: string;
   evidence?: string;

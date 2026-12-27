@@ -31,6 +31,7 @@ export interface ExecutionRecord {
   cwd: string;
   resolvedProgram?: string;
   programSha256?: string;
+  /** Caller-declared sec_exec inputFiles, not independent proof of consumption; passive Pi bash has none. */
   inputHashes: { file: string; sha256: string }[];
   artifacts: { file: string; sha256?: string }[];
   artifactsTruncated: boolean;
@@ -61,7 +62,12 @@ export function readExecutions(projectRoot: string, runDir?: string): ExecutionR
       try {
         const value: unknown = JSON.parse(line);
         if (!value || typeof value !== "object" || !/^E-\d+$/.test((value as ExecutionRecord).id)) return [];
-        return [value as ExecutionRecord];
+        const record = value as ExecutionRecord;
+        // Older passive bash records inferred target inputs from shell words. A filename
+        // appearing in a command does not prove that the command read or analyzed it.
+        // Keep the historical record on disk, but never use those inferred hashes as
+        // current provenance for findings, artifact scope, or child tasks.
+        return [record.source === "pi-bash" ? { ...record, inputHashes: [] } : record];
       } catch { return []; }
     });
   } catch { return []; }
@@ -125,28 +131,6 @@ function inputHashes(root: string, files: readonly string[]): ExecutionRecord["i
       return sha256 ? [{ file: relative.split(path.sep).join("/"), sha256 }] : [];
     } catch { return []; }
   });
-}
-
-function bashInputHashes(root: string, command: string): ExecutionRecord["inputHashes"] {
-  const words = command.match(/(?:[^\s"'`]+|"[^"]*"|'[^']*')+/g) ?? [];
-  const rootReal = fs.realpathSync(root);
-  const seen = new Set<string>();
-  const results: ExecutionRecord["inputHashes"] = [];
-  for (const word of words) {
-    const token = word.replace(/^["']|["']$/g, "").replace(/[;,|)]+$/g, "");
-    if (!token || token.startsWith("-")) continue;
-    try {
-      const absolute = fs.realpathSync(path.resolve(root, token));
-      const relative = path.relative(rootReal, absolute);
-      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || seen.has(relative)) continue;
-      const sha256 = hashFile(absolute);
-      if (!sha256) continue;
-      seen.add(relative);
-      results.push({ file: relative.split(path.sep).join("/"), sha256 });
-      if (results.length >= 8) break;
-    } catch { /* A shell word was not an existing project file. */ }
-  }
-  return results;
 }
 
 function artifactFiles(root: string): { files: ExecutionRecord["artifacts"]; truncated: boolean } {
@@ -306,7 +290,10 @@ export function recordExternalBashResult(projectRoot: string, input: { toolCallI
     purpose: "inspect", program: "bash", args: ["-lc", input.command], cwd: path.resolve(projectRoot),
     ...(program ? { resolvedProgram: program } : {}),
     ...(programSha256 ? { programSha256 } : {}),
-    inputHashes: bashInputHashes(projectRoot, input.command), artifacts: [], artifactsTruncated: false,
+    // Pi's general bash tool has no explicit inputFiles declaration. The command
+    // string alone cannot establish which project files the process consumed.
+    // Use sec_exec with inputFiles when the result must count as source evidence.
+    inputHashes: [], artifacts: [], artifactsTruncated: false,
     output: redacted.text, outputTruncated: input.truncated === true || input.output.length > settings.maxOutputChars,
     ...(input.fullOutputPath ? { fullOutputPath: input.fullOutputPath } : {}),
     redacted: redacted.changed, exitCode: typeof input.exitCode === "number" && Number.isFinite(input.exitCode) ? input.exitCode : null,

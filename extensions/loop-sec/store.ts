@@ -1677,6 +1677,7 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
   if (o.authPath === "direct" || o.authPath === "bypass") patch.authPath = o.authPath;
   const location = normalizeLocation(o.location);
   if (location) patch.location = location;
+  if (Array.isArray(o.sourceFingerprints)) patch.sourceFingerprints = normalizeSourceFingerprints(o.sourceFingerprints);
   const artifactLocation = normalizeArtifactLocation(o.artifactLocation);
   if (artifactLocation) patch.artifactLocation = artifactLocation;
   if (typeof o.binaryVerificationId === "string" && /^B-\d+$/.test(o.binaryVerificationId)) patch.binaryVerificationId = o.binaryVerificationId;
@@ -1737,6 +1738,7 @@ function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFind
     ...(patch.publicReach !== undefined ? { publicReach: patch.publicReach } : {}),
     ...(patch.authPath !== undefined ? { authPath: patch.authPath } : {}),
     ...(patch.location !== undefined ? { location: patch.location } : {}),
+    ...(patch.sourceFingerprints !== undefined ? { sourceFingerprints: patch.sourceFingerprints } : {}),
     ...(patch.artifactLocation !== undefined ? { artifactLocation: patch.artifactLocation } : {}),
     ...(patch.binaryVerificationId !== undefined ? { binaryVerificationId: patch.binaryVerificationId } : {}),
     ...(patch.evidence !== undefined ? { evidence: patch.evidence } : {}),
