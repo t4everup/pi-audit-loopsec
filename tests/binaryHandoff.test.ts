@@ -6,7 +6,7 @@ import * as path from "node:path";
 
 import { runExecution } from "../extensions/loop-sec/execution.ts";
 import { startLoop, tickLoop } from "../extensions/loop-sec/loop.ts";
-import { goalAuditReadiness, goalStates, recordFinding, recordGoal, recordResearch, renderGoalTaskCard } from "../extensions/loop-sec/sec.ts";
+import { goalAuditReadiness, goalStates, recordFinding, recordGoal, recordObservation, recordResearch, renderGoalTaskCard } from "../extensions/loop-sec/sec.ts";
 import { loadSec } from "../extensions/loop-sec/store.ts";
 import { readTargetManifest } from "../extensions/loop-sec/targetManifest.ts";
 
@@ -62,4 +62,37 @@ test("an E-id without a current original artifact cannot advance a binary handof
     handoff: { status: "advanced", summary: "A binary was inspected without an input hash",
       evidenceIds: [run.value.id], missing: ["original artifact hash"], nextTask } });
   assert.equal(handoff.ok, false);
+});
+
+test("a binary-backed observation can hand off with artifact stamps, while a file name alone cannot", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-binary-observation-"));
+  process.env.PI_LOOPSC_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-binary-home-"));
+  fs.writeFileSync(path.join(cwd, "service"), Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  fs.writeFileSync(path.join(cwd, "entry.c"), "int entry(char *input) { return input[0]; }\n");
+  assert.equal(startLoop(cwd, loadSec(cwd).snapshot, { kind: "sec", objective: "Review input handling", goals: [] }).ok, true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+  assert.equal(recordGoal(cwd, { text: "Confirm an input handling outcome", impact: "other" }).ok, true);
+  assert.equal(tickLoop(cwd, loadSec(cwd).snapshot).action, "sent");
+  const run = await runExecution(cwd, { program: "/bin/echo", args: ["binary address checkpoint"],
+    purpose: "inspect", inputFiles: ["service"] });
+  if (!run.ok) return assert.fail(run.error);
+  const unsupported = recordObservation(cwd, { text: "A filename alone does not locate binary analysis", files: ["service"] });
+  if (!unsupported.ok) return assert.fail(unsupported.errors.join("; "));
+  const withoutRun = recordResearch(cwd, { handoff: { status: "advanced", summary: "The binary was analyzed",
+    evidenceIds: [unsupported.value.id], missing: ["next edge"], nextTask: "Check the next binary call" } });
+  assert.equal(withoutRun.ok, false);
+  if (!withoutRun.ok) assert.match(withoutRun.errors.join(" "), new RegExp(unsupported.value.id));
+
+  const observation = recordObservation(cwd, { text: "The binary observation is tied to a current tool run and source",
+    files: ["service", "entry.c"], executionIds: [run.value.id] });
+  if (!observation.ok) return assert.fail(observation.errors.join("; "));
+  const handoff = recordResearch(cwd, { direction: "Follow one input edge", why: "It has current original evidence",
+    next: "Check the next binary call", handoff: { status: "advanced", summary: "The original files were inspected",
+      evidenceIds: [observation.value.id], missing: ["next edge"], nextTask: "Check the next binary call" } });
+  if (!handoff.ok) return assert.fail(handoff.errors.join("; "));
+  assert.deepEqual(handoff.value.handoff?.evidenceFiles.map((item) => item.file), ["entry.c"]);
+  assert.deepEqual(handoff.value.handoff?.evidenceArtifacts?.map((item) => item.file), ["service"]);
+  assert.doesNotMatch(renderGoalTaskCard(loadSec(cwd).snapshot, 3, cwd), /证据已失效/);
+  fs.appendFileSync(path.join(cwd, "service"), Buffer.from([0]));
+  assert.match(renderGoalTaskCard(loadSec(cwd).snapshot, 3, cwd), /证据已失效/);
 });

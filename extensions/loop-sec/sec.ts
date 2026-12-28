@@ -57,6 +57,7 @@ import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry,
   verifyPhpSessionValueHop, verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
+import { markReportFresh } from "./reportFreshness.js";
 import { verifyStaticAnonymousEntry } from "./authBoundary.js";
 import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
@@ -1093,6 +1094,7 @@ export function recordObservation(
   const observationFiles = [...new Set(validated.value.location
     ? [validated.value.location.file] : validated.value.files ?? [])];
   const sourceFingerprints = observationFiles.flatMap((file) => {
+    if (isOriginalArtifactFile(projectRoot, file)) return [];
     const fingerprint = sourceFileFingerprint(projectRoot, file);
     return fingerprint ? [{ file, fingerprint }] : [];
   });
@@ -1883,9 +1885,49 @@ function binaryEvidence(projectRoot: string, id: string): BinaryPathVerification
   return record?.status === "supported" ? record : undefined;
 }
 
+type SourceStamp = { file: string; fingerprint: string };
+type ArtifactStamp = { file: string; sha256: string };
+
+function isOriginalArtifactFile(projectRoot: string, file: string): boolean {
+  return Boolean(readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === file));
+}
+
+/** An observation may cite source lines, an original artifact through E-ids, or both. */
+function observationProvenance(projectRoot: string, observation: SecObservation): {
+  valid: boolean; sources: SourceStamp[]; artifacts: ArtifactStamp[];
+} {
+  const files = [...new Set(observation.location ? [observation.location.file] : observation.files ?? [])];
+  const sourceStamps = observation.sourceFingerprints ?? [];
+  const executionStamps = (observation.executionIds ?? []).flatMap((id) =>
+    executionEvidence(projectRoot, id)?.artifacts ?? []);
+  const sources: SourceStamp[] = [];
+  const artifacts: ArtifactStamp[] = [];
+  const valid = files.length > 0 && files.every((file) => {
+    const recorded = sourceStamps.find((stamp) => stamp.file === file);
+    if (!isOriginalArtifactFile(projectRoot, file) && recorded &&
+        sourceFileFingerprint(projectRoot, file) === recorded.fingerprint &&
+        sourceCoordinateExists(projectRoot, file, observation.location?.file === file ? observation.location.line : undefined)) {
+      sources.push(recorded);
+      return true;
+    }
+    if (observation.location) return false; // A file:line is a source coordinate, never a binary address.
+    const artifact = executionStamps.find((stamp) => stamp.file === file &&
+      artifactHashMatches(projectRoot, stamp.file, stamp.sha256));
+    if (!artifact) return false;
+    artifacts.push(artifact);
+    return true;
+  });
+  return { valid, sources, artifacts };
+}
+
 function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id: string): { file: string; sha256: string }[] {
   const binary = binaryResult(projectRoot, id);
   if (binary) return [{ file: binary.claim.file, sha256: binary.claim.sha256 }];
+  const observation = snapshot.observations.find((item) => item.id === id);
+  if (observation) {
+    const provenance = observationProvenance(projectRoot, observation);
+    return provenance.valid ? provenance.artifacts : [];
+  }
   const finding = snapshot.findings.find((item) => item.id === id);
   if (finding?.artifactLocation && locatedEvidenceExists(snapshot, projectRoot, id)) {
     return [{ file: finding.artifactLocation.file, sha256: finding.artifactLocation.sha256 }];
@@ -2034,22 +2076,19 @@ export function recordResearch(
           snapshot.surfaces.find((item) => item.id === id)?.round) === loop.round)) {
       errors.push("an advanced or refuted handoff needs at least one evidence record from this round");
     }
-    if (evidenceIds.some((id) => !recordedEvidence(snapshot, id, projectRoot) || !locatedEvidenceExists(snapshot, projectRoot, id))) {
-      errors.push("handoff.evidenceIds must cite existing locatable evidence: current source, a fingerprinted E-id, or a current-hash B-id for the original artifact");
-    }
+    const invalidEvidence = evidenceIds.filter((id) =>
+      !recordedEvidence(snapshot, id, projectRoot) || !locatedEvidenceExists(snapshot, projectRoot, id));
+    if (invalidEvidence.length > 0) errors.push(
+      `handoff.evidenceIds needs locatable evidence; cannot locate ${invalidEvidence.join(", ")}: cite current source coordinates or an original artifact with a complete, fingerprinted E/B-id`,
+    );
     if ((status === "advanced" || status === "refuted") && evidenceIds.some((id) => /^B-\d+$/.test(id) &&
         binaryResult(projectRoot, id)?.status !== (status === "advanced" ? "supported" : "refuted"))) {
       errors.push(`handoff ${status} cannot cite a B-id whose result is not ${status === "advanced" ? "supported" : "refuted"}`);
     }
-    const sourceIds = evidenceIds.filter((id) => !/^[EB]-\d+$/.test(id) &&
-      !snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation));
-    const files = [...new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id)).filter((file): file is string => Boolean(file)))];
+    const files = [...new Set(evidenceIds.flatMap((id) => handoffSourceFiles(snapshot, projectRoot, id)))];
     const evidenceFiles = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
     const evidenceArtifacts = evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id));
-    if (files.length !== new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id))).size ||
-        evidenceFiles.some((item) => !item.fingerprint)) {
-      errors.push("handoff evidence needs readable, fingerprinted project source files");
-    }
+    if (evidenceFiles.some((item) => !item.fingerprint)) errors.push("handoff source files need current whole-file fingerprints");
     if (errors.length > 0) return { ok: false, errors };
     handoff = { status: status as GoalRoundHandoff["status"], summary: clip(summary, RESEARCH_LIMITS.line),
       evidenceIds, evidenceFiles: evidenceFiles.map((item) => ({ file: item.file, fingerprint: item.fingerprint! })),
@@ -2556,7 +2595,8 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
   if (observation) {
     const files = [...new Set(observation.location ? [observation.location.file] : observation.files ?? [])];
     const stamps = observation.sourceFingerprints ?? [];
-    return files.length > 0 && stamps.length === files.length && files.every((file) =>
+    return files.length > 0 && files.every((file) => !isOriginalArtifactFile(projectRoot, file)) &&
+      stamps.length === files.length && files.every((file) =>
       stamps.some((stamp) => stamp.file === file && sourceFileFingerprint(projectRoot, file) === stamp.fingerprint)) &&
       (observation.location
         ? sourceCoordinateExists(projectRoot, observation.location.file, observation.location.line)
@@ -2583,6 +2623,8 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
 function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: string): boolean {
   if (/^B-\d+$/.test(id)) return Boolean(binaryResult(projectRoot, id));
   if (/^E-\d+$/.test(id)) return Boolean(executionEvidence(projectRoot, id));
+  const observation = snapshot.observations.find((item) => item.id === id);
+  if (observation) return observationProvenance(projectRoot, observation).valid;
   const finding = snapshot.findings.find((item) => item.id === id);
   if (finding?.artifactLocation) {
     const location = finding.artifactLocation;
@@ -2611,6 +2653,15 @@ function evidenceSourceFiles(snapshot: TreeSnapshot, id: string): string[] {
     .filter((file): file is string => Boolean(file)))];
   const surface = snapshot.surfaces.find((item) => item.id === id);
   return surface?.location ? [surface.location.file] : [];
+}
+
+/** Only source-backed files belong in evidenceFiles; artifact-backed files use SHA-256 stamps. */
+function handoffSourceFiles(snapshot: TreeSnapshot, projectRoot: string, id: string): string[] {
+  if (/^[EB]-\d+$/.test(id)) return [];
+  const observation = snapshot.observations.find((item) => item.id === id);
+  if (observation) return observationProvenance(projectRoot, observation).sources.map((item) => item.file);
+  if (snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation)) return [];
+  return evidenceSourceFiles(snapshot, id);
 }
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
@@ -5984,9 +6035,8 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   if (!handoff && !task) return "";
   const lines = ["## 下一轮任务卡"];
   if (handoff) {
-    const sourceIds = handoff.evidenceIds.filter((id) => !/^[EB]-\d+$/.test(id) &&
-      !snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation));
-    const citedFiles = new Set(sourceIds.map((id) => evidenceSourceFile(snapshot, id)));
+    const citedFiles = new Set(projectRoot ? handoff.evidenceIds.flatMap((id) =>
+      handoffSourceFiles(snapshot, projectRoot, id)) : []);
     const currentArtifacts = projectRoot ? handoff.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id)) : [];
     const stampKey = (item: { file: string; sha256: string }): string => `${item.file}\0${item.sha256}`;
     const storedArtifacts = new Set((handoff.evidenceArtifacts ?? []).map(stampKey));
@@ -6255,6 +6305,10 @@ export function renderResearchBrief(
       lines.push("**先建立入口清单**：查路由注册、服务监听与外部调用入口，把能定位的入口记为 `sec_surface`。无法证明的部署条件保持未知。");
     }
     lines.push(`**尚未交代的审计范围**：${compact ? `${audit.gaps.length} 项；优先 ${audit.gaps.slice(0, 3).join("；")}` : audit.gaps.join("；")}`);
+    const openSurfaces = snapshot.surfaces.filter((item) => item.status === "open" || item.status === "digging")
+      .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.id.localeCompare(b.id));
+    if (openSurfaces.length > 0) lines.push(`已登记但未结案 ${openSurfaces.length} 项；当前可优先核对：${openSurfaces.slice(0, 3)
+      .map((item) => `${item.id} ${clip(item.title, 65)}${item.location ? ` (${item.location.file}:${item.location.line})` : ""}`).join("；")}。已有证据时用 sec_update 或 sec_clear 记录处置；这些只是建议，不限制其它调查。`);
     lines.push(compact
       ? "用 sec_surface、sec_observe、sec_research 记录本轮新证据；候选链的缺失跳保留在 threads。"
       : "用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。静态公网前提核对源码路由，只有实际部署验证模式要求版本与部署证据。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
@@ -6320,6 +6374,7 @@ export function renderResearchBrief(
 
   if (compact) {
     lines.push("工具：读源码；sec_target 识别目标；sec_skill 按问题加载方法；sec_source_scan 补扫超预算目录；sec_exec 运行并留存工具证据；sec_binary_verify 核对 ELF 直连跳；sec_observe 留定位事实，sec_finding 留发现，sec_research 维护方向/下一步/未解问题。完整记录按需用 sec_recall、sec_show 取回。");
+    lines.push("研究状态以 sec_research 持久保存；Pi todo 可用但不是每轮必需，不必把同一计划反复写两处。");
     if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("独立缺口可先用 sec_delegate_suggest 取可选任务卡，再用 sec_delegate 按需委派；用 sec_tasks 查看提议并在主会话核对正式证据后采纳。委派本身不算漏洞进展。");
   } else {
     lines.push("## 你可以调用什么（没有规定顺序，不需要都做）");
@@ -7018,7 +7073,7 @@ export function renderSecReport(
     for (const task of snapshot.auditTasks) {
       const first = projectRoot && opts.runDir ? readTaskProposals(projectRoot, opts.runDir, task.taskId).proposals[0] : undefined;
       const firstMs = first ? Math.max(0, Date.parse(first.createdAt) - Date.parse(task.createdAt)) : undefined;
-      lines.push(`- ${task.taskId} · ${task.role} · ${task.state}${task.subagentRunId ? ` · run ${task.subagentRunId}` : ""}${task.actualModel ? ` · model ${task.actualModel}` : ""}${task.childTurnCount !== undefined ? ` · ${task.childTurnCount} turns` : ""}${task.childToolCount !== undefined ? ` · ${task.childToolCount} tools` : ""}${task.childTokens !== undefined ? ` · ${task.childTokens} tokens` : ""}${firstMs !== undefined ? ` · first proposal ${Math.round(firstMs / 1_000)}s` : " · no proposal"}${task.note ? ` · ${clip(task.note, 160)}` : ""}`);
+      lines.push(`- ${task.taskId} · ${task.role} · ${task.state}${task.childReportedState ? ` · child ${task.childReportedState}` : ""}${task.subagentRunId ? ` · run ${task.subagentRunId}` : ""}${task.expectedModel ? ` · expected ${task.expectedModel}` : ""}${task.actualModel ? ` · actual ${task.actualModel}` : ""}${task.modelAttribution ? ` · attribution ${task.modelAttribution}` : ""}${task.childTurnCount !== undefined ? ` · ${task.childTurnCount} turns` : ""}${task.childToolCount !== undefined ? ` · ${task.childToolCount} tools` : ""}${task.childTokens !== undefined ? ` · ${task.childTokens} tokens` : ""}${firstMs !== undefined ? ` · first proposal ${Math.round(firstMs / 1_000)}s` : " · no proposal"}${task.note ? ` · ${clip(task.note, 160)}` : ""}`);
     }
     if (projectRoot && opts.runDir) {
       const board = boardSummary(projectRoot, opts.runDir);
@@ -7887,6 +7942,9 @@ export function writeSecReport(
     // Only the append-and-truncate pair this project uses everywhere: no rename,
     // no held fd, so a non-NTFS volume cannot fail the write.
     fs.writeFileSync(reportPath, text, "utf-8");
+    const freshness = markReportFresh(projectRoot, effectiveRunDir);
+    if (!freshness.ok) return { ok: true, value: reportPath,
+      warnings: [`report written, but freshness metadata failed: ${freshness.error}`] };
   } catch (error) {
     return { ok: false, errors: [`could not write the report: ${(error as Error).message}`] };
   }

@@ -174,7 +174,8 @@ export function recordTask(projectRoot: string, runDir: string, task: AuditTask)
 }
 
 export function updateTask(projectRoot: string, runDir: string, taskId: string,
-  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "asyncDir" | "requestedModel" | "actualModel" | "childTokens" | "childCostUsd" | "childToolCount" | "childTurnCount" |
+  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "asyncDir" | "expectedModel" | "requestedModel" | "actualModel" |
+    "childReportedState" | "modelAttribution" | "childTokens" | "childCostUsd" | "childToolCount" | "childTurnCount" |
     "stopRequestedAt" | "stopAcknowledgedAt" | "stopAttemptCount" | "terminalProof" | "note">>): BoardResult<AuditTask> {
   const prior = taskFor(projectRoot, runDir, taskId);
   if (!prior || !safeRunDirectory(projectRoot, runDir)) return { ok: false, error: "task not found in the specified run" };
@@ -490,7 +491,8 @@ export function reviewProposal(projectRoot: string, runDir: string, proposalId: 
   }
   const partialTask = task.state !== "completed";
   if (decision === "accepted" && (!["completed", "failed", "blocked", "stopped"].includes(task.state) ||
-      task.note?.startsWith("model mismatch") || formalEvidenceIds.length < 1 ||
+      (task.expectedModel && task.modelAttribution !== "matched") || task.note?.startsWith("model mismatch") ||
+      formalEvidenceIds.length < 1 ||
       formalEvidenceIds.some((id) => !evidenceExists(projectRoot, runDir, snapshot, id)))) {
     return { ok: false, error: "accept requires a terminal non-stale task and matching formal O/F/S/E/B evidence in this run" };
   }
@@ -555,7 +557,8 @@ export function boardSummary(projectRoot: string, runDir: string, focusTaskId?: 
       Boolean(proposal.artifactFingerprints?.some((item) => !fingerprintMatches(item.path, item.sha256)));
     return { ok: true, value: { version: 1, runDir, revision,
       task: { taskId: task.taskId, role: task.role, state: task.state, targetRef: task.targetRef,
-        actualModel: task.actualModel, note: task.note },
+        childReportedState: task.childReportedState, expectedModel: task.expectedModel,
+        actualModel: task.actualModel, modelAttribution: task.modelAttribution, note: task.note },
       proposal: { ...proposal, claim: proposal.claim ?? proposal.summary.slice(0, 200),
         claimScope: proposal.claimScope ?? "legacy-unspecified", stale,
         review: reviewed.get(proposal.proposalId) ?? null },

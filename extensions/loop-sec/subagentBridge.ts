@@ -44,8 +44,18 @@ function statusArtifact(task: AuditTask): Record<string, unknown> {
     if (path.basename(directory) !== task.subagentRunId || path.basename(path.dirname(directory)) !== "async-subagent-runs" ||
         !directory.startsWith(temp + path.sep) && !directory.startsWith(projectState + path.sep)) return {};
     const status = object(JSON.parse(fs.readFileSync(path.join(directory, "status.json"), "utf8")));
-    return status.runId === task.subagentRunId && status.sessionId === task.ownerSessionId ? status : {};
+    const session = str(status.sessionId);
+    const sessionMatches = session === task.ownerSessionId || Boolean(session && path.isAbsolute(session) &&
+      (path.basename(session) === `${task.ownerSessionId}.jsonl` ||
+        path.basename(session).endsWith(`_${task.ownerSessionId}.jsonl`)));
+    const requestAlias = `rpc-spawn-${task.requestId}`;
+    const aliasMatches = status.toolCallId === requestAlias ||
+      (status.toolCallId === undefined && session === task.ownerSessionId); // Older pi-subagents status.
+    return status.runId === task.subagentRunId && sessionMatches && aliasMatches ? status : {};
   } catch { return {}; }
+}
+function attribution(expected: string | undefined, actual: string | undefined): AuditTask["modelAttribution"] {
+  return !expected || !actual ? "unknown" : expected === actual ? "matched" : "mismatched";
 }
 function expectedRoleModel(projectRoot: string, role: AuditAgentRole): string | undefined {
   try {
@@ -148,6 +158,8 @@ export class SubagentBridge {
 
   async spawn(projectRoot: string, sessionId: string, task: AuditTask): Promise<AuditTask> {
     this.remember(projectRoot, sessionId);
+    const expectedModel = this.expectedModel(projectRoot, task.role);
+    if (expectedModel) updateTask(projectRoot, task.runDir, task.taskId, { expectedModel });
     const ping = await this.call("ping", {}, randomUUID(), 3_000);
     if (!ping.success) return updateTask(projectRoot, task.runDir, task.taskId,
       { state: "blocked", note: `pi-subagents RPC unavailable: ${ping.error?.message ?? "no reply"}` }).ok
@@ -222,15 +234,18 @@ export class SubagentBridge {
     const actualModel = modelName(info.model) ?? modelName(Array.isArray(info.results) ? object(info.results[0]).model : undefined) ??
       modelName(Array.isArray(info.steps) ? object(info.steps[0]).model : undefined) ??
       modelName(Array.isArray(artifact.steps) ? object(artifact.steps[0]).model : undefined);
-    const requestedModel = modelName(info.requestedModel);
-    const expected = this.expectedModel(projectRoot, task.role);
+    const requestedModel = modelName(info.requestedModel) ??
+      modelName(Array.isArray(info.steps) ? object(info.steps[0]).requestedModel : undefined) ??
+      modelName(Array.isArray(artifact.steps) ? object(artifact.steps[0]).requestedModel : undefined);
+    const expected = task.expectedModel ?? requestedModel ?? this.expectedModel(projectRoot, task.role);
     let nextState: AuditTaskState = task.state;
     if (["complete", "completed", "done", "success"].includes(state ?? "")) nextState = "completed";
     else if (["failed", "error", "rejected"].includes(state ?? "")) nextState = "failed";
     else if (["stopped", "aborted"].includes(state ?? "")) nextState = "stopped";
     else if (["paused", "partial", "blocked"].includes(state ?? "")) nextState = "blocked";
     else if (["running", "queued", "stopping"].includes(state ?? "")) nextState = "running";
-    if (nextState === "completed" && expected && actualModel !== expected) nextState = "blocked";
+    const modelAttribution = attribution(expected, actualModel);
+    if (nextState === "completed" && expected && modelAttribution !== "matched") nextState = "blocked";
     const extensionStatus = object(info.runtimeAcknowledgedExtensions);
     const acknowledged = Array.isArray(extensionStatus.ids) && extensionStatus.ids.includes("pi-audit-loopsec-1");
     const proposals = readTaskProposals(projectRoot, task.runDir, task.taskId).proposals;
@@ -251,6 +266,7 @@ export class SubagentBridge {
     const latest = taskFor(projectRoot, task.runDir, task.taskId) ?? task;
     if (["completed", "failed", "stale", "stopped"].includes(latest.state) && nextState === "running") return latest;
     const patch: Partial<AuditTask> = { state: nextState,
+      ...(state ? { childReportedState: state } : {}), modelAttribution,
       ...(runId ? { subagentRunId: runId } : {}),
       ...(str(info.asyncDir) ? { asyncDir: str(info.asyncDir) } : {}),
       ...(actualModel ? { actualModel } : {}), ...(requestedModel ? { requestedModel } : {}),
@@ -259,8 +275,10 @@ export class SubagentBridge {
       ...(typeof info.toolCount === "number" && Number.isFinite(info.toolCount) ? { childToolCount: info.toolCount } : {}),
       ...(typeof info.turnCount === "number" && Number.isFinite(info.turnCount) ? { childTurnCount: info.turnCount } : {}),
       ...(state === "stopped" || proof !== "unavailable" ? { terminalProof: proof } : {}),
-      note: nextState === "blocked" && expected && actualModel !== expected
-        ? `model mismatch: expected ${expected}, actual ${actualModel ?? "unknown"}`
+      note: nextState === "blocked" && expected && modelAttribution === "mismatched"
+        ? `model mismatch: expected ${expected}, actual ${actualModel}`
+        : nextState === "blocked" && expected && modelAttribution === "unknown" && ["complete", "completed"].includes(state ?? "")
+          ? `model attribution unknown: expected ${expected}; child reports ${state}; inspect the original status before accepting proposals`
         : nextState === "blocked" && ["complete", "completed"].includes(state ?? "") && !acknowledged && proposals.length === 0
           ? "child completed without a blackboard proposal or runtime extension acknowledgement"
         : state === "stopped" ? `child reports stopped; process terminal proof ${proof}${proof === "observed" ? "" : " (not independently verified)"}`
@@ -281,25 +299,29 @@ export class SubagentBridge {
     if (!state || !["complete", "completed", "failed", "paused", "stopped", "rejected"].includes(state)) return;
     const actualModel = modelName(status.model) ??
       modelName(Array.isArray(status.steps) ? object(status.steps[0]).model : undefined);
-    const expected = this.expectedModel(projectRoot, task.role);
+    const requestedModel = modelName(status.requestedModel) ??
+      modelName(Array.isArray(status.steps) ? object(status.steps[0]).requestedModel : undefined);
+    const expected = task.expectedModel ?? requestedModel ?? this.expectedModel(projectRoot, task.role);
+    const modelAttribution = attribution(expected, actualModel);
     const acknowledged = Array.isArray(object(status.runtimeAcknowledgedExtensions).ids) &&
       (object(status.runtimeAcknowledgedExtensions).ids as unknown[]).includes("pi-audit-loopsec-1");
     const proposals = readTaskProposals(projectRoot, task.runDir, task.taskId).proposals;
     let next: AuditTaskState = ["complete", "completed"].includes(state) ? "completed"
       : state === "stopped" ? "stopped" : state === "failed" || state === "rejected" ? "failed" : "blocked";
-    if (next === "completed" && (expected && actualModel !== expected || !acknowledged && proposals.length === 0)) next = "blocked";
+    if (next === "completed" && (expected && modelAttribution !== "matched" || !acknowledged && proposals.length === 0)) next = "blocked";
     const proof = terminalProof(status.processTerminal);
     const tokens = typeof status.totalTokens === "number" ? status.totalTokens : object(status.totalTokens).total;
     const cost = typeof status.totalCost === "number" ? status.totalCost : object(status.totalCost).costUsd;
     const failure = safeStatusError(status.error);
-    updateTask(projectRoot, task.runDir, task.taskId, { state: next,
+    updateTask(projectRoot, task.runDir, task.taskId, { state: next, childReportedState: state, modelAttribution,
       ...(state === "stopped" || proof !== "unavailable" ? { terminalProof: proof } : {}),
       ...(actualModel ? { actualModel } : {}),
+      ...(requestedModel ? { requestedModel } : {}),
       ...(typeof tokens === "number" ? { childTokens: tokens } : {}),
       ...(typeof cost === "number" ? { childCostUsd: cost } : {}),
       ...(typeof status.toolCount === "number" ? { childToolCount: status.toolCount } : {}),
       ...(typeof status.turnCount === "number" ? { childTurnCount: status.turnCount } : {}),
-      note: `recovered ${state} from original Pi session ${task.ownerSessionId}; no child was relaunched${state === "stopped" ? `; process terminal proof ${proof}` : ""}${failure ? `; ${failure}` : ""}` });
+      note: `child reports ${state}; task ${next}; model attribution ${modelAttribution}; recovered from original Pi session ${task.ownerSessionId}; no child was relaunched${state === "stopped" ? `; process terminal proof ${proof}` : ""}${failure ? `; ${failure}` : ""}` });
   }
 
   async reconcileAll(projectRoot: string, sessionId: string): Promise<void> {

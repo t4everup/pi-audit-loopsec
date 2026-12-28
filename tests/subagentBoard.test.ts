@@ -192,6 +192,7 @@ test("model mismatch blocks acceptance and changed target makes a proposal stale
   bus.model = "other/model";
   await bridge.reconcileAll(root, "parent-session");
   assert.equal(taskFor(root, ".", task.taskId)?.state, "blocked");
+  assert.equal(taskFor(root, ".", task.taskId)?.modelAttribution, "mismatched");
   const located = recordObservation(root, { text: "Main checked the synthetic source", location: { file: "service.c", line: 1 } });
   if (!located.ok) return assert.fail(located.errors.join("; "));
   assert.equal(reviewProposal(root, ".", posted.value.proposalId, "accepted", [located.value.id],
@@ -357,6 +358,11 @@ test("Pi sec_delegate and sec_tasks tool surface binds a task to the active run"
   const delegate = await registered.get("sec_delegate")!.execute("delegate", { role: "source-flow", goalId,
     question: "Locate the caller of the synthetic handler", targetFiles: ["service.c"] }, undefined, undefined, ctx);
   assert.match(delegate.content[0].text, /D-0001.*running/);
+  const repeatedSuggestion = await registered.get("sec_delegate_suggest")!.execute("suggest-again", {}, undefined, undefined, ctx);
+  const repeatedCard = JSON.parse(repeatedSuggestion.content[0].text) as {
+    suggestions: Array<{ role: string }>; existingTasks: Array<{ taskId: string; state: string }> };
+  assert.equal(repeatedCard.suggestions.some((item) => item.role === "source-flow"), false);
+  assert.deepEqual(repeatedCard.existingTasks.map((item) => [item.taskId, item.state]), [["D-0001", "running"]]);
   const listed = await registered.get("sec_tasks")!.execute("tasks", { action: "list", runDir: "." }, undefined, undefined, ctx);
   assert.match(listed.content[0].text, /D-0001 source-flow running/);
   const byChildRun = await registered.get("sec_tasks")!.execute("tasks", { action: "list", subagentRunId: "child-1" }, undefined, undefined, ctx);
@@ -445,6 +451,64 @@ test("current-session reconciliation keeps model and failure detail from the pro
   assert.equal(task?.state, "failed");
   assert.equal(task?.actualModel, "gpt-free/gpt-6.1-sol");
   assert.match(task?.note ?? "", /timed out/);
+});
+
+test("a path-shaped Pi session ID and exact spawn alias recover the actual child model", async () => {
+  const { root, goalId } = fixture();
+  const bus = new MockBus();
+  bus.state = "completed";
+  bus.blankStatusDetails = true;
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const created = createAuditTask(root, ".", "parent-session", { role: "reverse", goalId,
+    question: "Locate one synthetic call edge", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  await bridge.spawn(root, "parent-session", created.value);
+  const statusDir = path.join(root, ".pi-loopsec", "runtime", "subagents", "async-subagent-runs", "child-1");
+  fs.mkdirSync(statusDir, { recursive: true });
+  const status = { runId: "child-1", toolCallId: `rpc-spawn-${created.value.requestId}`,
+    sessionId: path.join(root, "sessions", "2026-12-28T00-00-00Z_parent-session.jsonl"),
+    state: "complete", steps: [{ model: "gpt-free/gpt-6.1-sol" }],
+    runtimeAcknowledgedExtensions: { ids: ["pi-audit-loopsec-1"] }, toolCount: 34, turnCount: 21 };
+  fs.writeFileSync(path.join(statusDir, "status.json"), JSON.stringify(status));
+  assert.equal(updateTask(root, ".", created.value.taskId, { asyncDir: statusDir }).ok, true);
+  await bridge.reconcileAll(root, "parent-session");
+  const task = taskFor(root, ".", created.value.taskId);
+  assert.equal(task?.state, "completed");
+  assert.equal(task?.childReportedState, "completed");
+  assert.equal(task?.actualModel, "gpt-free/gpt-6.1-sol");
+  assert.equal(task?.modelAttribution, "matched");
+  assert.equal(task?.childToolCount, 4, "live RPC metrics remain authoritative when present");
+  assert.equal(bus.spawns, 1);
+});
+
+test("a wrong request alias cannot certify a path session; later valid status recovers without a new spawn", async () => {
+  const { root, goalId } = fixture();
+  const bus = new MockBus();
+  bus.state = "completed";
+  bus.blankStatusDetails = true;
+  const bridge = new SubagentBridge(bus, () => "gpt-free/gpt-6.1-sol");
+  const created = createAuditTask(root, ".", "parent-session", { role: "skeptic", goalId,
+    question: "Check the synthetic input premise", evidenceIds: [], targetFiles: ["service.c"], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  await bridge.spawn(root, "parent-session", created.value);
+  const statusDir = path.join(root, ".pi-loopsec", "runtime", "subagents", "async-subagent-runs", "child-1");
+  fs.mkdirSync(statusDir, { recursive: true });
+  const status = { runId: "child-1", toolCallId: "rpc-spawn-wrong-request",
+    sessionId: path.join(root, "sessions", "2026-12-28T00-00-00Z_parent-session.jsonl"),
+    state: "complete", steps: [{ model: "gpt-free/gpt-6.1-sol" }],
+    runtimeAcknowledgedExtensions: { ids: ["pi-audit-loopsec-1"] } };
+  fs.writeFileSync(path.join(statusDir, "status.json"), JSON.stringify(status));
+  assert.equal(updateTask(root, ".", created.value.taskId, { asyncDir: statusDir }).ok, true);
+  await bridge.reconcileAll(root, "parent-session");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.state, "blocked");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.modelAttribution, "unknown");
+  assert.match(taskFor(root, ".", created.value.taskId)?.note ?? "", /attribution unknown/);
+  fs.writeFileSync(path.join(statusDir, "status.json"), JSON.stringify({ ...status,
+    toolCallId: `rpc-spawn-${created.value.requestId}` }));
+  await bridge.reconcileAll(root, "parent-session");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.state, "completed");
+  assert.equal(taskFor(root, ".", created.value.taskId)?.modelAttribution, "matched");
+  assert.equal(bus.spawns, 1);
 });
 
 test("provider failure is recorded with a diagnostic and never retries the child automatically", async () => {

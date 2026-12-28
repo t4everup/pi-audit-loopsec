@@ -1296,7 +1296,7 @@ export interface GoalRoundHandoff {
   evidenceIds: string[];
   /** Whole-file source stamps captured by the extension for the cited evidence. */
   evidenceFiles: { file: string; fingerprint: string }[];
-  /** Original compiled artifacts cited through E-ids; these do not prove an attack-path hop. */
+  /** Original compiled artifacts cited through E/B or linked observations/findings; not an attack-path proof. */
   evidenceArtifacts?: { file: string; sha256: string }[];
   missing: string[];
   nextTask: string;
@@ -1544,6 +1544,8 @@ export interface AuditLoopState {
    * interruption" from turning into "never stop".
    */
   silentStreak?: number;
+  /** Last explicit provider failure for the in-flight round; never a conclusion about the target. */
+  lastModelFailure?: { round: number; at: string; summary: string; model?: string };
   /** Consecutive research rounds that added no auditable result. */
   researchIdleRounds?: number;
   /**
@@ -2727,8 +2729,13 @@ export interface AuditTask {
   subagentRunId?: string;
   asyncDir?: string;
   ownerSessionId: string;
+  /** Frozen at launch; later changes to Pi role settings do not rewrite this task's contract. */
+  expectedModel?: string;
   requestedModel?: string;
   actualModel?: string;
+  /** Pi runner lifecycle and model attribution are independent of the audit task trust state. */
+  childReportedState?: string;
+  modelAttribution?: "matched" | "mismatched" | "unknown";
   childTokens?: number;
   childCostUsd?: number;
   childToolCount?: number;

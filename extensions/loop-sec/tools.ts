@@ -33,7 +33,7 @@ import { recordSourceScan } from "./sourceScan.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
-import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, AUDIT_ROLES } from "./board.js";
+import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, taskTargetFresh, AUDIT_ROLES } from "./board.js";
 import { listRuns, loadSecIn, readActiveRun, readTurnClaim } from "./store.js";
 import type { SubagentBridge } from "./subagentBridge.js";
 import { loadSettings } from "./settings.js";
@@ -95,18 +95,34 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         .sort((a, b) => Number(/(?:entry|auth|route|controller|api)/i.test(b)) -
           Number(/(?:entry|auth|route|controller|api)/i.test(a)) || a.localeCompare(b));
       const manifest = readTargetManifest(root, runDir);
-      const binary = manifest?.artifacts.find((item) => item.kind === "elf" && item.priority <= 3 && item.sha256);
+      const artifact = manifest?.artifacts.find((item) => item.priority <= 3 && item.sha256);
       const suggestions: Array<Record<string, unknown>> = [];
-      if (sourceFiles.length > 0) suggestions.push({ role: "source-flow", goalId: goal.id,
-        question: `Independently trace external input and authentication in ${sourceFiles.slice(0, 3).join(", ")}; name the exact missing edge to ${goal.impact}.`,
-        targetFiles: sourceFiles.slice(0, 3), evidenceIds: [], constraints: ["Respect this run's recorded scope and test boundaries"],
-        why: "Source entry/auth checks can run independently of the main sink investigation" });
-      if (binary) suggestions.push({ role: "reverse", goalId: goal.id,
-        question: `Locate one goal-relevant direct call/argument hop in original ${binary.file}; give its address and original hash, or state the missing fact.`,
-        targetFiles: [binary.file], evidenceIds: [], constraints: ["Keep the original binary unchanged"],
-        why: "A binary address question can be separated from source entry/auth review" });
-      return text(JSON.stringify({ runDir, goalId: goal.id, suggestions,
-        note: "Suggestions are optional. Keep the main audit in the parent; edit one question before sec_delegate. Omit threadId unless already recorded and cite only current fingerprinted evidenceIds." }, null, 2));
+      const existingTasks: Array<Record<string, unknown>> = [];
+      const propose = (card: { role: "source-flow" | "reverse"; targetFiles: string[]; [key: string]: unknown }): void => {
+        const existing = snapshot.auditTasks.find((task) => task.goalId === goal.id && task.role === card.role &&
+          taskTargetFresh(root, task) && card.targetFiles.every((file) =>
+            task.targetRef.files.some((target) => target.file === file)));
+        if (existing) existingTasks.push({ taskId: existing.taskId, role: existing.role, state: existing.state,
+          targetFiles: existing.targetRef.files.map((item) => item.file),
+          next: `sec_tasks action=show taskId=${existing.taskId}; inspect the result, then delegate only a distinct unanswered question` });
+        else suggestions.push(card);
+      };
+      if (artifact) propose({ role: "reverse", goalId: goal.id,
+        question: `Inspect one goal-relevant internal call or data edge in original ${artifact.file} (${artifact.kind}); give its exact coordinate and current hash, or state the missing fact.`,
+        targetFiles: [artifact.file], provenance: "original artifact fingerprinted by target manifest",
+        suggestedTool: artifact.suggestedTool, toolAvailable: artifact.toolAvailable,
+        independentVerifier: artifact.kind === "elf"
+          ? "sec_binary_verify supports only x86-64 ELF direct calls and straight-line rdi; check the actual architecture first"
+          : "no built-in independent path verifier for this format; use available Pi tools and keep unverified hops unknown",
+        evidenceIds: [], constraints: ["Keep the original artifact unchanged"],
+        why: "An artifact edge can be investigated independently of source entry/auth review" });
+      if (sourceFiles.length > 0) propose({ role: "source-flow", goalId: goal.id,
+        question: `First confirm whether ${sourceFiles.slice(0, 3).join(", ")} are original target implementation files. If so, trace external input and authentication; otherwise report the missing original files.`,
+        targetFiles: sourceFiles.slice(0, 3), provenance: "source scan candidate; original-target role unconfirmed",
+        evidenceIds: [], constraints: ["Respect this run's recorded scope and test boundaries"],
+        why: "Source candidates need provenance checked before an entry/auth conclusion" });
+      return text(JSON.stringify({ runDir, goalId: goal.id, suggestions, existingTasks,
+        note: "Suggestions are optional. Inspect existing tasks before repeating a question. Keep the main audit in the parent; edit one question before sec_delegate. Omit threadId unless already recorded and cite only current fingerprinted evidenceIds." }, null, 2));
     },
   }));
   pi.registerTool(defineTool({

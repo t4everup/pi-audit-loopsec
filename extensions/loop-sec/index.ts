@@ -18,6 +18,8 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -80,6 +82,8 @@ import { recordUsage, usageTokensForRound } from "./usage.js";
 import { recordExternalBashResult } from "./execution.js";
 import { SubagentBridge } from "./subagentBridge.js";
 import { boardSummary, tasksWaiting } from "./board.js";
+import { redactSecrets } from "./redaction.js";
+import { reportFreshness } from "./reportFreshness.js";
 // Re-exported so the command surface (and anything that imported it from here) keeps working; the
 // implementation lives in `args.ts` because that module has no host dependency and is therefore
 // testable in an installed checkout.
@@ -88,6 +92,21 @@ import { LOOP_VERBS, parseArgs, tailAfterVerb } from "./args.js";
 
 const GOAL_START_USAGE = '/goalsec start "<objective>" [maxRounds=0] [plateau=12]';
 const GOAL_VERBS = LOOP_VERBS.filter((verb) => verb !== "deep");
+
+function extensionBuild(): string {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  let version = "unknown";
+  try { version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version ?? version; }
+  catch { /* A standalone extension has no package manifest. */ }
+  if (!fs.existsSync(path.join(root, ".git"))) return version;
+  try {
+    const revision = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: root, timeout: 1_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return `${version} (${revision})`;
+  } catch { return version; }
+}
+const EXTENSION_BUILD = extensionBuild();
 
 function validRoundCount(value: string, minimum: number): boolean {
   return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= minimum;
@@ -265,6 +284,21 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
       const pending = readTurnClaim(ctx.cwd);
       if (!pending || event.message.role !== "assistant") return;
       const round = pending.round ?? loadSecIn(ctx.cwd, pending.dir)?.snapshot.loop?.awaitingRound;
+      if (round !== undefined && round !== null) {
+        const loop = loadSecIn(ctx.cwd, pending.dir)?.snapshot.loop;
+        if (loop?.status === "running" && loop.awaitingRound === round) {
+          if (event.message.stopReason === "error") {
+            const raw = event.message.errorMessage || "Provider returned an error without detail";
+            const summary = redactSecrets(raw).text.replace(/\s+/g, " ").slice(0, 400);
+            writeLoop(ctx.cwd, { ...loop, lastModelFailure: { round, at: nowIso(), summary,
+              model: `${event.message.provider}/${event.message.model}` } }, nowIso(), pending.dir);
+          } else if (loop.lastModelFailure?.round === round) {
+            const { lastModelFailure, ...recovered } = loop;
+            void lastModelFailure;
+            writeLoop(ctx.cwd, recovered, nowIso(), pending.dir);
+          }
+        }
+      }
       recordUsage(ctx.cwd, { messageEntryId: event.messageEntryId,
         ...(round !== undefined && round !== null ? { round } : {}),
         model: `${event.message.provider}/${event.message.model}`,
@@ -646,6 +680,15 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
               return;
             }
             const title = goalMode ? [`/goalsec${actedOn()}`] : [];
+            const health = goalMode ? await subagents.call("ping", {}, undefined, 1_500) : undefined;
+            const freshness = goalMode ? reportFreshness(cwd, goalDir) : undefined;
+            const diagnostics = goalMode ? [
+              `Plugin: ${EXTENSION_BUILD} · model: ${snapshot.loop?.model ?? "unknown"}`,
+              `pi-subagents RPC: ${health?.success ? "ready" : "unavailable"}`,
+              `Report: ${freshness?.status ?? "missing"}${freshness?.status === "stale" ? ` (${freshness.reason})` : ""}`,
+              `Open surfaces: ${snapshot.surfaces.filter((item) => item.status === "open" || item.status === "digging").length}`,
+              ...(snapshot.loop?.lastModelFailure ? [`Last provider error (r${snapshot.loop.lastModelFailure.round}): ${snapshot.loop.lastModelFailure.summary}`] : []),
+            ] : [];
             const scope = goalMode && Array.isArray(snapshot.loop?.goals)
               ? (() => {
                   const audit = goalAuditReadiness(snapshot, cwd);
@@ -660,12 +703,13 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             const taskLines = goalMode && goalDir !== undefined ? (() => {
               const board = boardSummary(cwd, goalDir);
               if (!board.ok) return [];
-              const tasks = board.value.tasks as Array<{ taskId: string; role: string; state: string; actualModel?: string; note?: string }>;
+              const tasks = board.value.tasks as Array<{ taskId: string; role: string; state: string; actualModel?: string;
+                childReportedState?: string; modelAttribution?: string; note?: string }>;
               const reviews = (board.value.proposals as Array<{ review?: { decision?: string } }>) ?? [];
               return [`Subagents: ${tasks.length} task(s), ${tasksWaiting(snapshot).length} waiting; ${reviews.filter((item) => item.review?.decision === "accepted").length} proposal(s) accepted`,
-                ...tasks.slice(-8).map((task) => `  ${task.taskId} ${task.role} ${task.state}${task.actualModel ? ` model=${task.actualModel}` : ""}${task.note ? ` · ${clip(task.note, 180)}` : ""}`)];
+                ...tasks.slice(-8).map((task) => `  ${task.taskId} ${task.role} ${task.state}${task.childReportedState ? ` child=${task.childReportedState}` : ""}${task.modelAttribution ? ` attribution=${task.modelAttribution}` : ""}${task.actualModel ? ` model=${task.actualModel}` : ""}${task.note ? ` · ${clip(task.note, 180)}` : ""}`)];
             })() : [];
-            notify([...title, ...renderLoopStatus(snapshot), ...scope, ...taskLines, "", ...renderSecFindings(snapshot)].join("\n"), "info");
+            notify([...title, ...renderLoopStatus(snapshot), ...diagnostics, ...scope, ...taskLines, "", ...renderSecFindings(snapshot)].join("\n"), "info");
             return;
           }
 

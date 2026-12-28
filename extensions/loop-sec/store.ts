@@ -2124,6 +2124,18 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
     ...(typeof o.silentStreak === "number" && Number.isFinite(o.silentStreak) && o.silentStreak > 0
       ? { silentStreak: Math.max(0, Math.floor(o.silentStreak)) }
       : {}),
+    ...(o.lastModelFailure && typeof o.lastModelFailure === "object" && !Array.isArray(o.lastModelFailure) &&
+      typeof (o.lastModelFailure as Record<string, unknown>).round === "number" &&
+      typeof (o.lastModelFailure as Record<string, unknown>).at === "string" &&
+      typeof (o.lastModelFailure as Record<string, unknown>).summary === "string"
+      ? { lastModelFailure: {
+          round: num((o.lastModelFailure as Record<string, unknown>).round),
+          at: String((o.lastModelFailure as Record<string, unknown>).at).slice(0, 40),
+          summary: String((o.lastModelFailure as Record<string, unknown>).summary).slice(0, 400),
+          ...(typeof (o.lastModelFailure as Record<string, unknown>).model === "string"
+            ? { model: String((o.lastModelFailure as Record<string, unknown>).model).slice(0, 120) } : {}),
+        } }
+      : {}),
     ...(typeof o.researchIdleRounds === "number" && Number.isFinite(o.researchIdleRounds) && o.researchIdleRounds > 0
       ? { researchIdleRounds: Math.max(0, Math.floor(o.researchIdleRounds)) }
       : {}),

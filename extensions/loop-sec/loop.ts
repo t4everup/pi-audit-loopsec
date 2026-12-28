@@ -1261,6 +1261,7 @@ export function resumeLoop(
     stallRounds: 0,
     // CLEARED, or the very next tick re-pauses on a streak that belongs to the previous attempt.
     silentStreak: 0,
+    lastModelFailure: undefined,
     researchIdleRounds: 0,
     // A RESUMED RUN HAS NO ROUND IN FLIGHT. Clearing it here also HEALS a run that an earlier `pause`
     // left fenced (the fence used to survive a pause), and that is the only thing which makes such a
@@ -2406,6 +2407,14 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   //
   // BEFORE the plateau on purpose: when both are due, the environment is the more likely explanation and the
   // one the operator can act on.
+  if (current.lastModelFailure?.round === current.round) {
+    const failure = current.lastModelFailure;
+    const pausedReason = `模型调用在第 ${failure.round} 轮明确失败（${failure.model ?? "model unknown"}）：${failure.summary}。` +
+      `本次运行已暂停；这不是目标研究结论。检查模型服务配置后用 /${commandNameForRun(current)} resume 继续。`;
+    const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at, pausedReason };
+    writeLoop(projectRoot, paused, at);
+    return { action: "paused", reason: pausedReason, round: current.round, previous };
+  }
   const silentPauseAfter = pauseOnSilentRoundsOf(projectRoot);
   if (silentPauseAfter > 0 && (current.silentStreak ?? 0) >= silentPauseAfter) {
     // NAME THE LIKELY CAUSE, INCLUDING THE ONE THAT IS NOT A NETWORK PROBLEM.
