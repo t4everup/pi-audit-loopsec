@@ -97,7 +97,7 @@ The main Pi session stays in its normal `~/.pi/agent/sessions/` directory. `exp-
 
 ### OMP native task variant
 
-The same package has a separate `omp.extensions` entry at `extensions/loop-sec/omp.ts`. OMP uses its native blocking `task` agents from this package's `agents/` directory; it does not load `pi-subagents`. The five roles default to the installed OMP selector `tg-newapi/qax-deepseek-v4.1-flash`. To install from a checkout, run `omp plugin link /absolute/path/to/pi-audit-loopsec`, then `node scripts/install-omp-skills.mjs` to copy the existing Pi audit skills into `~/.omp/agent/skills` without changing the Pi originals. Run the skill installer with `--dry-run` first to inspect conflicts. Open a fresh OMP session after linking; an existing session keeps its loaded extension code.
+The same package has a separate `omp.extensions` entry at `extensions/loop-sec/omp.ts`. OMP uses its native blocking `task` agents from this package's `agents/` directory; it does not load `pi-subagents`. The five packaged role definitions do not pin a model or thinking level: OMP's `task.agentModelOverrides` is the operator's model configuration, with the parent model as the fallback when no override is set. To install from a checkout, run `omp plugin link /absolute/path/to/pi-audit-loopsec`, then `node scripts/install-omp-skills.mjs` to copy the existing Pi audit skills into `~/.omp/agent/skills` without changing the Pi originals. Run the skill installer with `--dry-run` first to inspect conflicts. Open a fresh OMP session after linking; an existing session keeps its loaded extension code.
 
 Choose each child's model and thinking level in `~/.omp/agent/config.yml`; OMP's `task.agentModelOverrides` takes precedence over the role file's `model`. For example:
 

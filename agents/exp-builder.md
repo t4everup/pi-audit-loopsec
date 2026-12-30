@@ -1,7 +1,6 @@
 ---
 name: exp-builder
 description: Build a minimal local reproduction for an existing, located finding
-model: tg-newapi/qax-deepseek-v4.1-flash
 blocking: true
 structured: true
 tools: read, grep, find, ls, bash, write, edit

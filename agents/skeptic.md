@@ -1,7 +1,6 @@
 ---
 name: skeptic
 description: Independently challenge one candidate vulnerability or exploit claim
-model: tg-newapi/qax-deepseek-v4.1-flash
 blocking: true
 structured: true
 tools: read, grep, find, ls, lsp, ast_grep

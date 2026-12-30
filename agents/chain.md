@@ -1,7 +1,6 @@
 ---
 name: chain
 description: Test whether recorded capabilities form one connected goal-impact chain
-model: tg-newapi/qax-deepseek-v4.1-flash
 blocking: true
 structured: true
 tools: read, grep, find, ls, lsp, ast_grep

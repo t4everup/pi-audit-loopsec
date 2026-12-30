@@ -1,7 +1,6 @@
 ---
 name: reverse
 description: Inspect one original binary or compiled artifact edge for the goal
-model: tg-newapi/qax-deepseek-v4.1-flash
 blocking: true
 structured: true
 tools: read, grep, find, ls, bash

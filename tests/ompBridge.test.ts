@@ -3,6 +3,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import ompLoopsec from "../extensions/loop-sec/omp.ts";
 import { OmpNativeBridge } from "../extensions/loop-sec/ompBridge.ts";
@@ -10,6 +11,16 @@ import { createAuditTask, readTaskProposals, reviewProposal, taskFor } from "../
 import { advanceRuns, startLoop } from "../extensions/loop-sec/loop.ts";
 import { recordGoal, recordObservation } from "../extensions/loop-sec/sec.ts";
 import { loadSec } from "../extensions/loop-sec/store.ts";
+
+test("packaged OMP roles leave model and effort selection to the operator configuration", () => {
+  const agentsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../agents");
+  for (const role of ["source-flow", "reverse", "chain", "skeptic", "exp-builder"]) {
+    const frontmatter = fs.readFileSync(path.join(agentsDir, `${role}.md`), "utf8").split("---")[1] ?? "";
+    assert.doesNotMatch(frontmatter, /^\s*model\s*:/m, `${role} must not pin a model`);
+    assert.doesNotMatch(frontmatter, /^\s*(?:thinkingLevel|thinking-level)\s*:/m, `${role} must not pin thinking`);
+    assert.match(frontmatter, /^blocking:\s*true$/m);
+  }
+});
 
 function fixture(): { root: string; goalId: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-omp-bridge-"));

@@ -1,7 +1,6 @@
 ---
 name: source-flow
 description: Trace one goal-relevant source entry, permission check, and data-flow gap
-model: tg-newapi/qax-deepseek-v4.1-flash
 blocking: true
 structured: true
 tools: read, grep, find, ls, lsp, ast_grep
