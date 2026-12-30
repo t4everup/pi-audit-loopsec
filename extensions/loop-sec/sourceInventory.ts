@@ -84,17 +84,53 @@ function fingerprint(line: string): string {
 
 /** A source-line stamp, used to invalidate a review when the code at that line changes. */
 export function sourceLineFingerprint(projectRoot: string, file: string, line: number): string | undefined {
+  if (!Number.isInteger(line) || line < 1) return undefined;
   try {
     const root = fs.realpathSync(projectRoot);
     const absolute = fs.realpathSync(path.resolve(projectRoot, file));
     const relative = path.relative(root, absolute);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
-    const body = splitLines(fs.readFileSync(absolute, "utf8"));
-    return Number.isInteger(line) && line > 0 && line <= body.length ? fingerprint(body[line - 1]!) : undefined;
+    if (!fs.statSync(absolute).isFile()) return undefined;
+    const fd = fs.openSync(absolute, "r");
+    const chunk = Buffer.allocUnsafe(65_536);
+    const one = Buffer.allocUnsafe(1);
+    const hash = createHash("sha256");
+    let lineNumber = 1;
+    let pending: number | undefined;
+    let readBytes = 0;
+    let endedWithNewline = false;
+    try {
+      for (;;) {
+        const length = fs.readSync(fd, chunk, 0, chunk.length, null);
+        if (length === 0) break;
+        readBytes += length;
+        for (let index = 0; index < length; index++) {
+          const byte = chunk[index]!;
+          if (byte === 10) {
+            if (lineNumber === line) {
+              if (pending !== undefined && pending !== 13) { one[0] = pending; hash.update(one); }
+              return hash.digest("hex");
+            }
+            lineNumber++;
+            pending = undefined;
+            endedWithNewline = true;
+          } else {
+            if (lineNumber === line) {
+              if (pending !== undefined) { one[0] = pending; hash.update(one); }
+              pending = byte;
+            }
+            endedWithNewline = false;
+          }
+        }
+      }
+      if (lineNumber !== line || (endedWithNewline && readBytes > 0)) return undefined;
+      if (pending !== undefined) { one[0] = pending; hash.update(one); }
+      return hash.digest("hex");
+    } finally { fs.closeSync(fd); }
   } catch { return undefined; }
 }
 
-/** A bounded whole-file stamp; conservative invalidation also catches changes around the cited line. */
+/** Streamed whole-file stamp; conservative invalidation also catches changes around the cited line. */
 export function sourceFileFingerprint(projectRoot: string, file: string): string | undefined {
   try {
     const root = fs.realpathSync(projectRoot);
@@ -102,8 +138,18 @@ export function sourceFileFingerprint(projectRoot: string, file: string): string
     const relative = path.relative(root, absolute);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
     const stat = fs.statSync(absolute);
-    if (!stat.isFile() || stat.size > 2_000_000) return undefined;
-    return createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
+    if (!stat.isFile()) return undefined;
+    const fd = fs.openSync(absolute, "r");
+    const chunk = Buffer.allocUnsafe(65_536);
+    const hash = createHash("sha256");
+    try {
+      for (;;) {
+        const length = fs.readSync(fd, chunk, 0, chunk.length, null);
+        if (length === 0) break;
+        hash.update(chunk.subarray(0, length));
+      }
+      return hash.digest("hex");
+    } finally { fs.closeSync(fd); }
   } catch { return undefined; }
 }
 

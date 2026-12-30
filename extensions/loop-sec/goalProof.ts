@@ -34,18 +34,19 @@ export interface WitnessedGoalProof {
   at: string;
   goalId: string;
   findingId: string;
-  kind: "runtime-callback";
+  kind: "runtime-callback" | "runtime-response";
   impact: string;
   authMode: "direct" | "bypass";
   artifacts: GoalProofArtifact[];
   authEvidenceIds: string[];
   hops: GoalProofHop[];
   target: { host: string; port: number; connectedIp: string; resolvedIps: string[] };
-  challengeKind: "posix-shell" | "powershell" | "callback";
+  challengeKind: "posix-shell" | "powershell" | "custom-command" | "callback";
   trigger: { program: string; args: string[]; programSha256?: string; exitCode: number | null;
     inputHashes: { file: string; sha256: string }[];
     timedOut: boolean; output: string; outputTruncated: boolean };
-  witness: { nonce: string; callbackPeer?: string; callbackBody?: string; expectedOutput: string;
+  witness: { nonce: string; callbackPeer?: string; callbackBody?: string; responseBody?: string;
+    channel?: "callback" | "response"; expectedOutput: string;
     proofCommand?: string;
     effectMatched: boolean; identityMatched: boolean;
     callbackHost: string; callbackPort: number; proxyPort: number;
@@ -63,8 +64,8 @@ export interface WitnessedGoalProofInput {
   hops: GoalProofHop[];
   targetHost: string;
   targetPort: number;
-  callbackHost: string;
-  challengeKind: "posix-shell" | "powershell" | "callback";
+  callbackHost?: string;
+  challengeKind: "posix-shell" | "powershell" | "custom-command" | "callback";
   program: string;
   args: string[];
   clientFiles?: string[];
@@ -156,7 +157,8 @@ function validateInput(projectRoot: string, input: WitnessedGoalProofInput): str
       !input.artifacts.every((item) => typeof item?.file === "string" && SHA256.test(item.sha256) &&
         (input.challengeKind === "callback" || typeof item.deployedPath === "string" &&
           (input.challengeKind === "powershell" ? path.win32.isAbsolute(item.deployedPath)
-            : path.posix.isAbsolute(item.deployedPath)) && item.deployedPath.length <= 512 &&
+            : input.challengeKind === "custom-command" ? path.win32.isAbsolute(item.deployedPath) || path.posix.isAbsolute(item.deployedPath)
+              : path.posix.isAbsolute(item.deployedPath)) && item.deployedPath.length <= 512 &&
           !/[\r\n\0]/.test(item.deployedPath)))) {
     return "artifacts need one to twelve original file/SHA-256 pairs";
   }
@@ -183,10 +185,11 @@ function validateInput(projectRoot: string, input: WitnessedGoalProofInput): str
       anchor.address.toLowerCase() === finding.artifactLocation!.address.toLowerCase()))) {
     return "typed hops do not cover the finding's original artifact address";
   }
+  const callbackHost = input.callbackHost ?? "127.0.0.1";
   if (typeof input.targetHost !== "string" || !input.targetHost.trim() || !Number.isInteger(input.targetPort) ||
-      input.targetPort < 1 || input.targetPort > 65535 || typeof input.callbackHost !== "string" ||
-      !net.isIP(input.callbackHost) || !localAddress(input.callbackHost)) return "target host/port and a local callback IP are required";
-  if (!["posix-shell", "powershell", "callback"].includes(input.challengeKind) ||
+      input.targetPort < 1 || input.targetPort > 65535 || typeof callbackHost !== "string" ||
+      !net.isIP(callbackHost) || !localAddress(callbackHost)) return "target host/port and a local callback IP are required";
+  if (!["posix-shell", "powershell", "custom-command", "callback"].includes(input.challengeKind) ||
       typeof input.program !== "string" || !input.program.trim() || input.program.includes("\0") ||
       !Array.isArray(input.args) || input.args.length > 128 ||
       input.args.some((arg) => typeof arg !== "string" || arg.includes("\0") || arg.length > 16_000) ||
@@ -229,9 +232,11 @@ function validProofRecord(item: unknown): item is WitnessedGoalProof {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
   const p = item as Partial<WitnessedGoalProof>;
   return p.version === 1 && typeof p.id === "string" && /^GP-[a-f0-9]{16}$/.test(p.id) &&
-    p.kind === "runtime-callback" && typeof p.goalId === "string" && typeof p.findingId === "string" &&
+    (p.kind === "runtime-callback" || p.kind === "runtime-response") &&
+    typeof p.goalId === "string" && typeof p.findingId === "string" &&
     typeof p.impact === "string" && (p.authMode === "direct" || p.authMode === "bypass") &&
-    (p.challengeKind === "posix-shell" || p.challengeKind === "powershell" || p.challengeKind === "callback") &&
+    (p.challengeKind === "posix-shell" || p.challengeKind === "powershell" ||
+      p.challengeKind === "custom-command" || p.challengeKind === "callback") &&
     Array.isArray(p.artifacts) && p.artifacts.length > 0 && p.artifacts.length <= 12 &&
     p.artifacts.every((a) => a && typeof a.file === "string" && typeof a.sha256 === "string" && SHA256.test(a.sha256)) &&
     Array.isArray(p.authEvidenceIds) && Array.isArray(p.hops) && p.hops.length <= 24 &&
@@ -266,7 +271,8 @@ export function goalProofsForSnapshot(projectRoot: string, snapshot: TreeSnapsho
 export function witnessedGoalProofCurrent(projectRoot: string, proof: WitnessedGoalProof): boolean {
   if (!validProofRecord(proof)) return false;
   const manifest = readTargetManifest(projectRoot);
-  return proof.status === "supported" && proof.version === 1 && proof.kind === "runtime-callback" &&
+  return proof.status === "supported" && proof.version === 1 &&
+    (proof.kind === "runtime-callback" || proof.kind === "runtime-response") &&
     Array.isArray(proof.artifacts) && proof.artifacts.length > 0 && proof.artifacts.every((item) =>
       manifest?.artifacts.some((original) => original.file === item.file && original.sha256 === item.sha256) &&
       artifactHashMatches(projectRoot, item.file, item.sha256)) &&
@@ -312,6 +318,7 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
   catch (error) { return { ok: false, error: `target host did not resolve: ${String(error)}` }; }
   if (resolvedIps.length === 0) return { ok: false, error: "target host did not resolve" };
   const connectedIp = resolvedIps[0]!;
+  const callbackHost = input.callbackHost ?? "127.0.0.1";
   const id = `GP-${randomBytes(8).toString("hex")}`;
   const nonce = randomBytes(20).toString("hex");
   const a = randomBytes(2).readUInt16BE(0) + 1_000;
@@ -332,6 +339,10 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
   let callbackAt = 0;
   let callbackPeer: string | undefined;
   let callbackBody: string | undefined;
+  let responseBody: string | undefined;
+  let responseAt = 0;
+  const matchesWitness = (body: string): boolean => body.includes(`GOALSEC:${nonce}\n${expectedOutput}`) &&
+    (input.challengeKind === "callback" || input.artifacts.every((item) => body.toLowerCase().includes(item.sha256)));
   const callback = net.createServer((socket) => {
     const peer = ip(socket.remoteAddress ?? "");
     let body = "";
@@ -340,9 +351,7 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
       body += chunk.toString("utf8");
       if (body.length > MAX_WITNESS_BYTES) { socket.destroy(); return; }
       const normalized = body.replace(/\r\n/g, "\n");
-      if (!callbackBody && peer === connectedIp &&
-          normalized.includes(`GOALSEC:${nonce}\n${expectedOutput}`) &&
-          (input.challengeKind === "callback" || input.artifacts.every((item) => normalized.toLowerCase().includes(item.sha256)))) {
+      if (!callbackBody && peer === connectedIp && matchesWitness(normalized)) {
         callbackPeer = peer; callbackBody = normalized; callbackAt = Date.now();
         socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
       }
@@ -360,6 +369,14 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
     sockets.add(remote);
     remote.on("close", () => sockets.delete(remote));
     remote.on("connect", () => { proxyConnections++; });
+    let response = "";
+    remote.on("data", (chunk: Buffer) => {
+      if (input.challengeKind === "callback" || responseBody) return;
+      response += chunk.toString("utf8");
+      if (response.length > MAX_WITNESS_BYTES) { response = response.slice(0, MAX_WITNESS_BYTES); return; }
+      const normalized = response.replace(/\r\n/g, "\n");
+      if (matchesWitness(normalized)) { responseBody = normalized; responseAt = Date.now(); }
+    });
     client.on("data", (chunk: Buffer) => { if (!firstRequestAt) firstRequestAt = Date.now();
       requestBytes += chunk.length; requestHash.update(chunk); });
     client.on("error", () => remote.destroy());
@@ -369,7 +386,7 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
   const timeoutMs = Math.min(input.timeoutMs ?? settings.commandTimeoutMs, settings.commandTimeoutMs);
   let proxyPort: number;
   let callbackPort: number;
-  try { callbackPort = await listen(callback, input.callbackHost);
+  try { callbackPort = await listen(callback, callbackHost);
     proxyPort = await listen(proxy, "127.0.0.1"); }
   catch (error) { await close(callback); await close(proxy); return { ok: false, error: `witness listener failed: ${String(error)}` }; }
   const programSha256 = programHash(input.program, projectRoot);
@@ -398,8 +415,10 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: process.env.LANG ?? "C", HOME: work, TMPDIR: work,
     GOALSEC_NONCE: nonce, GOALSEC_PROXY_HOST: "127.0.0.1", GOALSEC_PROXY_PORT: String(proxyPort),
-    GOALSEC_CALLBACK_HOST: input.callbackHost, GOALSEC_CALLBACK_PORT: String(callbackPort),
+    GOALSEC_CALLBACK_HOST: callbackHost, GOALSEC_CALLBACK_PORT: String(callbackPort),
     ...(proofCommand ? { GOALSEC_PROOF_COMMAND: proofCommand } : {}),
+    ...(input.challengeKind === "custom-command" ? { GOALSEC_CHALLENGE_JSON: JSON.stringify({ nonce, a, b, c,
+      deployedPaths: input.artifacts.map((item) => item.deployedPath) }) } : {}),
   };
   let output = "";
   let outputTruncated = false;
@@ -420,21 +439,26 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
       child.on("error", (error) => { spawnError = String(error); });
       child.on("close", (code) => { clearTimeout(timer); resolve(code); });
     });
-    if (exitCode === 0 && !callbackBody) await new Promise((resolve) =>
+    if (exitCode === 0 && !callbackBody && !responseBody) await new Promise((resolve) =>
       setTimeout(resolve, Math.min(input.callbackWaitMs ?? 10_000, settings.commandTimeoutMs)));
   } catch (error) { spawnError = String(error); }
   for (const socket of sockets) socket.destroy();
   await close(proxy); await close(callback);
   const currentArtifacts = input.artifacts.every((item) => artifactHashMatches(projectRoot, item.file, item.sha256));
   const currentInputs = inputHashes.every((item) => triggerInputHashes(projectRoot, [item.file])[0]?.sha256 === item.sha256);
-  const identityMatched = input.challengeKind === "callback" || Boolean(callbackBody &&
-    input.artifacts.every((item) => callbackBody!.toLowerCase().includes(item.sha256)));
-  const witnessed = Boolean(callbackPeer && callbackBody && identityMatched && proxyConnections > 0 && requestBytes > 0 &&
-    callbackAt >= firstRequestAt && firstRequestAt > 0 && exitCode === 0 && !timedOut &&
+  const viaResponse = Boolean(responseBody && (!callbackBody || responseAt <= callbackAt));
+  const observedBody = viaResponse ? responseBody : callbackBody;
+  const observedPeer = viaResponse ? connectedIp : callbackPeer;
+  const observedAt = viaResponse ? responseAt : callbackAt;
+  const identityMatched = input.challengeKind === "callback" || Boolean(observedBody &&
+    input.artifacts.every((item) => observedBody!.toLowerCase().includes(item.sha256)));
+  const witnessed = Boolean(observedPeer && observedBody && identityMatched && proxyConnections > 0 && requestBytes > 0 &&
+    observedAt >= firstRequestAt && firstRequestAt > 0 && exitCode === 0 && !timedOut &&
     programSha256 && currentArtifacts && currentInputs);
   const finding = loadSec(projectRoot).snapshot.findings.find((item) => item.id === input.findingId)!;
   const proof: WitnessedGoalProof = {
-    version: 1, id, at: nowIso(), goalId: input.goalId, findingId: input.findingId, kind: "runtime-callback",
+    version: 1, id, at: nowIso(), goalId: input.goalId, findingId: input.findingId,
+    kind: viaResponse ? "runtime-response" : "runtime-callback",
     impact: finding.impact ?? "unknown", authMode: input.authMode,
     challengeKind: input.challengeKind,
     artifacts: input.artifacts, authEvidenceIds: input.authEvidenceIds, hops: input.hops,
@@ -442,20 +466,22 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
     trigger: { program: input.program, args: input.args.map((arg) => redactSecrets(arg).text), inputHashes,
       ...(programSha256 ? { programSha256 } : {}), exitCode,
       timedOut, output: redactSecrets(output).text, outputTruncated },
-    witness: { nonce, ...(callbackPeer ? { callbackPeer } : {}),
+    witness: { nonce, ...(observedPeer ? { callbackPeer: observedPeer } : {}),
       ...(callbackBody ? { callbackBody: redactSecrets(callbackBody.slice(0, MAX_WITNESS_BYTES)).text } : {}),
-      expectedOutput, ...(proofCommand ? { proofCommand } : {}), effectMatched: Boolean(callbackBody), identityMatched,
-      callbackHost: input.callbackHost, callbackPort, proxyPort,
+      ...(responseBody ? { responseBody: redactSecrets(responseBody.slice(0, MAX_WITNESS_BYTES)).text } : {}),
+      ...(observedBody ? { channel: viaResponse ? "response" : "callback" } : {}),
+      expectedOutput, ...(proofCommand ? { proofCommand } : {}), effectMatched: Boolean(observedBody), identityMatched,
+      callbackHost, callbackPort, proxyPort,
       proxyConnections, requestBytes, requestSha256: requestHash.digest("hex") },
     status: witnessed ? "supported" : "unknown",
-    reason: witnessed ? "plugin proxy observed target traffic and a nonce-bearing callback from the target IP"
+    reason: witnessed ? `plugin proxy observed target traffic and a nonce-bearing ${viaResponse ? "response" : "callback"} from the target IP`
       : spawnError ?? (!programSha256 ? "trigger program identity could not be fingerprinted"
         : !currentArtifacts || !currentInputs ? "an original or client input file changed during the probe"
           : timedOut ? "trigger timed out" : exitCode !== 0 ? `trigger exited ${exitCode}`
             : proxyConnections === 0 || requestBytes === 0 ? "trigger did not send data through the target proxy"
-              : callbackAt < firstRequestAt ? "target callback preceded the proxied request"
-                : !identityMatched ? "target callback did not report hashes matching the original artifacts"
-                : "no nonce-bearing target callback matched the predeclared effect"),
+              : observedAt > 0 && observedAt < firstRequestAt ? "target effect preceded the proxied request"
+                : !identityMatched ? "target effect did not report hashes matching the original artifacts"
+                : "no nonce-bearing target response or callback matched the predeclared effect"),
   };
   const file = goalProofLogPath(projectRoot)!;
   try {

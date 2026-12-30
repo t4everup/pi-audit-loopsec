@@ -8,13 +8,15 @@ import { appendSecEventIn, loadSecIn, nowIso, readTurnClaim, resolveRunDir, secB
 import { readExecutions } from "./execution.js";
 import { readBinaryVerifications } from "./binaryPathVerifier.js";
 import { artifactHashMatches } from "./targetManifest.js";
-import { sourceFileFingerprint } from "./sourceInventory.js";
+import { sourceFileFingerprint, sourceLineFingerprint } from "./sourceInventory.js";
 import { loadSettings } from "./settings.js";
 import type { AuditAgentRole, AuditClaimScope, AuditProposal, AuditProposalReview, AuditTask, AuditTaskState, TreeSnapshot } from "./types.js";
 
 export const AUDIT_ROLES: readonly AuditAgentRole[] = ["source-flow", "reverse", "chain", "skeptic", "exp-builder"];
 export const AUDIT_CLAIM_SCOPES: readonly AuditClaimScope[] = ["internal-flow", "external-entry", "auth-boundary", "local-effect", "remote-effect", "other"];
 const ACTIVE_STATES: readonly AuditTaskState[] = ["queued", "launch_unknown", "running"];
+const SINGLE_ADDRESS = /^0x[0-9a-f]{1,32}$/i;
+const ADDRESS_RANGE = /^(0x[0-9a-f]{1,32})\s*-\s*(0x[0-9a-f]{1,32})$/i;
 const MAX_PROPOSAL_BYTES = 32_768;
 const MAX_OUTBOX_BYTES = 2_000_000;
 const MAX_PROPOSALS = 64;
@@ -88,17 +90,31 @@ function projectFileStamp(projectRoot: string, file: string): BoardResult<{ file
       return { ok: false, error: "audit state and repository metadata are not original target files" };
     }
     const stat = fs.statSync(absolute);
-    if (!stat.isFile() || stat.size > 50_000_000) return { ok: false, error: "file is not a regular file or exceeds 50 MB" };
-    return { ok: true, value: { file: relative, absolute,
-      sha256: createHash("sha256").update(fs.readFileSync(absolute)).digest("hex") } };
+    if (!stat.isFile()) return { ok: false, error: "file is not a regular file" };
+    const sha256 = sourceFileFingerprint(projectRoot, relative);
+    if (!sha256) return { ok: false, error: "original file could not be fingerprinted" };
+    return { ok: true, value: { file: relative, absolute, sha256 } };
   } catch { return { ok: false, error: "file does not exist or is unreadable" }; }
+}
+
+function fileSha256(file: string): string {
+  const hash = createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  const chunk = Buffer.allocUnsafe(65_536);
+  try {
+    for (;;) {
+      const length = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (length === 0) break;
+      hash.update(chunk.subarray(0, length));
+    }
+  } finally { fs.closeSync(fd); }
+  return hash.digest("hex");
 }
 
 function fingerprintMatches(file: string, sha256: string): boolean {
   try {
     const stat = fs.statSync(file);
-    return stat.isFile() && stat.size <= 50_000_000 &&
-      createHash("sha256").update(fs.readFileSync(file)).digest("hex") === sha256;
+    return stat.isFile() && fileSha256(file) === sha256;
   } catch { return false; }
 }
 
@@ -285,7 +301,11 @@ function validProposal(value: unknown, task: AuditTask): value is AuditProposal 
     proposal.locations.every((item) => item && typeof item.file === "string" &&
       typeof item.claim === "string" && /^[a-f0-9]{64}$/.test(item.sha256) &&
       (item.line === undefined || Number.isInteger(item.line) && item.line > 0) &&
-      (item.address === undefined || /^0x[0-9a-f]+$/i.test(item.address))) &&
+      (item.address === undefined || SINGLE_ADDRESS.test(item.address)) &&
+      (item.endAddress === undefined || item.address !== undefined && SINGLE_ADDRESS.test(item.endAddress) &&
+        BigInt(item.endAddress) >= BigInt(item.address)) &&
+      (item.symbol === undefined || typeof item.symbol === "string" && item.symbol.length > 0 &&
+        item.symbol.length <= 120 && !/[\r\n\0]/.test(item.symbol))) &&
     Array.isArray(proposal.evidenceIds) && proposal.evidenceIds.every((id) => typeof id === "string") &&
     Array.isArray(proposal.missing) && proposal.missing.every((item) => typeof item === "string") &&
     Array.isArray(proposal.nextQuestions) && proposal.nextQuestions.every((item) => typeof item === "string") &&
@@ -350,19 +370,46 @@ export interface ProposalInput {
   experimentClaim?: string;
   phase?: AuditProposal["phase"];
   summary: string;
-  locations: { file: string; line?: number; address?: string; sha256?: string; claim: string }[];
+  locations: { file: string; line?: number; address?: string; endAddress?: string;
+    symbol?: string; sha256?: string; claim: string }[];
   evidenceIds: string[];
   missing: string[];
   nextQuestions: string[];
   artifactPaths: string[];
 }
 
+function normalizeProposalCoordinate(item: ProposalInput["locations"][number]):
+  { ok: true; address?: string; endAddress?: string; symbol?: string } | { ok: false; error: string } {
+  const raw = item.address?.trim();
+  const range = raw ? ADDRESS_RANGE.exec(raw) : null;
+  let address = range ? range[1]!.toLowerCase() : raw;
+  let endAddress = range ? range[2]!.toLowerCase() : item.endAddress?.trim().toLowerCase();
+  let symbol = item.symbol?.trim();
+  if (address && !SINGLE_ADDRESS.test(address)) {
+    if (endAddress || symbol) return { ok: false, error: "address is not a hexadecimal coordinate or range" };
+    symbol = address;
+    address = undefined;
+  }
+  if (endAddress && (!address || !SINGLE_ADDRESS.test(endAddress) || BigInt(endAddress) < BigInt(address))) {
+    return { ok: false, error: "endAddress must follow its single hexadecimal start address" };
+  }
+  if (symbol && (symbol.length > 120 || /[\r\n\0]/.test(symbol))) {
+    return { ok: false, error: "symbol must be one printable name or section" };
+  }
+  return { ok: true, ...(address ? { address } : {}), ...(endAddress ? { endAddress } : {}),
+    ...(symbol ? { symbol } : {}) };
+}
+
 export function postTaskProposal(projectRoot: string, runDir: string, taskId: string, role: AuditAgentRole,
-  input: ProposalInput): BoardResult<AuditProposal> {
+  input: ProposalInput, options: { recoverCompletedOmp?: boolean } = {}): BoardResult<AuditProposal> {
   const task = taskFor(projectRoot, runDir, taskId);
   const outbox = taskOutboxPath(projectRoot, runDir, taskId);
   const snapshot = loadSecIn(projectRoot, runDir)?.snapshot;
-  if (!task || !outbox || !snapshot || task.role !== role || !ACTIVE_STATES.includes(task.state)) {
+  const recoverable = options.recoverCompletedOmp === true && task?.state === "completed" &&
+    Boolean(task.nativeToolCallId && task.childReportedState === "complete" &&
+      (task.modelAttribution === "matched" || task.modelAttribution === "reported"));
+  if (!task || !outbox || !snapshot || task.role !== role ||
+      (!ACTIVE_STATES.includes(task.state) && !recoverable)) {
     return { ok: false, error: "this child does not own an active task in the bound run" };
   }
   if (!taskOutputDirSafe(projectRoot, task)) return { ok: false, error: "task output directory escaped the Pi launch project" };
@@ -398,10 +445,11 @@ export function postTaskProposal(projectRoot: string, runDir: string, taskId: st
   }
   const locations: AuditProposal["locations"] = [];
   for (const [index, item] of input.locations.entries()) {
+    const coordinate = normalizeProposalCoordinate(item);
+    if (!coordinate.ok) return { ok: false, error: `locations[${index}]: ${coordinate.error}` };
     if (!item.file || !item.claim?.trim() || item.claim.length > 1_000 ||
-        (item.line !== undefined && (!Number.isInteger(item.line) || item.line < 1)) ||
-        (item.address !== undefined && !/^0x[0-9a-f]+$/i.test(item.address))) {
-      return { ok: false, error: `locations[${index}] needs a file, claim and valid line/address` };
+        (item.line !== undefined && (!Number.isInteger(item.line) || item.line < 1))) {
+      return { ok: false, error: `locations[${index}] needs a file, claim and positive line when supplied` };
     }
     const stamped = projectFileStamp(projectRoot, item.file);
     if (!stamped.ok) return { ok: false, error: `locations[${index}].file: ${stamped.error}` };
@@ -415,11 +463,13 @@ export function postTaskProposal(projectRoot: string, runDir: string, taskId: st
     }
     if (item.sha256 && item.sha256 !== sha256) return { ok: false, error: `locations[${index}].sha256 does not match the current original file` };
     if (item.line !== undefined) {
-      try { if (item.line > fs.readFileSync(absolute, "utf8").split("\n").length) return { ok: false, error: `locations[${index}].line is outside the file` }; }
-      catch { return { ok: false, error: `locations[${index}].line could not be checked` }; }
+      if (!sourceLineFingerprint(projectRoot, file, item.line)) {
+        return { ok: false, error: `locations[${index}].line is outside the current original file` };
+      }
     }
+    const { ok: _normalized, ...coordinateFields } = coordinate;
     locations.push({ file, ...(item.line !== undefined ? { line: item.line } : {}),
-      ...(item.address ? { address: item.address } : {}), sha256, claim: item.claim.trim() });
+      ...coordinateFields, sha256, claim: item.claim.trim() });
   }
   const outputRoot = task.outputDir ? path.resolve(task.outputDir) : undefined;
   const artifactPaths: string[] = [];
@@ -431,9 +481,8 @@ export function postTaskProposal(projectRoot: string, runDir: string, taskId: st
       if (!outputRoot || !within(fs.realpathSync(outputRoot), absolute) || !stat.isFile()) {
         return { ok: false, error: `artifactPaths[${index}] is outside the task output directory` };
       }
-      if (stat.size > 50_000_000) return { ok: false, error: `artifactPaths[${index}] exceeds the 50 MB fingerprint limit` };
       artifactPaths.push(absolute);
-      artifactFingerprints.push({ path: absolute, sha256: createHash("sha256").update(fs.readFileSync(absolute)).digest("hex") });
+      artifactFingerprints.push({ path: absolute, sha256: fileSha256(absolute) });
     } catch { return { ok: false, error: `artifactPaths[${index}] does not exist or is unreadable` }; }
   }
   const proposal: AuditProposal = { version: 1, proposalId: `P-${randomUUID()}`, taskId, role,

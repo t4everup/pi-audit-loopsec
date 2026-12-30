@@ -1797,7 +1797,7 @@ export interface RoundRecord {
    */
   observationCountAtStart?: number;
   /** For a `/loopSEC` analyze round: which surface item was handed over. */
-  surfaceId?: string | null;
+  surfaceId?: string;
   /**
    * For a `/loopSEC` pursue round: which FINDING's blockers were handed over.
    *
@@ -2354,7 +2354,8 @@ export interface SecFindingPatch {
   /** Replace the call chain. */
   path?: SecFindingStep[];
   /** Link the finding back to the surface item it came out of. */
-  surfaceId?: string;
+  /** null withdraws an invalid historical surface association. */
+  surfaceId?: string | null;
   /** The findings this one combines. See `SecFinding.chainOf`. */
   /** Replace the impact claim. See SecFinding.impact. */
   impact?: FindingImpact;
@@ -2509,6 +2510,8 @@ export interface SecSurface {
   attempts?: number;
   /** The finding this item produced, when it produced one. */
   findingId?: string;
+  /** Why an older examined link was reopened after current evidence validation. */
+  reopenReason?: string;
 }
 
 /**
@@ -2584,6 +2587,8 @@ export interface SecClearedClass {
 /** The fields a surface update may change. */
 export interface SecSurfacePatch {
   status?: SecSurfaceStatus;
+  /** Refreshed only after the current original location is checked. */
+  sourceFingerprints?: { file: string; fingerprint: string }[];
   /** Replace the dependency list. See SecSurface.requires. */
   requires?: string[];
   clearedReason?: string;
@@ -2599,7 +2604,9 @@ export interface SecSurfacePatch {
   digRounds?: number;
   /** Set by the loop on prepare. See `SecSurface.attempts`. */
   attempts?: number;
-  findingId?: string;
+  /** null withdraws an invalid prior finding link. */
+  findingId?: string | null;
+  reopenReason?: string;
   categories?: string[];
   title?: string;
   location?: EvidenceLocation;
@@ -2767,7 +2774,8 @@ export interface AuditProposal {
   experimentClaim?: string;
   phase?: "checkpoint" | "final";
   summary: string;
-  locations: { file: string; line?: number; address?: string; sha256: string; claim: string }[];
+  locations: { file: string; line?: number; address?: string; endAddress?: string;
+    symbol?: string; sha256: string; claim: string }[];
   evidenceIds: string[];
   missing: string[];
   nextQuestions: string[];

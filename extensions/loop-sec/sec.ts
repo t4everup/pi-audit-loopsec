@@ -51,7 +51,7 @@ import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.js"
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { SEC_STATE_DIR_NAME, appendSecEvent, listRuns, loadSec, loadSecIn, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
+import { SEC_STATE_DIR_NAME, appendSecEvent, appendSecEventIn, listRuns, loadSec, loadSecIn, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
 import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
@@ -446,6 +446,7 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
   if (unknownExecutions.length > 0) return { ok: false, errors: [`unknown execution IDs: ${unknownExecutions.join(", ")}`] };
   const softWarnings = [...check.warnings];
   const snapshot = loadSec(projectRoot).snapshot;
+  const requestedSurface = input.surfaceId ? snapshot.surfaces.find((item) => item.id === input.surfaceId) : undefined;
   // SINK DEDUPLICATION. Two findings at the same file:line are almost always the same
   // bug found twice under different titles — and a report that counts it twice inflates
   // the severity distribution exactly where it matters. A different CATEGORY at the same
@@ -463,9 +464,11 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
       // examined, or the next round hands the same sink back and the model analyses it again.
       // (Measured: S-0002 stayed `open` after its round produced a duplicate, and was
       // re-assigned immediately.)
-      if (input.surfaceId && snapshot.surfaces.some((x) => x.id === input.surfaceId)) {
-        updateSurface(projectRoot, input.surfaceId, { status: "examined", findingId: dupe.id }, at);
-      }
+      const linkError = input.surfaceId ? surfaceFindingLinkError(projectRoot, requestedSurface, dupe) : undefined;
+      if (input.surfaceId && !linkError) {
+        const linked = updateSurface(projectRoot, input.surfaceId, { status: "examined", findingId: dupe.id }, at);
+        if (!linked.ok) softWarnings.push(`surface ${input.surfaceId} stayed open: ${linked.errors.join("; ")}`);
+      } else if (linkError) softWarnings.push(`surface ${input.surfaceId} stayed open: ${linkError}`);
       return {
         ok: true,
         value: dupe,
@@ -507,6 +510,11 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
     const fingerprint = sourceFileFingerprint(projectRoot, file);
     return fingerprint ? [{ file, fingerprint }] : [];
   });
+  const candidateLinkError = input.surfaceId ? surfaceFindingLinkError(projectRoot, requestedSurface, {
+    location: input.file ? { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } : undefined,
+    path: input.path, sourceFingerprints: findingSourceFingerprints,
+  }) : undefined;
+  if (candidateLinkError) softWarnings.push(`surface ${input.surfaceId} stayed open: ${candidateLinkError}`);
   const finding: SecFinding = {
     id: nextFindingId(snapshot),
     at,
@@ -527,7 +535,7 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
     ...(typeof input.reasoning === "string" && input.reasoning ? { reasoning: input.reasoning } : {}),
     ...(typeof input.poc === "string" && input.poc ? { poc: input.poc } : {}),
     ...(input.executionIds?.length ? { executionIds: [...new Set(input.executionIds)] } : {}),
-    ...(input.surfaceId ? { surfaceId: input.surfaceId } : {}),
+    ...(input.surfaceId && !candidateLinkError ? { surfaceId: input.surfaceId } : {}),
     ...(input.path && input.path.length > 0 ? { path: input.path } : {}),
     ...(input.impact ? { impact: input.impact } : {}),
     ...(input.assumptions && input.assumptions.length > 0 ? { assumptions: [...input.assumptions] } : {}),
@@ -541,8 +549,14 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
   // A finding recorded against a surface item EXAMINES that item. Without this the
   // item stayed `open`, so the next round was handed the same one and the model was
   // asked to analyse a thing it had just found a bug in.
-  if (input.surfaceId && snapshot.surfaces.some((x) => x.id === input.surfaceId)) {
-    updateSurface(projectRoot, input.surfaceId, { status: "examined", findingId: finding.id }, at);
+  if (input.surfaceId && !candidateLinkError) {
+    const linked = updateSurface(projectRoot, input.surfaceId, { status: "examined", findingId: finding.id }, at);
+    if (!linked.ok) {
+      softWarnings.push(`surface ${input.surfaceId} stayed open: ${linked.errors.join("; ")}`);
+      if (!appendSecEvent(projectRoot, { type: "finding_updated", at: nowIso(), id: finding.id,
+        patch: { surfaceId: null } })) softWarnings.push("the finding's failed surface link could not be withdrawn");
+      else return { ok: true, value: { ...finding, surfaceId: undefined }, warnings: softWarnings };
+    }
   }
   return { ok: true, value: finding, warnings: softWarnings };
 }
@@ -2771,9 +2785,8 @@ function sourceCoordinateExists(projectRoot: string, file: string, line?: number
     const stat = fs.statSync(target);
     if (!stat.isFile()) return false;
     if (line === undefined) return true;
-    if (!Number.isInteger(line) || line < 1 || stat.size > 2_000_000) return false;
-    const content = fs.readFileSync(target, "utf8");
-    return line <= splitLines(content).length;
+    if (!Number.isInteger(line) || line < 1) return false;
+    return sourceLineFingerprint(projectRoot, file, line) !== undefined;
   } catch {
     return false;
   }
@@ -2980,6 +2993,7 @@ export function scopeCategoryEvidenceMatches(snapshot: TreeSnapshot, id: string,
 
 /** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
 export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string, runDir?: string): GoalAuditReadiness {
+  if (projectRoot) snapshot = surfaceSnapshotForEvidence(projectRoot, snapshot).snapshot;
   const loop = snapshot.loop;
   if (!loop || !Array.isArray(loop.goals)) return { status: "reviewed", complete: true, gaps: [], pending: [], blindSpots: [], deferred: [] };
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
@@ -4695,6 +4709,22 @@ export function updateSurface(
   const existing = snapshot.surfaces.find((s) => s.id === id);
   if (!existing) return { ok: false, errors: [`${id} is not on this run's attack surface`] };
 
+  if (patch.location) {
+    const fingerprint = sourceFileFingerprint(projectRoot, patch.location.file);
+    if (!fingerprint || !sourceLineFingerprint(projectRoot, patch.location.file, patch.location.line)) {
+      return { ok: false, errors: [`${id} reanchor needs a current project file and positive existing line`] };
+    }
+    patch = { ...patch, sourceFingerprints: [{ file: patch.location.file, fingerprint }],
+      status: "open", findingId: null, reopenReason: "surface location reanchored; review its finding link again" };
+  } else if (patch.sourceFingerprints !== undefined) {
+    const current = existing.location && sourceFileFingerprint(projectRoot, existing.location.file);
+    if (!current || patch.sourceFingerprints.length !== 1 ||
+        patch.sourceFingerprints[0]?.file !== existing.location?.file ||
+        patch.sourceFingerprints[0]?.fingerprint !== current) {
+      return { ok: false, errors: [`${id} source fingerprint must match its current location`] };
+    }
+  }
+
   // CHANGING AN ITEM'S CLASSES RECONCILES THE CLEARANCES, or the ledger stops describing the item.
   //
   // Two ways this used to go wrong, both silent:
@@ -4734,6 +4764,11 @@ export function updateSurface(
   }
 
   const after = applySurfacePatchForCheck(existing, patch);
+  if (after.status === "examined") {
+    const linkedFinding = snapshot.findings.find((item) => item.id === after.findingId);
+    const linkError = surfaceFindingLinkError(projectRoot, after, linkedFinding);
+    if (linkError) return { ok: false, errors: [`${id} cannot be marked examined: ${linkError}`] };
+  }
   // A REASON IS REQUIRED; THE GUARD LOCATION IS NOT (see clearSurface — an unlocatable clearance is
   // recorded and marked uncheckable rather than made unrecordable).
   if (after.status === "cleared" && !after.clearedReason) {
@@ -4754,26 +4789,97 @@ export function updateSurface(
   return { ok: true, value: written, warnings: [...dependencyWarnings, ...classWarnings] };
 }
 
+/** The same current-source and exact-coordinate check governs every finding-to-surface link. */
+function surfaceFindingLinkError(projectRoot: string, surface: SecSurface | undefined,
+  finding: Pick<SecFinding, "location" | "path" | "sourceFingerprints"> | undefined): string | undefined {
+  if (!surface?.location || !finding) return "surface and finding must exist with a located surface";
+  const { file, line } = surface.location;
+  const current = sourceFileFingerprint(projectRoot, file);
+  if (!current || !sourceLineFingerprint(projectRoot, file, line)) return "surface source location is missing or unreadable";
+  if (!surface.sourceFingerprints?.some((item) => item.file === file && item.fingerprint === current)) {
+    return "surface has no current source fingerprint; reanchor the current location before closing it";
+  }
+  if (![finding.location, ...(finding.path ?? [])].some((item) => item?.file === file && item.line === line)) {
+    return `finding does not cite this surface's source location: ${surface.id} is ${file}:${line}. ` +
+      "Link it only after the finding path actually passes through that location";
+  }
+  if (!finding.sourceFingerprints?.some((item) => item.file === file && item.fingerprint === current)) {
+    return "finding's source evidence is missing or stale";
+  }
+  return undefined;
+}
+
+/** Identify historical or newly stale examined links without changing the run. */
+export function surfaceLinkProblems(projectRoot: string, snapshot: TreeSnapshot):
+  Array<{ id: string; reason: string }> {
+  return snapshot.surfaces.flatMap((surface) => {
+    if (surface.status !== "examined") return [];
+    const finding = snapshot.findings.find((item) => item.id === surface.findingId);
+    const reason = surfaceFindingLinkError(projectRoot, surface, finding);
+    return reason ? [{ id: surface.id, reason }] : [];
+  });
+}
+
+function surfaceSnapshotForEvidence(projectRoot: string, snapshot: TreeSnapshot):
+  { snapshot: TreeSnapshot; invalid: Array<{ id: string; reason: string }> } {
+  const invalid = surfaceLinkProblems(projectRoot, snapshot);
+  if (!invalid.length) return { snapshot, invalid };
+  const reasons = new Map(invalid.map((item) => [item.id, item.reason]));
+  return { invalid, snapshot: { ...snapshot,
+    surfaces: snapshot.surfaces.map((item) => reasons.has(item.id)
+      ? { ...item, status: "open", findingId: undefined,
+        reopenReason: `unverified examined link: ${reasons.get(item.id)}` } : item),
+    findings: snapshot.findings.map((item) => item.surfaceId && reasons.has(item.surfaceId)
+      ? { ...item, surfaceId: undefined } : item),
+  } };
+}
+
+/** Persist corrections as append-only events; the original mistaken links stay in history. */
+export function reconcileSurfaceLinks(projectRoot: string, runDir?: string): { reopened: string[]; errors: string[] } {
+  const snapshot = runDir === undefined ? loadSec(projectRoot).snapshot : loadSecIn(projectRoot, runDir)?.snapshot;
+  if (!snapshot) return { reopened: [], errors: ["the selected run could not be read"] };
+  const reopened: string[] = [];
+  const errors: string[] = [];
+  for (const problem of surfaceLinkProblems(projectRoot, snapshot)) {
+    const surface = snapshot.surfaces.find((item) => item.id === problem.id)!;
+    const at = nowIso();
+    const patch: SecSurfacePatch = { status: "open", findingId: null,
+      reopenReason: `prior examined link ${surface.findingId ?? "(none)"} could not be verified: ${clip(problem.reason, 280)}` };
+    const event = { type: "surface_updated" as const, at, id: surface.id, patch };
+    const written = runDir === undefined ? appendSecEvent(projectRoot, event)
+      : appendSecEventIn(projectRoot, runDir, event);
+    if (written) {
+      reopened.push(surface.id);
+      const finding = snapshot.findings.find((item) => item.id === surface.findingId);
+      if (finding?.surfaceId === surface.id) {
+        const correction = { type: "finding_updated" as const, at, id: finding.id,
+          patch: { surfaceId: null } };
+        const cleared = runDir === undefined ? appendSecEvent(projectRoot, correction)
+          : appendSecEventIn(projectRoot, runDir, correction);
+        if (!cleared) errors.push(`${surface.id}: the finding's old surface link could not be withdrawn`);
+      }
+    } else errors.push(`${surface.id}: could not append the evidence correction`);
+  }
+  return { reopened, errors };
+}
+
 /** Close an already investigated surface by reusing a located finding, without duplicating it. */
 export function examineSurfaceWithFinding(projectRoot: string, surfaceId: string, findingId: string,
   extra: SecSurfacePatch = {}): Result<SecSurface> {
   const snapshot = loadSec(projectRoot).snapshot;
   const surface = snapshot.surfaces.find((item) => item.id === surfaceId);
   const finding = snapshot.findings.find((item) => item.id === findingId);
-  if (!surface?.location || !finding) {
-    return { ok: false, errors: ["surface and finding must exist with a located surface"] };
+  const error = surfaceFindingLinkError(projectRoot, surface, finding);
+  if (error) return { ok: false, errors: [error] };
+  const updated = updateSurface(projectRoot, surfaceId, { ...extra, status: "examined", findingId });
+  if (!updated.ok || finding?.surfaceId) return updated;
+  const at = nowIso();
+  if (!appendSecEvent(projectRoot, { type: "finding_updated", at, id: findingId,
+    patch: { surfaceId } })) {
+    return { ...updated, warnings: [...updated.warnings,
+      "surface was examined, but the finding's back-reference could not be written"] };
   }
-  const anchor = [finding.location, ...(finding.path ?? [])].some((item) =>
-    item?.file === surface.location!.file && item.line === surface.location!.line);
-  if (!anchor) return { ok: false, errors: [
-    `finding does not cite this surface's source location: ${surfaceId} is ${surface.location.file}:${surface.location.line}. ` +
-    `${findingId} cites ${finding.location ? `${finding.location.file}:${finding.location.line}` : "no single source line"}. ` +
-    "Link them only after the finding path actually passes through the surface; otherwise leave the surface open.",
-  ] };
-  const stamped = finding.sourceFingerprints?.some((item) => item.file === surface.location!.file &&
-    sourceFileFingerprint(projectRoot, item.file) === item.fingerprint);
-  if (!stamped) return { ok: false, errors: ["finding's source evidence is missing or stale"] };
-  return updateSurface(projectRoot, surfaceId, { ...extra, status: "examined", findingId });
+  return updated;
 }
 
 /** Local mirror of the store's patch application, for the pre-write check only. */
@@ -4781,9 +4887,12 @@ function applySurfacePatchForCheck(surface: SecSurface, patch: SecSurfacePatch):
   return {
     ...surface,
     ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.sourceFingerprints !== undefined ? { sourceFingerprints: patch.sourceFingerprints } : {}),
+    ...(patch.location !== undefined ? { location: patch.location } : {}),
+    ...(patch.findingId !== undefined ? { findingId: patch.findingId ?? undefined } : {}),
+    ...(patch.reopenReason !== undefined ? { reopenReason: patch.reopenReason } : {}),
     ...(patch.clearedReason !== undefined ? { clearedReason: patch.clearedReason } : {}),
     ...(patch.guardLocation !== undefined ? { guardLocation: patch.guardLocation } : {}),
-    ...(patch.findingId !== undefined ? { findingId: patch.findingId } : {}),
   };
 }
 
@@ -7207,6 +7316,10 @@ export function renderSecReport(
   const lang: ReportLanguage = opts.language ?? "zh";
   const fenceLanguage = opts.fenceLanguage ?? "c";
   const projectRoot = opts.projectRoot;
+  const surfaceState = projectRoot ? surfaceSnapshotForEvidence(projectRoot, snapshot)
+    : { snapshot, invalid: [] as Array<{ id: string; reason: string }> };
+  snapshot = surfaceState.snapshot;
+  const invalidSurfaceLinks = surfaceState.invalid;
   const t = secStrings(lang);
   // One object rather than two more positional parameters — `renderSecFinding` already takes five, and
   // the next thing the report needs to name will be a third.
@@ -7228,6 +7341,12 @@ export function renderSecReport(
   lines.push("");
   lines.push(t.generatedFrom);
   lines.push("");
+  if (invalidSurfaceLinks.length) {
+    lines.push(lang === "zh"
+      ? `**证据校验提醒**：${invalidSurfaceLinks.map((item) => item.id).join("、")} 的旧 examined 关联不满足当前原件位置/指纹规则，本报告按 open 计算；运行历史需重新锚定与核查。`
+      : `**Evidence check**: ${invalidSurfaceLinks.map((item) => item.id).join(", ")} have invalid examined links; this report counts them as open pending reanchoring.`);
+    lines.push("");
+  }
   // WHICH MODEL: recorded because a report that does not say what wrote it cannot be judged, and because a
   // run that turned bad halfway through is usually a model switch (AuditLoopState.model is updated on it).
   const modelId = loop?.model ?? snapshot.loop?.model;
@@ -7800,6 +7919,7 @@ export function renderSecReport(
     lines.push("");
     for (const s of openItems) {
       lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, s.location ? `${s.location.file}:${s.location.line}` : ""));
+      if (s.reopenReason) lines.push(`  ${lang === "zh" ? "重新打开" : "Reopened"}: ${clip(s.reopenReason, 280)}`);
       // A half-checked item says what it still owes. Without this the line reads like any other open item,
       // and the reader cannot tell "nobody looked" from "the sqli angle is done, the auth-bypass one is not".
       const cc = s.clearedClasses ?? [];
@@ -7819,6 +7939,7 @@ export function renderSecReport(
     lines.push("");
     for (const s of touchedItems) {
       lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, s.location ? `${s.location.file}:${s.location.line}` : ""));
+      if (s.reopenReason) lines.push(`  ${lang === "zh" ? "重新打开" : "Reopened"}: ${clip(s.reopenReason, 280)}`);
       const cc = s.clearedClasses ?? [];
       if (cc.length > 0) {
         const done = new Set(cc.map((c) => c.category));

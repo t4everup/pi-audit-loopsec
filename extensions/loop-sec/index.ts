@@ -70,6 +70,7 @@ import {
   secCoverage,
   secLedgerPath,
   renderStopSummary,
+  reconcileSurfaceLinks,
   writeSecReport,
 } from "./sec.js";
 import { coverageHeadline } from "./coverage.js";
@@ -176,6 +177,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
   const events = (pi as ExtensionAPI & { events?: ExtensionAPI["events"] }).events ??
     { on: () => () => {}, emit: () => {} };
   const subagents = bridgeOverride ?? new SubagentBridge(events);
+  let pausedReportHint: { cwd: string; dir: string } | undefined;
   registerSecTools(pi, subagents);
 
   let roundTimer: ReturnType<typeof setTimeout> | undefined;
@@ -374,8 +376,21 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
         const goalTarget = goalMode ? readCurrentClaim(cwd) ?? readActiveRun(cwd) : null;
         const goalDir = goalMode ? (goalTarget?.dir ?? path.relative(secBaseDir(cwd), secStateDir(cwd))) || "." : undefined;
         const loadAudit = (): LoadResult => {
-          if (goalDir === undefined) return loadSec(cwd);
-          return loadSecIn(cwd, goalDir) ?? { ...loadSec(cwd), readError: "Invalid goal run directory" };
+          let loaded = goalDir === undefined ? loadSec(cwd)
+            : loadSecIn(cwd, goalDir) ?? { ...loadSec(cwd), readError: "Invalid goal run directory" };
+          if (goalDir !== undefined && !loaded.readError && loaded.snapshot.loop?.kind === "sec" &&
+              loaded.snapshot.surfaces.some((item) => item.status === "examined")) {
+            const repair = reconcileSurfaceLinks(cwd, goalDir);
+            if (repair.reopened.length) notify(`Reopened surface items with invalid finding links: ${repair.reopened.join(", ")}`, "warning");
+            if (repair.errors.length) notify(`Surface evidence reconciliation failed: ${repair.errors.join("; ")}`, "error");
+            if (repair.reopened.length) loaded = loadSecIn(cwd, goalDir) ?? loaded;
+          }
+          if (goalDir !== undefined && verb !== "report" && loaded.snapshot.loop && loaded.snapshot.loop.status !== "running" &&
+              reportFreshness(cwd, goalDir).status !== "current") {
+            const refreshed = writeSecReport(cwd, loaded.snapshot, loaded.snapshot.loop, { runDir: goalDir });
+            if (!refreshed.ok) notify(`Could not refresh the paused report: ${refreshed.errors.join("; ")}`, "error");
+          }
+          return loaded;
         };
         if (goalMode && verb !== "start" && verb !== "config" && verb !== "help" && verb !== "ls" && verb !== "runs" && verb !== "use") {
           const { snapshot, readError } = loadAudit();
@@ -740,6 +755,14 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
             // names a dead end, which is the class of bug this file has fixed twice before.
             const pauseReason = budget !== "" ? budget : "paused by the user";
             const result = pauseLoop(cwd, budgetSnapshot, pauseReason, undefined, kind, goalDir);
+            if (result.ok && goalDir !== undefined) {
+              pausedReportHint = { cwd, dir: goalDir };
+              const paused = loadSecIn(cwd, goalDir)?.snapshot;
+              if (paused?.loop) {
+                const report = writeSecReport(cwd, paused, paused.loop, { runDir: goalDir });
+                if (!report.ok) notify(`Paused, but report refresh failed: ${report.errors.join("; ")}`, "error");
+              }
+            }
             notify(
               result.ok ? `${result.message}${actedOn()}` : `REJECTED: ${result.errors.join("; ")}`,
               result.ok ? "info" : "warning",
@@ -1492,8 +1515,29 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
     // single snapshot here was the shape of the one-run design and would have pinned every settle to
     // whichever run answered.
     const pending = readTurnClaim(ctx.cwd);
-    const anyRunning = listRuns(ctx.cwd).some((r) => r.status === "running");
-    if (!pending && !anyRunning) return;
+    const knownRuns = listRuns(ctx.cwd);
+    const anyRunning = knownRuns.some((r) => r.status === "running");
+    const pausedRuns = knownRuns.filter((r) => r.status === "paused");
+    const pausedHintDir = pausedReportHint?.cwd === ctx.cwd ? pausedReportHint.dir : undefined;
+    const selectedDir = pending?.dir ?? pausedHintDir ?? readActiveRun(ctx.cwd)?.dir ??
+      (pausedRuns.length === 1 ? pausedRuns[0]!.dir : undefined);
+    if (selectedDir) {
+      const correction = reconcileSurfaceLinks(ctx.cwd, selectedDir);
+      if (correction.reopened.length) ctx.ui.notify(
+        `Reopened surface items with invalid finding links: ${correction.reopened.join(", ")}`, "warning");
+      if (correction.errors.length) ctx.ui.notify(`Surface reconciliation failed: ${correction.errors.join("; ")}`, "error");
+    }
+    if (!pending && !anyRunning) {
+      if (selectedDir) {
+        const after = loadSecIn(ctx.cwd, selectedDir)?.snapshot;
+        if (after?.loop && reportFreshness(ctx.cwd, selectedDir).status !== "current") {
+          const refreshed = writeSecReport(ctx.cwd, after, after.loop, { runDir: selectedDir });
+          if (!refreshed.ok) ctx.ui.notify(`Report refresh failed: ${refreshed.errors.join("; ")}`, "error");
+        }
+      }
+      if (selectedDir === pausedHintDir) pausedReportHint = undefined;
+      return;
+    }
     // A PRE-MIGRATION sec loop lives in .pi-hypothesis but the driver writes to
     // .pi-loopsec — ticking it would scatter one run across two directories.
     // Park the run and name the one-line migration instead.

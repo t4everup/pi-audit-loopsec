@@ -171,7 +171,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
     description: "List or inspect run-bound tasks and unaccepted proposals; reconcile status or record a main-session accept/reject/reopen linked to formal evidence.",
     promptSnippet: "sec_tasks — read child proposals and explicitly accept or reject them after checking original evidence",
     parameters: Type.Object({
-      action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("show"), Type.Literal("reconcile"), Type.Literal("repair"),
+      action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("show"), Type.Literal("reconcile"), Type.Literal("repair"), Type.Literal("recover"),
         Type.Literal("accept"), Type.Literal("reject"), Type.Literal("reopen")])),
       runDir: Type.Optional(Type.String()), taskId: Type.Optional(Type.String()),
       subagentRunId: Type.Optional(Type.String({ description: "Resolve the goalsec run from a pi-subagents completion run ID." })),
@@ -193,6 +193,16 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       if (action === "reconcile") {
         if (!subagents) return text("pi-subagents bridge unavailable");
         await subagents.reconcileAll(ctx.cwd, ctx.sessionManager.getSessionId());
+      }
+      if (action === "recover") {
+        if (!params.taskId) return toolError("Recover one completed OMP task with taskId=D-xxxx");
+        const recover = (subagents as unknown as { recoverArchivedProposal?:
+          (root: string, run: string, taskId: string) => { ok: true; proposalId: string } | { ok: false; error: string } } | undefined)
+          ?.recoverArchivedProposal;
+        if (!recover) return toolError("Archived proposal recovery is available in OMP native task mode only");
+        const result = recover.call(subagents, ctx.cwd, runDir, params.taskId);
+        return result.ok ? text(`${params.taskId} recovered as ${result.proposalId}; inspect and review it with sec_tasks`)
+          : toolError(`OMP task recovery failed: ${result.error}`);
       }
       if (action === "repair") {
         if (!params.taskId) return text("taskId is required to repair one completed task's torn outbox tail");
@@ -272,11 +282,11 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_dynamic_verify",
     label: "Witness a target effect independently of the trigger program's own output",
-    description: "Run an audit client with a fresh nonce and a local proxy to the chosen target. A plugin-owned callback listener checks the target peer and a predeclared effect marker. Store a GP-id with original artifact hashes and typed path hops. This is one evidence route for /goalsec goals, not a proof from PoC stdout alone. The client may use any other available tools while preparing this run.",
+    description: "Run an audit client with a fresh nonce and a local proxy to the chosen target. The plugin observes target response bytes or a target-IP callback, checking a fresh effect marker and original artifact hashes. Store a GP-id with typed path hops. PoC stdout alone is not proof. Investigation may use any other available tools.",
     promptSnippet: "sec_dynamic_verify — witness a remote effect with target traffic, original hashes and B/E/O path evidence",
     promptGuidelines: [
       "Prepare the client with any available tools. During this verifier run it must connect to GOALSEC_PROXY_HOST:GOALSEC_PROXY_PORT, not directly to the real target; the proxy forwards to targetHost:targetPort and records traffic.",
-      "The verifier sets GOALSEC_NONCE, GOALSEC_CALLBACK_HOST, GOALSEC_CALLBACK_PORT and (for shell challenges) GOALSEC_PROOF_COMMAND. Have the target execute the fresh proof command and send its output to the callback. A local print by the client cannot satisfy the witness.",
+      "The verifier sets GOALSEC_NONCE, GOALSEC_CALLBACK_HOST and GOALSEC_CALLBACK_PORT. Shell adapters supply GOALSEC_PROOF_COMMAND; custom-command supplies GOALSEC_CHALLENGE_JSON with fresh operands and deployed paths. Have the target compute the result and hashes and return them either through its response on the proxied connection or a callback. A local print cannot satisfy the witness.",
       "First attach artifactLocation to the F-id from sec_target. Give current original artifact hashes and their absolute deployedPath on the target for shell challenges. The target command returns those hashes with the random calculation. Add typed hops covering the finding address with located B/E/O evidence; authEvidenceIds must include an O-id tied to original-artifact E/B analysis of the authentication boundary.",
       "Use one exact 0x address per binary anchor; a range belongs in relation. B-ids verify the supported direct calls; E-ids from a real analyzer may locate other endpoints but do not machine-prove every edge.",
     ],
@@ -290,8 +300,9 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       hops: Type.Array(Type.Object({ from: proofAnchor, to: proofAnchor, relation: Type.String(),
         evidenceIds: Type.Array(Type.String()), capability: Type.Optional(Type.String()) })),
       targetHost: Type.String({ description: "Actual target endpoint host; the verifier's local proxy connects here." }),
-      targetPort: Type.Number(), callbackHost: Type.String({ description: "IP assigned to this machine that the target can reach for the callback." }),
-      challengeKind: Type.Union([Type.Literal("posix-shell"), Type.Literal("powershell"), Type.Literal("callback")]),
+      targetPort: Type.Number(), callbackHost: Type.Optional(Type.String({ description: "IP assigned to this machine that the target can reach for callbacks; optional for inline response proofs." })),
+      challengeKind: Type.Union([Type.Literal("posix-shell"), Type.Literal("powershell"),
+        Type.Literal("custom-command"), Type.Literal("callback")]),
       program: Type.String({ description: "Client executable; run with a reduced environment and no shell wrapper." }),
       args: Type.Array(Type.String({ description: "Client argv. The client reads GOALSEC_* environment variables." })),
       clientFiles: Type.Optional(Type.Array(Type.String({ description: "Additional project-local client script/dependency files to fingerprint." }))),
@@ -310,7 +321,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       const state = goal ? goalStates(loadSec(ctx.cwd).snapshot, [goal], ctx.cwd)[0] : undefined;
       return text(`${proof.id} · ${proof.status} · ${proof.reason}\n` +
         `Target traffic: ${proof.witness.proxyConnections} connection(s), ${proof.witness.requestBytes} request byte(s); ` +
-        `callback peer: ${proof.witness.callbackPeer ?? "none"}. ` +
+        `witness channel: ${proof.witness.channel ?? "none"}; peer: ${proof.witness.callbackPeer ?? "none"}. ` +
         `Goal ${proof.goalId}: ${state?.met ? "met by current evidence" : "not yet met; inspect missing entry/auth/path/identity evidence"}.\n` +
         findingGoalFeedback(ctx.cwd, proof.findingId).join("\n"),
       { goalProofId: proof.id, status: proof.status, goalMet: state?.met ?? false });
@@ -583,7 +594,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         executionIds: Type.Optional(Type.Array(Type.String(), { description: "Recorded E-ids from sec_exec supporting this finding." })),
         surfaceId: Type.Optional(
           Type.String({
-            description: "The surface item this came out of, e.g. S-0003. Links the finding back to the work list so the report can show which item produced it.",
+            description: "The surface item this came out of, e.g. S-0003. It closes only when the finding cites that exact current file:line and both original fingerprints are fresh; otherwise the finding is recorded without the link.",
           }),
         ),
         path: Type.Optional(
@@ -739,8 +750,9 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         return text(
           [
             `Recorded ${f.id}: [${f.severity ?? "unrated"}] ${f.category} — ${f.title}${where}`,
+            ...result.warnings.map((warning) => `NOTE: ${warning}`),
             "",
-            "The finding is recorded with its artifact; goal acceptance is recomputed from source and path evidence.",
+            "The finding is recorded with its artifact; goal acceptance is recomputed from current source or witnessed runtime evidence.",
             ...contractLines,
             ...findingGoalFeedback(root, f.id),
             ...nearLines,
@@ -993,11 +1005,12 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       name: "sec_update",
       label: "Correct a /loopSEC finding",
       description:
-        "Change a field of a finding you already recorded — a severity you can now judge, a preAuth you have determined, a poc, or a better title. A field you omit is KEPT, not cleared. For a second surface already covered by a finding, call sec_update with id=S-xxxx and findingId=F-xxxx; the finding must cite that surface's current source location. Also the two ways a PURSUIT ends: pass `blockers=[]` when the gate opened, or `pursuitClosed` with the reason when it cannot be opened. A finding must retain a source location, manifest-checked binary coordinate, evidence excerpt, or a chain of recorded findings.",
+          "Change a field of a finding you already recorded. For a surface, reanchor=true with file+line refreshes its current original-source fingerprint and reopens it; a later findingId closes it only when the finding cites that exact current location. A field omitted is kept. Also supports ending a pursuit with blockers=[] or pursuitClosed. A finding retains a source location, manifest-checked binary coordinate, evidence excerpt, or a chain.",
       promptSnippet: "sec_update — correct a finding, or close the pursuit of its gate",
       parameters: Type.Object({
         id: Type.String({ description: "Finding or surface id, e.g. F-0003 or S-0002." }),
         findingId: Type.Optional(Type.String({ description: "With id=S-xxxx, link an existing F-xxxx finding at the surface's source location and mark that surface examined." })),
+        reanchor: Type.Optional(Type.Boolean({ description: "With id=S-xxxx and file+line, refresh the original surface location and its current hash, leaving it open for review." })),
         title: Type.Optional(Type.String()),
         category: Type.Optional(Type.String()),
         severity: Type.Optional(Type.Union(SEVERITIES.map((s) => Type.Literal(s)))),
@@ -1069,12 +1082,23 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         // thought was a prerequisite is not one, and a list that can only be set at record time would
         // leave the run waiting on a question that no longer matters.
         if (/^S-\d+$/i.test(params.id)) {
+          if (params.reanchor && params.findingId) {
+            return toolError("Reanchor the surface first, then link the finding in a separate sec_update call");
+          }
           const surfacePatch: Record<string, unknown> = {};
           if (Array.isArray(params.requires)) surfacePatch.requires = params.requires;
           if (typeof params.priority === "number") surfacePatch.priority = params.priority;
           if (typeof params.title === "string" && params.title.trim()) surfacePatch.title = params.title;
+          if (params.reanchor) {
+            if (!params.file || !Number.isInteger(params.line) || params.line! < 1) {
+              return toolError("Surface reanchor needs file=<original path> and a positive line=<n>");
+            }
+            surfacePatch.location = { file: params.file, line: params.line };
+          } else if (params.file || params.line !== undefined) {
+            return toolError("Surface file/line changes need reanchor=true; otherwise they are ignored");
+          }
           if (Object.keys(surfacePatch).length === 0 && !params.findingId) {
-            return text(`REJECTED: nothing to change on ${params.id}. Surface items accept: requires, priority, title, findingId.`);
+            return toolError(`REJECTED: nothing to change on ${params.id}. Surface items accept: requires, priority, title, reanchor with file+line, findingId.`);
           }
           const updated = params.findingId
             ? examineSurfaceWithFinding(root, params.id, params.findingId, surfacePatch as never)

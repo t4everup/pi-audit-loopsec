@@ -1593,6 +1593,7 @@ function normalizeSurface(value: unknown): SecSurface | null {
     ...(normalizeLocation(o.guardLocation) ? { guardLocation: normalizeLocation(o.guardLocation)! } : {}),
     ...(typeof o.examinedAt === "string" && o.examinedAt ? { examinedAt: o.examinedAt } : {}),
     ...(typeof o.findingId === "string" && o.findingId ? { findingId: o.findingId } : {}),
+    ...(typeof o.reopenReason === "string" && o.reopenReason ? { reopenReason: o.reopenReason } : {}),
   };
 }
 
@@ -1627,6 +1628,9 @@ function normalizeSurfacePatch(value: unknown): SecSurfacePatch | null {
   if (typeof o.attempts === "number" && Number.isFinite(o.attempts)) patch.attempts = Math.max(0, Math.floor(o.attempts));
   if (typeof o.examinedAt === "string" && o.examinedAt) patch.examinedAt = o.examinedAt;
   if (typeof o.findingId === "string" && o.findingId) patch.findingId = o.findingId;
+  if (o.findingId === null) patch.findingId = null;
+  if (typeof o.reopenReason === "string" && o.reopenReason) patch.reopenReason = o.reopenReason;
+  if (Array.isArray(o.sourceFingerprints)) patch.sourceFingerprints = normalizeSourceFingerprints(o.sourceFingerprints);
   if (Array.isArray(o.categories)) {
     const categories = o.categories.filter((c): c is string => typeof c === "string" && !!c);
     if (categories.length > 0) patch.categories = categories;
@@ -1654,7 +1658,9 @@ function applySurfacePatch(surface: SecSurface, patch: SecSurfacePatch): SecSurf
     ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
     ...(patch.digRounds !== undefined ? { digRounds: patch.digRounds } : {}),
     ...(patch.attempts !== undefined ? { attempts: patch.attempts } : {}),
-    ...(patch.findingId !== undefined ? { findingId: patch.findingId } : {}),
+    ...(patch.findingId !== undefined ? { findingId: patch.findingId ?? undefined } : {}),
+    ...(patch.reopenReason !== undefined ? { reopenReason: patch.reopenReason } : {}),
+    ...(patch.sourceFingerprints !== undefined ? { sourceFingerprints: patch.sourceFingerprints } : {}),
     ...(patch.categories !== undefined ? { categories: patch.categories } : {}),
     ...(patch.requires !== undefined ? { requires: patch.requires } : {}),
     ...(patch.digBonus !== undefined ? { digBonus: patch.digBonus } : {}),
@@ -1693,6 +1699,7 @@ function normalizeFindingPatch(value: unknown): SecFindingPatch | null {
   //  too: the normalizer accepted it nowhere, so a finding could never be attributed to the
   // work-list item it came from after the fact.
   if (typeof o.surfaceId === "string" && o.surfaceId) patch.surfaceId = o.surfaceId;
+  if (o.surfaceId === null) patch.surfaceId = null;
   if (typeof o.pursuitBonus === "number" && Number.isFinite(o.pursuitBonus)) patch.pursuitBonus = Math.max(0, Math.floor(o.pursuitBonus));
   if (Array.isArray(o.assumptions)) {
     patch.assumptions = (o.assumptions as unknown[]).filter((x): x is string => typeof x === "string" && !!x);
@@ -1749,7 +1756,7 @@ function applyFindingPatch(finding: SecFinding, patch: SecFindingPatch): SecFind
     // An EMPTY assumptions array CLEARS them, which is the whole point: `normalizeFinding` drops an empty
     // list on the way back in, so the finding ends up with no assumptions and the state math sees that.
     ...(patch.assumptions !== undefined ? { assumptions: patch.assumptions } : {}),
-    ...(patch.surfaceId !== undefined ? { surfaceId: patch.surfaceId } : {}),
+    ...(patch.surfaceId !== undefined ? { surfaceId: patch.surfaceId ?? undefined } : {}),
     ...(patch.chainOf !== undefined ? { chainOf: patch.chainOf } : {}),
     ...(patch.path !== undefined ? { path: patch.path } : {}),
     ...(patch.verification !== undefined ? { verification: patch.verification } : {}),

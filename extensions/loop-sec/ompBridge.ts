@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { postTaskProposal, taskFor, taskTargetFresh, updateTask } from "./board.js";
+import { postTaskProposal, readTaskProposals, taskFor, taskTargetFresh, updateTask, type ProposalInput } from "./board.js";
 import { listRuns, loadSecIn, resolveRunDir } from "./store.js";
 import { redactSecrets } from "./redaction.js";
 import type { AuditTask, AuditProposal, AuditAgentRole } from "./types.js";
@@ -38,6 +38,22 @@ function proposalData(result: Record<string, unknown>): Record<string, unknown> 
   catch { return undefined; }
 }
 
+function proposalInput(proposal: Record<string, unknown>, role: AuditAgentRole): ProposalInput {
+  return {
+    claim: String(proposal.claim ?? ""), claimScope: proposal.claimScope as ProposalInput["claimScope"],
+    verdict: proposal.verdict as AuditProposal["verdict"], phase: "final", summary: String(proposal.summary ?? ""),
+    locations: Array.isArray(proposal.locations) ? proposal.locations as ProposalInput["locations"] : [],
+    evidenceIds: Array.isArray(proposal.evidenceIds) ? proposal.evidenceIds as string[] : [],
+    missing: Array.isArray(proposal.missing) ? proposal.missing as string[] : [],
+    nextQuestions: Array.isArray(proposal.nextQuestions) ? proposal.nextQuestions as string[] : [],
+    artifactPaths: Array.isArray(proposal.artifactPaths) ? proposal.artifactPaths as string[] : [],
+    ...(role === "exp-builder" ? {
+      experimentOutcome: proposal.experimentOutcome as ProposalInput["experimentOutcome"],
+      experimentClaim: String(proposal.experimentClaim ?? ""),
+    } : {}),
+  };
+}
+
 export class OmpNativeBridge {
   readonly kind = "omp-task";
 
@@ -56,7 +72,7 @@ export class OmpNativeBridge {
       `Task constraints: ${task.constraints.join("; ") || "none beyond the audited project and assigned question"}.`,
       `Write generated files only under ${task.outputDir ?? projectRoot}; leave original files unchanged.`,
       `Finish with one structured yield object: claim, claimScope, verdict, summary, locations, evidenceIds, missing, nextQuestions, artifactPaths.`,
-      `Keep claim 8–1000 characters and summary under 4000; cite at most 20 original locations, each with a positive line or hexadecimal address.`,
+      `Keep claim 8–1000 characters and summary under 4000; cite at most 20 original locations. A binary location may use one 0x address, a 0xstart-0xend range, or a symbol/section name.`,
       `For a newly discovered original file, include the SHA-256 observed when reading it in its location. The parent checks current hashes again.`,
       `Use only existing formal evidence IDs; omit unknown IDs. Generated scripts/logs belong in artifactPaths, not locations.`,
       `For exp-builder also include experimentOutcome and experimentClaim for the effect actually tested.`,
@@ -74,7 +90,44 @@ export class OmpNativeBridge {
     return taskFor(projectRoot, task.runDir, task.taskId) ?? task;
   }
 
-  async reconcileAll(): Promise<void> { /* OMP blocking task results are observed by onToolResult. */ }
+  async reconcileAll(projectRoot?: string): Promise<void> {
+    if (!projectRoot) return;
+    for (const run of listRuns(projectRoot)) {
+      for (const task of loadSecIn(projectRoot, run.dir)?.snapshot.auditTasks ?? []) {
+        if (task.state === "completed" && task.nativeToolCallId &&
+            readTaskProposals(projectRoot, run.dir, task.taskId).proposals.length === 0) {
+          this.recoverArchivedProposal(projectRoot, run.dir, task.taskId);
+        }
+      }
+    }
+  }
+
+  recoverArchivedProposal(projectRoot: string, runDir: string, taskId: string):
+    { ok: true; proposalId: string } | { ok: false; error: string } {
+    if (!/^D-\d+$/.test(taskId)) return { ok: false, error: "provide one D-id" };
+    const task = taskFor(projectRoot, runDir, taskId);
+    const runRoot = resolveRunDir(projectRoot, runDir);
+    if (!task || !runRoot || task.state !== "completed" || !task.nativeToolCallId ||
+        task.childReportedState !== "complete" || !taskTargetFresh(projectRoot, task)) {
+      return { ok: false, error: "the completed OMP task or its original target fingerprint is unavailable" };
+    }
+    let output: string;
+    try {
+      const realRunRoot = fs.realpathSync(runRoot);
+      const file = fs.realpathSync(path.join(runRoot, "blackboard", "sessions", taskId, "omp-task-output.txt"));
+      if (!file.startsWith(realRunRoot + path.sep) || fs.statSync(file).size > 30_000) {
+        return { ok: false, error: "archived OMP result is outside this run or exceeds the proposal limit" };
+      }
+      output = fs.readFileSync(file, "utf8");
+    } catch { return { ok: false, error: "archived OMP result is missing or unreadable" }; }
+    const proposal = proposalData({ output });
+    if (!proposal) return { ok: false, error: "archived OMP result is not one structured proposal" };
+    const posted = postTaskProposal(projectRoot, runDir, taskId, task.role,
+      proposalInput(proposal, task.role), { recoverCompletedOmp: true });
+    if (!posted.ok) return { ok: false, error: posted.error };
+    updateTask(projectRoot, runDir, taskId, { note: `OMP archived result recovered as ${posted.value.proposalId}; awaits main evidence review` });
+    return { ok: true, proposalId: posted.value.proposalId };
+  }
 
   finishUnlaunched(projectRoot: string, sessionId: string): void {
     for (const run of listRuns(projectRoot)) {
@@ -143,19 +196,8 @@ export class OmpNativeBridge {
         let proposalNote = "";
         const proposal = proposalData(result);
         if (proposal && childReportedState === "complete" && taskTargetFresh(ctx.cwd, task)) {
-          const posted = postTaskProposal(ctx.cwd, run.dir, task.taskId, task.role as AuditAgentRole, {
-            claim: String(proposal.claim ?? ""), claimScope: proposal.claimScope as NonNullable<AuditProposal["claimScope"]>,
-            verdict: proposal.verdict as AuditProposal["verdict"], phase: "final", summary: String(proposal.summary ?? ""),
-            locations: Array.isArray(proposal.locations) ? proposal.locations as AuditProposal["locations"] : [],
-            evidenceIds: Array.isArray(proposal.evidenceIds) ? proposal.evidenceIds as string[] : [],
-            missing: Array.isArray(proposal.missing) ? proposal.missing as string[] : [],
-            nextQuestions: Array.isArray(proposal.nextQuestions) ? proposal.nextQuestions as string[] : [],
-            artifactPaths: Array.isArray(proposal.artifactPaths) ? proposal.artifactPaths as string[] : [],
-            ...(task.role === "exp-builder" ? {
-              experimentOutcome: proposal.experimentOutcome as AuditProposal["experimentOutcome"],
-              experimentClaim: String(proposal.experimentClaim ?? ""),
-            } : {}),
-          });
+          const posted = postTaskProposal(ctx.cwd, run.dir, task.taskId, task.role as AuditAgentRole,
+            proposalInput(proposal, task.role as AuditAgentRole));
           proposalNote = posted.ok ? `P-id ${posted.value.proposalId} awaits main review` : `proposal rejected: ${posted.error}`;
         } else {
           const schemaError = object(result.structuredOutput).error;

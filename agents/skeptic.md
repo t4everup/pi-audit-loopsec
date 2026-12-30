@@ -17,6 +17,8 @@ output:
         optionalProperties:
           line: { type: uint32 }
           address: { type: string }
+          endAddress: { type: string }
+          symbol: { type: string }
           sha256: { type: string }
   optionalProperties:
     evidenceIds: { elements: { type: string } }
