@@ -8,7 +8,9 @@ import { secStateDir, nowIso } from "./store.js";
 import type { TargetManifest } from "./targetManifest.js";
 
 export function piSkillsDir(): string {
-  return path.join(process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent"), "skills");
+  const root = process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(),
+    process.env.GOALSEC_HOST === "omp" ? ".omp" : ".pi", "agent");
+  return path.join(root, "skills");
 }
 
 const CATEGORY: Record<string, RegExp> = {

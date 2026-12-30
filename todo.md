@@ -450,3 +450,33 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 6. **跨目标验证**：新增源码、仅二进制、源码+原件混合、PE 非 ELF、不同 impact 的确定性集成样本；保留原有多语言/逐跳/子角色/误报/错误样本。`npm run check` 通过，`npm test` 的 38 个测试文件全通过，Pi 离线 RPC 真实加载本地扩展并注册 `/goalsec`、`/loopsec`。在无敏感 `/tmp/goalsec-cross-target-pilot` 上用已授权的 `gpt-free/gpt-6.2-sol` 做 2 轮真实 Pi 模型试跑：命令被接收，18 次真实工具调用覆盖目标声明、清单、观察、攻击面处置与研究记录；无 finding，正式运行因预设轮次预算暂停。此为运行链路和负样本验证，不能外推漏洞召回率。
 
 **外部评测边界**：仓库 `benchmarks/real-projects.json` 中 8 个固定版本外部源码目录在本机均不存在，因此这次没有重新执行该真实项目规则基准，也没有声称对所有目标完成模型漏洞发现。真实 Juniper 目录仅作只读诊断：新建议会指向已有 D-0001 供对账，旧报告被标为 stale；未修改该目标数据。新插件安装到 Pi 后，需在新会话或 `/reload` 后对历史任务做状态对账；不能把尚未发生的实际恢复写成已完成。
+
+#### 2026-12-29 / A-028 / OMP 19.8.16 并行迁移评估与实施清单
+
+**目标**：在保留现有 Pi 安装和审计记录的同时，为 OMP 增加同等可用的 `/goalsec`、五角色和 25 个本机安全技能。先在临时项目/隔离配置验收，再写入 `~/.omp/agent`；不得把“命令注册成功”当成“完整多轮与子 agent 闭环通过”。模型配置/认证资料不复制到仓库。
+
+**本机已验证事实**：`omp/19.8.16` 能通过 `--extension <repo>/extensions/loop-sec/index.ts` 加载当前主扩展，`get_available_commands` 返回 `/goalsec` 和 `/loopsec`；OMP 扩展 API 有 `events`、`sendUserMessage`、`sendMessage`、`ctx.agent`、`startAsyncJob` 和 `startAgent`。但一次真实 OMP 模型事件探针只观察到 `session_stop`、`agent_end`，没有观察到当前 goalsec 驱动依赖的 `agent_settled`，直接加载不能宣称会持续派发下一轮。Pi 的 `pi-subagents@0.91.0` 直接加载到 OMP 失败；OMP 日志明确指出其 bundle 引入旧 `@earendil-works/pi-tui`，OMP 不提供该组件。OMP 当前用户配置只有模型目录（`tg-newapi`、`free-gpt`），没有安装用户级 agent、skill 或插件；Pi 侧为 5 个角色定义和 25 个技能。OMP `tg-newapi` 中可见的 DeepSeek 模型 ID 为 `qax-deepseek-v4.1-flash` 等，不能照抄 Pi 中的 `tg-newapi/deepseek-v4.1-flash`。Pi 的 3 个逆向技能含硬编码 `.pi` 路径，角色定义还包含 `subagentOnlyExtensions`、`contact_supervisor`、Pi 启动器 `$TMPDIR` 语义等宿主专属内容。
+
+**按序实施**：
+
+1. **P0 / 主循环宿主适配**：给 `index.ts` 增加 Pi/OMP 显式宿主适配层。OMP 使用其实际支持的生命周期事件，在主会话完全空闲时安全派发下一轮；不要直接把 Pi 的 `agent_settled` 名字改成 `agent_end` 而制造重入。验证 `/goalsec start` 至少连续 3 轮、目标声明、pause/resume、provider error、不同运行的锁及无重复轮。保持 Pi 现有路径原样通过回归。
+2. **P0 / 子 agent 桥接**：不要把当前 pi-subagents bundle 复制进 OMP 后当作可用。优先评估 OMP 原生 `task` 及可公开使用的会话/后台任务事件，实现 OMP 专用的 D-id 派发、状态对账和 P-id 黑板绑定；如需包装原生 `task`，按 OMP 的同名 `ctx.invokeTool` 规则设计，不假设 `sec_delegate` 可以随意直接调用任意宿主工具。维持主会话正式证据复核、真实模型归属、丢回复不重复启动、pause/stop 语义；无法达到同等保证时明确标注 OMP 委派为降级能力，不假报完成。
+3. **P1 / 五角色转换**：按 OMP `~/.omp/agent/agents/*.md` 解析规则生成 `source-flow`、`reverse`、`chain`、`skeptic`、`exp-builder` 的独立文件。重写 Pi 专用 frontmatter 和 `contact_supervisor`/`subagentOnlyExtensions` 说明；配置 OMP 可用模型 ID、角色工具和子任务输出协议。子会话工具按 `ctx.agent.kind/name` 与任务身份绑定，不能让子端直接写主运行 F/O/E。
+4. **P1 / 技能和路径**：复制或受控链接 25 个 Pi skills 到 OMP 的技能发现目录，修正 3 个硬编码 Pi 路径的技能副本；`skillRouter.ts` 根据实际宿主目录读取技能，不因 OMP 迁移破坏 Pi。审计产物继续写 OMP 启动项目 `.pi-loopsec/`；另核实 OMP 原生子任务会话/临时文件/工作树的默认路径，满足此前“主会话默认全局、子任务归项目”的用户偏好。
+5. **P1 / 安装与回归**：在仓库增加 `omp` 包清单或经验证的 `omp plugin link` 安装方案，避免重复加载扩展。先用 OMP RPC 检查命令、工具、技能与角色发现，再在无敏感项目跑实际多轮、子任务提议与主审阅；覆盖 OMP 不可用时的诊断。Pi 侧 38 个测试文件、TypeScript 检查和原有 RPC 仍须通过。最后再迁移到用户级 OMP 配置，保留可回滚备份，并记录实际加载提交与模型映射。
+
+**迁移状态**：目前完成的是可行性核验和整改清单，尚未修改 goalsec 代码或 `~/.omp/agent` 的正式配置；当前 OMP 能发现命令但主循环和受审计子 agent 委派尚未验收。
+
+#### 2026-12-30 / A-029 / OMP 原生 task 迁移实施结果（覆盖 A-028 的待实施状态）
+
+**用户方向**：OMP 版弃用 `pi-subagents`，使用 OMP 原生 `task`；Pi 版保持原有 `pi-subagents` 入口，不迁移或删除 Pi 原件。新增 `omp.extensions` 指向独立 `omp.ts`，包内 `agents/` 提供 `source-flow`、`reverse`、`chain`、`skeptic`、`exp-builder` 五种 OMP 原生角色，模型映射到当前 OMP 已配置的 `tg-newapi/qax-deepseek-v4.1-flash`。
+
+**主循环**：OMP 19.8.16 的真实模型事件没有 `agent_settled`，但 `agent_end` 后延迟调用 `sendUserMessage` 可启动下一轮。`omp.ts` 仅在主会话将该事件适配为 goalsec 原有 settle，子会话不驱动主轮，也不能直接执行主会话 sec_* 工具。无敏感临时 C 目标的 OMP qax 模型试跑实际连续进入两轮，调用 bash 与 sec_*，最终完成预算内运行；Pi 原入口及 tool freedom 未改变。
+
+**OMP 子 agent**：`sec_delegate` 先记录带目标指纹的 D-id，并返回一次原生 `task` 的精确参数；主模型实际调用 `task`，角色以 `blocking: true` 返回结构化单命题。`ompBridge.ts` 通过 D-id/requestId 标记和原生 toolCallId 对账，按原件哈希及实际模型核验结果，把合法结果写为待审 P-id；主会话仍须写正式 O/F/S/E/B 才能采纳。模型未调用 `task` 时 D-id 转 blocked，不长期占用运行；同批多个同角色结果按精确标记关联，不能凭结果顺序串线。OMP 真实临时试跑已观测到 D-0001 进入 running、原生子任务结束后变 completed，实际模型 matched，并写出 1 条待审 P-id。首次试跑暴露 OMP `resolvedModel` 带 `:high` 思考后缀及自由字符串 claimScope 导致假 mismatch/提议拒绝；现优先读取 `resolvedModelIdentity`，角色输出 schema 用合法枚举并要求完整 claim，重测通过。
+
+**技能与路径**：`skillRouter` 在 OMP 宿主读取 OMP agent skills 目录；`scripts/install-omp-skills.mjs` 支持 dry-run、跳过已有目录且不改 Pi 原件。25 个 Pi skills 已复制到当前用户 `~/.omp/agent/skills`，3 个含 Pi 绝对路径的 OMP 副本已替换为 OMP 路径。五角色定义由包内 `agents/` 提供；原生任务结果副本写入 goalsec 运行内 `blackboard/sessions/<D-id>/`，生成产物写入运行内 `blackboard/artifacts/<D-id>/`。
+
+**已完成验证与边界**：TypeScript `npm run check` 和仓库 39 个 Node 测试文件通过，包含 OMP D/P 正反、同角色批次归属、主轮次隔离、技能路由与 Pi 回归。OMP 原生子任务采用同步结构化交接，当前不提供 Pi 版异步 checkpoint/outbox 的实时增量能力；OMP 自己保存的子会话内部记录仍由 OMP 管理，项目目录保存 goalsec 的结果副本，不能宣称内部 session 文件被重定向。OMP 原生 task 的取消/进程终止证明也不能等同于 Pi RPC，报告保持 unknown。完整真实项目漏洞召回率仍须多项目评测；这次试跑只证明运行与审阅链路。
+
+**正式安装验收**：用户级 OMP 通过 `omp plugin link /home/ubuntu/ai/pi-audit-loopsec` 链接当前插件，`omp plugin list --json` 只列出一份该包；独立临时 OMP RPC 会话返回 `/goalsec` 和 `/loopsec` 各一份。`~/.omp/agent/skills` 中 25 个复制的技能可被 OMP 提示发现，三处 Pi 路径只在 OMP 副本替换。无需项目级 agent 文件的真实 OMP `task` 试跑最终发现并成功执行 `source-flow`（`agentSource=user`、exitCode=0）；首次无效 task 参数由模型自行修正，不能把第一次拒绝当成子 agent 不可用。原 Pi 包及五个 Pi agent 原件未删除；当前已打开的 OMP 会话仍需 `/reload` 或新开会话。

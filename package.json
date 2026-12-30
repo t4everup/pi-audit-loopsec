@@ -17,6 +17,8 @@
 	],
 	"files": [
 		"extensions",
+		"agents",
+		"scripts",
 		"benchmarks",
 		"README.md",
 		"LICENSE"
@@ -24,6 +26,11 @@
 	"pi": {
 		"extensions": [
 			"extensions/loop-sec/index.ts"
+		]
+	},
+	"omp": {
+		"extensions": [
+			"extensions/loop-sec/omp.ts"
 		]
 	},
 	"scripts": {

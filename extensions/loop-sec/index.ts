@@ -171,11 +171,11 @@ function modelOf(ctx: { model?: unknown; thinkingLevel?: unknown }): { model?: s
   };
 }
 
-export default function loopsecExtension(pi: ExtensionAPI): void {
+export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: SubagentBridge): void {
   // Minimal host mocks used by existing round tests omit the optional event bus seam.
   const events = (pi as ExtensionAPI & { events?: ExtensionAPI["events"] }).events ??
     { on: () => () => {}, emit: () => {} };
-  const subagents = new SubagentBridge(events);
+  const subagents = bridgeOverride ?? new SubagentBridge(events);
   registerSecTools(pi, subagents);
 
   let roundTimer: ReturnType<typeof setTimeout> | undefined;
@@ -684,7 +684,7 @@ export default function loopsecExtension(pi: ExtensionAPI): void {
             const freshness = goalMode ? reportFreshness(cwd, goalDir) : undefined;
             const diagnostics = goalMode ? [
               `Plugin: ${EXTENSION_BUILD} · model: ${snapshot.loop?.model ?? "unknown"}`,
-              `pi-subagents RPC: ${health?.success ? "ready" : "unavailable"}`,
+              `${(subagents as SubagentBridge & { kind?: string }).kind === "omp-task" ? "OMP native task" : "pi-subagents RPC"}: ${health?.success ? "ready" : "unavailable"}`,
               `Report: ${freshness?.status ?? "missing"}${freshness?.status === "stale" ? ` (${freshness.reason})` : ""}`,
               `Open surfaces: ${snapshot.surfaces.filter((item) => item.status === "open" || item.status === "digging").length}`,
               ...(snapshot.loop?.lastModelFailure ? [`Last provider error (r${snapshot.loop.lastModelFailure.round}): ${snapshot.loop.lastModelFailure.summary}`] : []),

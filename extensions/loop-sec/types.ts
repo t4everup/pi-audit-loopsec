@@ -2727,6 +2727,8 @@ export interface AuditTask {
   createdRound: number;
   requestId: string;
   subagentRunId?: string;
+  /** OMP native task tool call that owns this D-id, when the OMP bridge is used. */
+  nativeToolCallId?: string;
   asyncDir?: string;
   ownerSessionId: string;
   /** Frozen at launch; later changes to Pi role settings do not rewrite this task's contract. */

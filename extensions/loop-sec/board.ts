@@ -174,7 +174,7 @@ export function recordTask(projectRoot: string, runDir: string, task: AuditTask)
 }
 
 export function updateTask(projectRoot: string, runDir: string, taskId: string,
-  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "asyncDir" | "expectedModel" | "requestedModel" | "actualModel" |
+  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "nativeToolCallId" | "asyncDir" | "expectedModel" | "requestedModel" | "actualModel" |
     "childReportedState" | "modelAttribution" | "childTokens" | "childCostUsd" | "childToolCount" | "childTurnCount" |
     "stopRequestedAt" | "stopAcknowledgedAt" | "stopAttemptCount" | "terminalProof" | "note">>): BoardResult<AuditTask> {
   const prior = taskFor(projectRoot, runDir, taskId);

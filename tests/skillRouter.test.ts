@@ -5,7 +5,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { discoverTarget } from "../extensions/loop-sec/targetManifest.ts";
-import { loadRoutedSkill, suggestSkillNames } from "../extensions/loop-sec/skillRouter.ts";
+import { loadRoutedSkill, piSkillsDir, suggestSkillNames } from "../extensions/loop-sec/skillRouter.ts";
+
+test("OMP skill routing selects the OMP agent directory without changing Pi's default", () => {
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const host = process.env.GOALSEC_HOST;
+  delete process.env.PI_CODING_AGENT_DIR;
+  process.env.GOALSEC_HOST = "omp";
+  assert.equal(piSkillsDir(), path.join(os.homedir(), ".omp", "agent", "skills"));
+  delete process.env.GOALSEC_HOST;
+  assert.equal(piSkillsDir(), path.join(os.homedir(), ".pi", "agent", "skills"));
+  if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = agentDir;
+  if (host === undefined) delete process.env.GOALSEC_HOST;
+  else process.env.GOALSEC_HOST = host;
+});
 
 test("skill routing loads only a relevant installed skill and records its provenance", () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "goalsec-skill-project-"));
