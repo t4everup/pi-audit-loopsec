@@ -3,11 +3,9 @@
  *
  * The extension entry: ONE command, ONE tool surface, ONE round driver.
  *
- * `/loopsec` — the triage mode. State lives in `.pi-loopsec/`; the record is a
- * list of findings, not a tree of assertions. The hypothesis modes (/goal,
- * /loop, /hypothesis) and their tools were removed together: an extension whose
- * surface lists modes it no longer drives is how a model starts a run that
- * nothing will evaluate.
+ * `/goalsec` is the only public audit command. State lives in `.pi-loopsec/`;
+ * old sweep records can still be read by the underlying event store, but the
+ * `/loopsec` command is no longer registered.
  *
  * What survived from the hypothesis engine is exactly what a sec run needs:
  * the append-only event log and its fold (store.ts), the loop state machine
@@ -318,13 +316,11 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
     } catch { /* Usage attribution must never interfere with a model turn. */ }
   });
 
-  // The ONLY audit command. Contract flags died with /goal; focus survives as a
-  // PREFERENCE — generation and the work list favour those classes, and a finding
-  // found outside them is still recorded.
-  const verbs = LOOP_VERBS;
+  // Goal mode is the only public audit command. The event store still folds
+  // older sec records so historical logs and reports remain readable.
   const kind: AuditLoopKind = "sec";
   /**
-   * The command handler, shared by /loopsec and /goalsec.
+   * The public command invokes this handler only with goalMode=true.
    *
    * `goalMode` is the whole difference: a goal run starts with `goals: []` — present and empty, which is
    * the declaration round — and therefore has a FINISH LINE (its goals). Everything else (rounds, the work
@@ -334,7 +330,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
         const parsed = parseArgs(args ?? "");
         const { positional, flags } = parsed;
         const first = (positional[0] ?? "").toLowerCase();
-        const availableVerbs = goalMode ? GOAL_VERBS : verbs;
+        const availableVerbs = GOAL_VERBS;
         const action = goalMode && !args.trim() ? "status" : first;
         const verb = availableVerbs.includes(action) ? action : null;
         const rest = verb ? positional.slice(1).join(" ").trim() : positional.join(" ").trim();
@@ -472,7 +468,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
           const legacyLog = snapshot.loop?.awaitingRound != null && !fs.existsSync(secTreeLogPath(cwd));
           if (legacyLog) {
             notify(
-              `This /loopsec run's log is still in .pi-hypothesis/ (pre-migration).` +
+              `This audit run's log is still in .pi-hypothesis/ (pre-migration).` +
                 `\n  Rename .pi-hypothesis to .pi-loopsec in this project, then retry — the run was NOT ticked.`,
               "error",
             );
@@ -502,7 +498,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
               refreshWidget(ctx);
               notify(
                 `Round ${result.round} was recorded but the brief could NOT be sent: ${message}\n` +
-                  `The loop is PAUSED. Run /${loopCommandName(kind)} resume to re-offer the same work — the round number advances, the segment does not.`,
+                  `The run is PAUSED. Run /goalsec resume to re-offer the same work — the round number advances, the segment does not.`,
                 "error",
               );
               return;
@@ -536,7 +532,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
                 .join("\n");
               notify(
                 [
-                  `Settings (source: ${source}) — set with /loopsec config key=value, or --global for every project`,
+                  `Settings (source: ${source}) — set with /goalsec config key=value, or --global for every project`,
                   "",
                   live,
                   "",
@@ -562,7 +558,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
               if (key === "") {
                 notify(
                   `REJECTED: "${pair}" has no setting name before the "=" — write it as ONE token: ` +
-                    `/loopsec config key=value (no spaces around the "=").`,
+                    `/goalsec config key=value (no spaces around the "=").`,
                   "warning",
                 );
                 return;
@@ -602,89 +598,30 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
           }
 
           case "help": {
-            if (goalMode) {
-              notify([
-                GOAL_START_USAGE,
-                "  /goalsec                  show status without starting or resuming",
-                "  /goalsec ls | use <name>  list or select a goal run",
-                "  /goalsec pause [n] | resume [n] | stop [reason]",
-                "  /goalsec status | report | log | note | context | notes",
-                "  /goalsec config allowCommandProbes=true|false  control the dedicated sec_verify tool",
-                "  Active goal rounds can use every tool available in Pi, including bash and extension tools.",
-              ].join("\n"));
-              return;
-            }
-            notify(
-              [
-                "/loopsec — the audit round engine (triage mode, state in .pi-loopsec/)",
-                "",
-                '  /loopsec "<objective>" [maxRounds=0] [plateau=8] [focus=a,b]   STARTS A NEW RUN',
-                '  /loopsec                       continues the run your commands point at',
-                `  /${loopCommandName(kind)} status              the run, the surface progress, the findings`,
-                `  /${loopCommandName(kind)} pause               pause NOW`,
-                `  /${loopCommandName(kind)} pause <n>           run n MORE rounds, then pause`,
-                `  /${loopCommandName(kind)} resume [<n>]        resume, optionally for n rounds`,
-                `  /${loopCommandName(kind)} resume maxRounds=<n>  raise a reached round cap and continue in place`,
-                `  /${loopCommandName(kind)} start               start an audit, or RESUME the paused one`,
-                `  /${loopCommandName(kind)} next                run one round now`,
-                `  /${loopCommandName(kind)} dismiss             close the widget panel (the audit is kept)`,
-                `  /${loopCommandName(kind)} show                bring a closed widget back`,
-                `  /${loopCommandName(kind)} tree                render the findings (this mode has no tree)`,
-                `  /${loopCommandName(kind)} log                 the per-round journal`,
-                `  /${loopCommandName(kind)} report              regenerate + print the SEC report`,
-                `  /${loopCommandName(kind)} ls                  every run in this project, and how far each got`,
-                `  /${loopCommandName(kind)} use <name>          point your next command at one run`,
-                "",
-                "Steering a run that is already going:",
-                `  /${loopCommandName(kind)} note <text>         info for the NEXT round only (an instruction)`,
-                `  /${loopCommandName(kind)} context <text>      a standing fact, carried by EVERY round`,
-                `  /${loopCommandName(kind)} notes               what has been recorded and what has landed`,
-                `  /${loopCommandName(kind)} config [k=v]        show or set settings — allowCommandProbes gates sec_verify`,
-                `  /${loopCommandName(kind)} config --global k=v  ...and apply it to EVERY project on this machine`,
-                `  /${loopCommandName(kind)} deep <F-id> [max] [说明]  work ONE finding in its own folder`,
-                `  /${loopCommandName(kind)} deep status         the deep run, its sub-questions, its budget`,
-                `  /${loopCommandName(kind)} deep end            stop the deep run (the others keep running)`,
-                "",
-                `  ${GOAL_START_USAGE}`,
-                "                                      round 1 declares GOALS + CONSTRAINTS; the run",
-                "                                      COMPLETES after goals, scope review, and queued pursuit/combine work settle,",
-                "                                      a progress plateau pauses for review and can be resumed.",
-                "                                      Goals check impact, reachability, auth path,",
-                "                                      evidence, assumptions and blockers; nothing is sealed",
-                "                                      by asserting it. sec_goal / sec_constraint.",
-                "",
-                "The REPORT is the deliverable: findings grouped by severity, each with its",
-                "怎么打 / 调用链 / 链子分析 / 物证 — plus the surface list and what was never read.",
-                "It is REGENERATED EVERY ROUND while the loop runs, so you can watch it fill in.",
-                "Its language follows .pi-loopsec/settings.json reportLanguage (zh by default).",
-                "",
-                "A round: the recon phase reads the project (sec_recon); then the surface round enumerates",
-                "the attack surface (sec_surface); then each round works ONE item from that list — a",
-                "finding (sec_finding), a clearance (sec_clear), or a depth round (sec_dig).",
-                "The item is assigned by the loop, not chosen by the model.",
-                "",
-                "A BREAKTHROUGH OUTRANKS THE LIST. When a finding is real but gated (post-auth, or you",
-                "passed blockers), when you set deepen=true because there is more there, or when a HIGH",
-                "finding has never been run, the loop spends its next rounds DEEPENING that finding —",
-                "with a playbook (verify it, complete the path, follow the root cause, chain it) — and",
-                "only returns to the work list when its depth budget is spent or you close it with",
-                "`sec_update <id> pursuitClosed=\"<why>\"`.",
-                "",
-                "SEVERAL RUNS AT ONCE. Every objective gets its own directory — .pi-loopsec/runs/secNNN-<目标>/",
-                "with its own log, findings and report — and the loop advances whichever run is due, one round",
-                "at a time, least-recently-advanced first. So a sweep can keep running while a second audit",
-                "chases what the first one surfaced. `ls` shows them, `use` points your commands at one;",
-                "rounds pick their own run, so `use` only changes what YOU mean when you type a command.",
-                "",
-                "A DEEP RUN is for when that is not enough. A sweep gives a finding three rounds",
-                "(pursuitRounds) and then never returns it; `/loopsec deep F-0008` opens a run whose",
-                "whole job is that finding, in `.pi-loopsec/runs/secNNN-deep-F0008-<标题>/` with its own log and report.",
-                "Its work list is SUB-QUESTIONS — if one action can answer it, list it — so each round",
-                "narrows the next instead of repeating the same four moves. The sweep is paused while",
-                "it runs and its log is never touched.",
-              ].join("\n"),
-              "info",
-            );
+            notify([
+              GOAL_START_USAGE,
+              "  /goalsec                         show the selected run's status",
+              "  /goalsec ls | use <name>         list or select goal runs",
+              "  /goalsec status | report | log  inspect progress and regenerate the report",
+              "  /goalsec pause [n]              pause now, or after n more rounds",
+              "  /goalsec resume [n]             continue a paused run",
+              "  /goalsec resume maxRounds=<n>  extend a run's round cap",
+              "  /goalsec stop [reason]          end the selected run",
+              "  /goalsec next | tree            advance one round or list findings",
+              "  /goalsec note <text>            tell the next round something",
+              "  /goalsec context <text>         carry a fact into every later round",
+              "  /goalsec notes                  inspect operator input",
+              "  /goalsec config [k=v]           inspect or change project settings",
+              "  /goalsec config --global k=v    change the global default",
+              "  /goalsec dismiss | show         hide or restore the status widget",
+              "  /goalsec help                   show this help",
+              "",
+              "Round 1 declares checkable goals and explicit operator constraints.",
+              "Later rounds research the target, follow promising evidence, and optionally delegate.",
+              "The main model may use every tool available in OMP/Pi; goalsec does not gate them.",
+              "A goal hit is checked against current evidence and the registered audit scope before completion.",
+              "The report is written under .pi-loopsec/runs/<run>/ and refreshed each round.",
+            ].join("\n"), "info");
             return;
           }
 
@@ -1081,7 +1018,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
             if (!goalMode && readTurnClaim(cwd)) {
               notify(
                 "A round is in flight. Its tools resolve the run when they are CALLED, so switching now would\n" +
-                  "send that round's findings to the wrong log. Wait for it to settle, or `/loopsec cancel` first.",
+                  "send that round's findings to the wrong log. Wait for it to settle, or `/goalsec cancel` first.",
                 "warning",
               );
               return;
@@ -1367,7 +1304,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
               `Resumed the paused ${started.loop.kind} at round ${started.loop.round}: ${clip(started.loop.objective, 120)}`,
               `  nothing was reset — the findings, the surface list and the round number are unchanged.`,
               `  the stall counter was reset, so the plateau starts fresh.`,
-              `  to start a DIFFERENT audit: /${started.loop.kind} stop first.`,
+              `  to start a DIFFERENT audit: /goalsec start "<new objective>".`,
             ].join("\n"),
             "info",
           );
@@ -1386,54 +1323,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
         runRound();
   };
 
-    pi.registerCommand(loopCommandName(kind), {
-      description:
-        'Dig for bugs in a codebase: /loopsec "<objective>" [maxRounds=0] [plateau=8]. Round 1 reads the project; round 2 enumerates the attack surface; every later round digs ONE item from that list and records findings with sec_finding — each one carrying an artifact (a file:line or an evidence excerpt). With allowCommandProbes on, findings can be VERIFIED by running their PoC. The report is a triage list and says so. State lives in .pi-loopsec/. Subcommands: status | pause | resume | stop | next | tree | log | report | note | context | notes | config | dismiss | show | help.',
-      getArgumentCompletions: (prefix: string) =>
-        verbs
-          .filter((v) => v.startsWith((prefix ?? "").trim()))
-          .map((v) => ({
-            value: v + " ",
-            label: v,
-            description:
-              v === "status"
-                ? "the run, the surface progress, and the findings"
-                : v === "next"
-                  ? "run one round now instead of waiting for the turn to end"
-                  : v === "log"
-                    ? "the per-round journal"
-                    : v === "report"
-                      ? "regenerate and print the SEC report (the deliverable)"
-                      : v === "note"
-                        ? "give the running audit information it should use in the NEXT round only"
-                        : v === "context"
-                          ? "give the running audit a standing fact it should use in EVERY round"
-                          : v === "notes"
-                            ? "show what operator input has been recorded and what has been delivered"
-                      : v === "tree"
-                      ? "list the findings (this mode has no tree)"
-                      : v === "config"
-                      ? "show or set project settings (allowCommandProbes, reportLanguage, …)"
-                      : v === "deep"
-                        ? "deep <F-id> [maxRounds] [说明] | deep end — work ONE finding in its own folder under .pi-loopsec/runs/"
-                      : v === "start"
-                        ? "start an audit, or resume the paused one if there is one"
-                        : v === "dismiss"
-                          ? "close the widget panel (the audit and its report are kept)"
-                          : v === "hide" || v === "close"
-                            ? "same as dismiss"
-                            : v === "show"
-                              ? "bring a closed widget back"
-                              : `the ${loopCommandName(kind)} ${v}`,
-          })),
-      handler: (args: string, ctx: ExtensionCommandContext) => runAuditCommand(args, ctx, false),
-    });
-
-  // ---- /goalsec: the same engine, with a finish line ---------------------------------------------
-  //
-  // A separate command because the OPERATOR's decision is different: "/loopsec X" means "sweep X until the
-  // plateau", "/goalsec X" means "I want X, and I want to be told whether I got it". The report leads with
-  // goals; the round count is metadata.
+  // ---- /goalsec: the only public command ---------------------------------------------
   pi.registerCommand("goalsec", {
     description: `${GOAL_START_USAGE} · Goal-oriented audit with all Pi tools available. Run /goalsec to view status.`,
     getArgumentCompletions: (prefix: string) => {
@@ -1542,8 +1432,8 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
     // .pi-loopsec — ticking it would scatter one run across two directories.
     // Park the run and name the one-line migration instead.
     if (pending && !fs.existsSync(secTreeLogPath(ctx.cwd))) {
-      const message = `This /loopsec run was started before the state directory moved to .pi-loopsec/ — its log is still in .pi-hypothesis/.` +
-        `\n  To migrate: rename .pi-hypothesis to .pi-loopsec in this project, then /loopsec resume.` +
+      const message = `This audit run was started before the state directory moved to .pi-loopsec/ — its log is still in .pi-hypothesis/.` +
+        `\n  Migrate its state directory before attempting to resume a compatible goal run.` +
         `\n  The loop was NOT ticked; nothing was written to either directory.`;
       ctx.ui.notify(message, "error");
       return;
@@ -1590,7 +1480,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
           parkOnSendFailure(ctx.cwd, `round ${result.round} was recorded but its brief could not be delivered: ${message}`);
           ctx.ui.notify(
             `Round ${result.round} was recorded but its brief could NOT be delivered: ${message}\n` +
-              `The audit loop is PAUSED. Run /loopsec resume to re-offer the same work — the round number advances, the segment does not.`,
+              `The audit run is PAUSED. Run /goalsec resume to re-offer the same work — the round number advances, the segment does not.`,
             "error",
           );
           return;
@@ -1618,10 +1508,9 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
         });
         const reportNote = written.ok ? `\n\nReport: ${written.value}` : `\n\n(The report could not be written: ${written.errors.join("; ")})`;
         const examined = after.surfaces.filter((s) => s.status === "examined" || s.status === "cleared").length;
-        const tail =
-          result.action === "complete"
-            ? `\n\n${examined}/${after.surfaces.length} surface item(s) examined, ${after.findings.length} finding(s) recorded — the round CAP was the finish line. /loopsec resume maxRounds=<n> keeps digging.`
-            : "";
+        const tail = result.action === "complete" && !Array.isArray(after.loop?.goals)
+          ? `\n\n${examined}/${after.surfaces.length} surface item(s) examined, ${after.findings.length} finding(s) recorded.`
+          : "";
         // THE RUN'S OWN SUMMARY, in the notification and not only in the file. A bare reason line reads as
         // "nothing happened" even when the run produced three findings and refuted four routes — measured on a
         // real goal run that stopped with "0/1 目标达成" and had nothing else said about it.

@@ -1,10 +1,8 @@
 /**
  * pi-audit-loopsec — extensions/loop-sec/tools.ts
  *
- * The /loopSEC tool surface. One file used to carry the hypothesis-tree tools as
- * well; they went with /goal, /loop and /hypothesis. A tool surface that lists
- * commands that no longer exist is how a model starts driving a mode that is not
- * there.
+ * The /goalsec tool surface. Legacy sweep records remain readable, but only
+ * goal-oriented tools are exposed to the model.
  *
  * The sec tools cover research records, target/skill discovery and recorded execution.
  * The ONE hard rule lives in validateFinding (sec.ts): a finding carries an
@@ -23,7 +21,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 import { readExecutions, runExecution } from "./execution.js";
@@ -529,48 +527,10 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   // ---------------------------------------------------------------
   pi.registerTool(
     defineTool({
-      name: "sec_recon",
-      label: "Submit the /loopSEC recon note",
-      description:
-        "Record the reconnaissance note for a /loopSEC run: what the project is, its entrypoints, its trust boundaries, and where the class of bug the objective names would live. Unlike hypothesis_recon this note is NOT chunked into segments — a dig round works from the note plus what has not been read yet. Write it AS PARAGRAPHS.",
-      promptSnippet: "sec_recon — write the one recon note a /loopSEC run works from",
-      promptGuidelines: [
-        "Call sec_recon once, at the start, after actually reading the project — not before.",
-        "This is the ONLY recon pass and it sets the ceiling: a part of the project absent from the note is a part nothing will look at.",
-        "Name the files and directories you looked at, and state what you could NOT work out.",
-      ],
-      parameters: Type.Object({
-        notes: Type.String({
-          description: "The recon note. Markdown paragraphs separated by blank lines. At least 200 characters.",
-        }),
-      }),
-      async execute(_id, params, _signal, _onUpdate, ctx) {
-          noteSecToolCall();
-        const root = projectRootOf(ctx);
-        const submitted = submitSecRecon(root, params.notes ?? "");
-        if (!submitted.ok) {
-          return text(`Recon REJECTED — nothing was recorded:\n${submitted.errors.map((e) => `  - ${e}`).join("\n")}`);
-        }
-        return text(
-          [
-            `Recon note recorded: ${submitted.value.length} chars.`,
-            "",
-            "The next round is a DIG round: it hands you this note, the findings so far, and the",
-            "directories nothing has been recorded from yet. Record findings with sec_finding.",
-          ].join("\n"),
-          { chars: submitted.value.length },
-        );
-      },
-    }),
-  );
-
-  // ---------------------------------------------------------------
-  pi.registerTool(
-    defineTool({
       name: "sec_finding",
-      label: "Record a /loopSEC finding",
+      label: "Record a /goalsec finding",
       description:
-        "Record a finding in a /loopSEC run. A finding must carry checkable evidence: source file+line, a manifest-checked binary artifactLocation, an evidence excerpt, or a chain of recorded findings.",
+        "Record a finding in a /goalsec run. A finding must carry checkable evidence: source file+line, a manifest-checked binary artifactLocation, an evidence excerpt, or a chain of recorded findings.",
       promptSnippet: "sec_finding — record what you found (an artifact is required)",
       promptGuidelines: [
         "Pass `file` + `line`, `artifactLocation`, or `evidence`. A compiled artifact address needs the original SHA-256 from sec_target. Attach binaryVerificationId from sec_binary_verify for a machine-checked internal direct-call path; external entry and authentication remain separate proof obligations.",
@@ -649,13 +609,13 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         deepen: Type.Optional(
           Type.Boolean({
             description:
-              "Say there is MORE HERE. Set it when the round produced something worth turning over — a proven primitive nobody exercised, a root cause that probably holds in five more handlers, a piece that only becomes dangerous combined with another finding. The loop then spends its next rounds deepening THIS finding instead of moving to the next item on the work list. Separate from \"blockers\": blockers say why it does not work yet, deepen says there is more to find.",
+              "Say there is MORE HERE. Set it when the round produced something worth turning over — a proven primitive nobody exercised, a root cause that probably holds in five more handlers, a piece that only becomes dangerous combined with another finding. The loop can then spend a bounded round deepening THIS finding. Separate from \"blockers\": blockers say why it does not work yet, deepen says there is more to find.",
           }),
         ),
         impact: Type.Optional(
           Type.String({
             description:
-              "What the attacker gets. Use a stable lowercase slug such as ssrf, file-read, auth-bypass, or rce-arbitrary. A /goalsec goal checks the exact impact slug; the legacy /loopsec RCE count only includes the three rce-* impacts.",
+              "What the attacker gets. Use a stable lowercase slug such as ssrf, file-read, auth-bypass, or rce-arbitrary. A /goalsec goal checks the exact impact slug.",
           }),
         ),
         assumptions: Type.Optional(
@@ -667,7 +627,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         blockers: Type.Optional(
           Type.Array(Type.String(), {
             description:
-              "WHAT MUST HOLD for this to be exploitable as recorded — the gates that are not open yet: \"需要一个有效的管理员会话\", \"需要 attacker 控制 X-Forwarded-Host\", \"需要 base_url 带路径前缀\". Record these whenever what you found is REAL but GATED: a high finding with blockers is pursued by the loop — it spends its next rounds attacking that gate INSTEAD of the next item on the work list, because closing the gate converts the finding into the objective. Filing a gated finding with no blockers is what makes the run walk away from its best result.",
+              "WHAT MUST HOLD for this to be exploitable as recorded — the gates that are not open yet: \"需要一个有效的管理员会话\", \"需要 attacker 控制 X-Forwarded-Host\", \"需要 base_url 带路径前缀\". Record these whenever what you found is REAL but GATED. A high-value blocked finding can receive a bounded pursuit round because resolving the gate may reach the goal.",
           }),
         ),
       }),
@@ -785,14 +745,14 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       name: "sec_surface",
       label: "Enumerate the attack surface",
       description:
-        "Add one item to the /loopSEC attack surface — the WORK LIST the run then works through one item per round. An item is a COORDINATE, not a claim: `POST /diag/ping`, `run_cmd() in src/util/shell.c`, `the session cookie check`. You do NOT have to say what is wrong with it yet. Aim for 10-30 items, and list them IN THE ORDER THEY SHOULD BE EXAMINED — the loop takes the first open item each round, so that order is the plan.",
-      promptSnippet: "sec_surface — add one place worth analysing to the work list",
+        "Record one goal-relevant attack-surface coordinate, such as an entrypoint, trust boundary, sink or file. It is a place to review, not a vulnerability claim. /goalsec research rounds choose what to examine next from current evidence; register additional locations as they emerge.",
+      promptSnippet: "sec_surface — record one goal-relevant place worth examining",
       promptGuidelines: [
-        "These are places, not assertions. Do NOT phrase an item as a claim about behaviour — that is what the analyze rounds are for.",
-        "List them in the order worth checking. Nothing re-sorts the list.",
+        "These are places, not assertions. Record the exact location and what remains to be checked.",
+        "Prioritize goal-relevant locations as the investigation develops; there is no fixed enumeration phase.",
         "Include the entrypoints, the sinks, the trust boundaries, and any file you cannot yet explain but that looks load-bearing.",
         "An item you end up clearing is not wasted: it is a part of the project somebody looked at and found sound.",
-        "Pass `categories` when the class is already obvious — the analyze round then hands over that class's depth axes.",
+        "Pass `categories` when the class is already obvious so later briefs can surface relevant depth questions.",
       ],
       parameters: Type.Object({
         title: Type.String({ description: "What it is: a route, a function, a boundary, a file. Free-form." }),
@@ -810,7 +770,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         categories: Type.Optional(
           Type.Array(Type.String(), {
             description:
-              'Classes worth checking here, e.g. ["rce", "path-traversal"]. THIS IS WHAT BUYS DEPTH: the analyze round hands over that class\'s decisive question, and without one it only gets the generic axes.',
+              'Classes worth checking here, e.g. ["rce", "path-traversal"]. These help later research briefs name relevant depth questions.',
           }),
         ),
         requires: Type.Optional(
@@ -822,7 +782,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         priority: Type.Optional(
           Type.Number({
             description:
-              "Raise to look at this SOONER than the plan. 1 means 'next'; higher jumps ahead of that. Leave it unset for anything found while reading the project, and use it when the ANALYSIS revealed something more promising than what is left on the list — you know things in round 15 you did not know in round 2, and a plan written before you knew anything should not override that. Do NOT promote everything: the brief reports how many items are queued ahead of the plan.",
+              "Relative urgency for this surface. Higher values appear earlier in goal research suggestions; the model still decides what to investigate next.",
           }),
         ),
       }),
@@ -850,9 +810,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
             ...(result.warnings.length > 0 ? result.warnings : []),
             "",
             `Surface: ${p.total} item(s), ${p.open} open.`,
-            p.total < 10
-              ? "Keep enumerating — but only places you have actually located, and each one you can settle in a round."
-              : "Enough to work with. The loop now takes the first open item each round.",
+            "Choose the next investigation from the goal's current evidence gaps; open items remain pending until assessed.",
           ].join("\n"),
           { surfaceId: s.id, total: p.total },
         );
@@ -886,7 +844,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         testedClasses: Type.Optional(
           Type.Array(Type.String(), {
             description:
-              "WHICH of this item's `categories` you actually traced. The item stays OPEN until every class is covered, and the untested ones stay on the work list — so one traced angle cannot mark a route as handled. Omit only if one reason really does cover the whole place; you will be told that every class was closed at once.",
+              "WHICH of this item's `categories` you actually traced. The item stays OPEN until every class is covered, and untested classes remain pending. Omit only if one reason really does cover the whole place; you will be told that every class was closed at once.",
           }),
         ),
       }),
@@ -924,7 +882,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
             ...(result.warnings.length > 0 ? ["", ...result.warnings.map((w) => `NOTE: ${w}`)] : []),
             "",
             stillOpen
-              ? "The item stays on the work list for the classes nobody traced yet."
+              ? "The item remains open for the classes nobody traced yet."
               : p.open === 0
                 ? "Every item on the list has been examined. The next round enumerates again, with what the analysis revealed."
                 : "The next round takes the next open item.",
@@ -981,7 +939,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       name: "sec_reopen",
       label: "Reopen a cleared surface item",
       description:
-        "Withdraw a clearance: the guard you named does not actually hold, so the item goes back on the work list. The reason is required, because a clearance asserts that something protects this code and withdrawing that assertion is a claim too.",
+        "Withdraw a clearance: the guard you named does not actually hold, so the item becomes open again. The reason is required, because a clearance asserts that something protects this code and withdrawing that assertion is a claim too.",
       promptSnippet: "sec_reopen — the guard does not hold, put this item back",
       promptGuidelines: [
         "Use it when a guard you recorded turns out not to cover the path you thought it did. Say WHICH part of it fails.",
@@ -1004,7 +962,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         const p = surfaceProgress(loadSec(root).snapshot);
         return text(
           [
-            `${s.id} is back on the work list — ${s.title}`,
+            `${s.id} is open again — ${s.title}`,
             `  withdrawn clearance: ${params.reason}`,
             "",
             `Surface: ${p.examined}/${p.total} examined · ${p.attempted} attempted · ${p.open} open`,
@@ -1019,7 +977,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(
     defineTool({
       name: "sec_update",
-      label: "Correct a /loopSEC finding",
+      label: "Correct a /goalsec finding",
       description:
           "Change a field of a finding you already recorded. For a surface, reanchor=true with file+line refreshes its current original-source fingerprint and reopens it; a later findingId closes it only when the finding cites that exact current location. A field omitted is kept. Also supports ending a pursuit with blockers=[] or pursuitClosed. A finding retains a source location, manifest-checked binary coordinate, evidence excerpt, or a chain.",
       promptSnippet: "sec_update — correct a finding, or close the pursuit of its gate",
@@ -1810,7 +1768,7 @@ pi.registerTool(
     );
 }
 
-/** The tool names a /loopsec brief may name, for the brief builders in loop.ts. */
+/** The goal-mode tool names used by brief builders. */
 export const SEC_TOOL_NAMES = [
   "sec_delegate_suggest",
   "sec_delegate", "sec_tasks",
@@ -1822,7 +1780,6 @@ export const SEC_TOOL_NAMES = [
   "sec_skill",
   "sec_target",
   "sec_exec",
-  "sec_recon",
   "sec_observe",
   "sec_recall",
   "sec_show",

@@ -109,7 +109,6 @@ import {
   type SecConstraint,
   type SecVerification,
   FINDING_IMPACTS,
-  IMPACTS_REACHING_THE_BAR,
   verdictOf,
   reachesTheBar,
   type SecVerifyInput,
@@ -377,7 +376,7 @@ export function validateFinding(input: FindingInput): Result<FindingInput> {
   // Goal runs accept custom impact slugs. Warn only about the legacy sweep's RCE tally.
   const impactWarning =
     input.impact !== undefined && !(FINDING_IMPACTS as readonly string[]).includes(input.impact)
-      ? `impact "${input.impact}" was recorded. /goalsec can match this exact slug; the legacy /loopsec RCE tally only recognizes ${IMPACTS_REACHING_THE_BAR.join("|")}.`
+      ? `impact "${input.impact}" was recorded. /goalsec can match this exact slug.`
       : null;
   // BLOCKERS ARE STATES OF THE WORLD, and a blank one is not a state. Capped at 6 because a finding
   // gated by more than six independent things is not one finding — it is a description of the
@@ -732,7 +731,7 @@ export function verifyFinding(
       ok: false,
       errors: [
         "running commands is OFF for this project, so nothing was executed.",
-        "Turn it on first:  /loopsec config allowCommandProbes=true",
+        "Turn it on first:  /goalsec config allowCommandProbes=true",
         "(It is `allowCommandProbes` in the project's settings.json under .pi-loopsec/ — or .pi-hypothesis/ for a pre-migration run.)",
       ],
     };
@@ -749,7 +748,7 @@ export function verifyFinding(
       errors: [
         "this command would CHANGE something, and mutation is off for this project — nothing was executed.",
         "A probe is an experiment: read, fetch, query. DELETE / DROP / TRUNCATE / UPDATE / rm are incidents on a live target.",
-        "If this target is disposable and you really mean it:  /loopsec config allowDestructiveProbes=true",
+        "If this target is disposable and you really mean it:  /goalsec config allowDestructiveProbes=true",
       ],
     };
   }
