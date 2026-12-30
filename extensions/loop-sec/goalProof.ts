@@ -11,6 +11,7 @@ import { redactSecrets } from "./redaction.js";
 import { loadSettings } from "./settings.js";
 import { listRuns, loadSec, loadSecIn, nowIso, resolveRunDir, secStateDir } from "./store.js";
 import { artifactHashMatches, readTargetManifest } from "./targetManifest.js";
+import { inspectRuntimeIdentity, readRuntimeIdentities, runtimeIdentityBytesCurrent, type RuntimeIdentityRecord } from "./runtimeIdentity.js";
 import type { TreeSnapshot } from "./types.js";
 
 export type GoalProofAnchor =
@@ -35,7 +36,7 @@ export interface GoalProofHop {
 export interface GoalProofArtifact { file: string; sha256: string; deployedPath?: string }
 
 export interface WitnessedGoalProof {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   id: string;
   at: string;
   goalId: string;
@@ -46,6 +47,9 @@ export interface WitnessedGoalProof {
   artifacts: GoalProofArtifact[];
   authEvidenceIds: string[];
   hops: GoalProofHop[];
+  /** Independently observed local ELF listener/module identity at the effect witness. */
+  runtimeIdentity?: { id: string; pid: number; processStartTicks: string; socketInode: string;
+    verifiedAtWitness: boolean; reason: string; bindings: RuntimeIdentityRecord["bindings"] };
   target: { host: string; port: number; connectedIp: string; resolvedIps: string[] };
   challengeKind: "posix-shell" | "powershell" | "custom-command" | "callback";
   trigger: { program: string; args: string[]; programSha256?: string; exitCode: number | null;
@@ -78,6 +82,7 @@ export interface WitnessedGoalProofInput {
   expectedOutput?: string;
   timeoutMs?: number;
   callbackWaitMs?: number;
+  runtimeIdentityId?: string;
   signal?: AbortSignal;
 }
 
@@ -199,6 +204,7 @@ function validateInput(projectRoot: string, input: WitnessedGoalProofInput): str
         !validSourceEdge(hop.sourceEdge))) {
     return "hops need current typed endpoints, a relation and located B/E/O evidence IDs";
   }
+  if (input.runtimeIdentityId !== undefined && !/^R-\d+$/.test(input.runtimeIdentityId)) return "runtimeIdentityId must be an R-id";
   if (!input.hops.some((hop) => [hop.from, hop.to].some((anchor) => anchor.kind === "binary" &&
       anchor.file === finding.artifactLocation!.file && anchor.sha256 === finding.artifactLocation!.sha256 &&
       anchor.address.toLowerCase() === finding.artifactLocation!.address.toLowerCase()))) {
@@ -250,7 +256,7 @@ export function readGoalProofs(projectRoot: string, runDir?: string): WitnessedG
 function validProofRecord(item: unknown): item is WitnessedGoalProof {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
   const p = item as Partial<WitnessedGoalProof>;
-  return (p.version === 1 || p.version === 2) && typeof p.id === "string" && /^GP-[a-f0-9]{16}$/.test(p.id) &&
+  return (p.version === 1 || p.version === 2 || p.version === 3) && typeof p.id === "string" && /^GP-[a-f0-9]{16}$/.test(p.id) &&
     (p.kind === "runtime-callback" || p.kind === "runtime-response") &&
     typeof p.goalId === "string" && typeof p.findingId === "string" &&
     typeof p.impact === "string" && (p.authMode === "direct" || p.authMode === "bypass") &&
@@ -277,7 +283,14 @@ function validProofRecord(item: unknown): item is WitnessedGoalProof {
     Number.isInteger(p.witness.proxyConnections) &&
     Number.isInteger(p.witness.requestBytes) && typeof p.witness.requestSha256 === "string" &&
     SHA256.test(p.witness.requestSha256) && (p.status === "supported" || p.status === "unknown") &&
-    typeof p.reason === "string";
+    typeof p.reason === "string" &&
+    (p.runtimeIdentity === undefined || /^R-\d+$/.test(p.runtimeIdentity.id) &&
+      Number.isSafeInteger(p.runtimeIdentity.pid) && /^\d+$/.test(p.runtimeIdentity.processStartTicks) &&
+      /^\d+$/.test(p.runtimeIdentity.socketInode) && typeof p.runtimeIdentity.verifiedAtWitness === "boolean" &&
+      Array.isArray(p.runtimeIdentity.bindings) && p.runtimeIdentity.bindings.length <= 12 &&
+      p.runtimeIdentity.bindings.every((binding) => binding && typeof binding.file === "string" &&
+        typeof binding.mappedPath === "string" && typeof binding.deployedPath === "string" &&
+        SHA256.test(binding.sha256)));
 }
 
 export function goalProofsForSnapshot(projectRoot: string, snapshot: TreeSnapshot): WitnessedGoalProof[] {
@@ -292,7 +305,7 @@ export function goalProofsForSnapshot(projectRoot: string, snapshot: TreeSnapsho
 export function witnessedGoalProofCurrent(projectRoot: string, proof: WitnessedGoalProof): boolean {
   if (!validProofRecord(proof)) return false;
   const manifest = readTargetManifest(projectRoot);
-  return proof.status === "supported" && (proof.version === 1 || proof.version === 2) &&
+  return proof.status === "supported" && (proof.version === 1 || proof.version === 2 || proof.version === 3) &&
     (proof.kind === "runtime-callback" || proof.kind === "runtime-response") &&
     Array.isArray(proof.artifacts) && proof.artifacts.length > 0 && proof.artifacts.every((item) =>
       manifest?.artifacts.some((original) => original.file === item.file && original.sha256 === item.sha256) &&
@@ -339,6 +352,25 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
   catch (error) { return { ok: false, error: `target host did not resolve: ${String(error)}` }; }
   if (resolvedIps.length === 0) return { ok: false, error: "target host did not resolve" };
   const connectedIp = resolvedIps[0]!;
+  const runtimeRecord = input.runtimeIdentityId
+    ? readRuntimeIdentities(projectRoot).find((item) => item.id === input.runtimeIdentityId) : undefined;
+  if (input.runtimeIdentityId && (!runtimeRecord || runtimeRecord.status !== "supported" ||
+      runtimeRecord.claim.host !== connectedIp || runtimeRecord.claim.port !== input.targetPort ||
+      !runtimeIdentityBytesCurrent(projectRoot, runtimeRecord))) {
+    return { ok: false, error: "R-id does not bind the current target listener and original deployed ELF bytes" };
+  }
+  const requiredElf = input.artifacts.filter((item) => readTargetManifest(projectRoot)?.artifacts.some((artifact) =>
+    artifact.kind === "elf" && artifact.file === item.file && artifact.sha256 === item.sha256));
+  if (runtimeRecord && (!requiredElf.length || requiredElf.some((item) => !runtimeRecord.bindings.some((binding) =>
+      binding.file === item.file && binding.sha256 === item.sha256 && binding.deployedPath === item.deployedPath)))) {
+    return { ok: false, error: "R-id must include every declared ELF artifact at the exact deployed path" };
+  }
+  const identityBefore = runtimeRecord ? inspectRuntimeIdentity(projectRoot, runtimeRecord.claim) : undefined;
+  if (runtimeRecord && (identityBefore?.status !== "supported" ||
+      identityBefore.processStartTicks !== runtimeRecord.processStartTicks ||
+      identityBefore.socketInode !== runtimeRecord.socketInode)) {
+    return { ok: false, error: "R-id no longer belongs to the same listener process" };
+  }
   const callbackHost = input.callbackHost ?? "127.0.0.1";
   const id = `GP-${randomBytes(8).toString("hex")}`;
   const nonce = randomBytes(20).toString("hex");
@@ -465,6 +497,10 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
   } catch (error) { spawnError = String(error); }
   for (const socket of sockets) socket.destroy();
   await close(proxy); await close(callback);
+  const identityAfter = runtimeRecord ? inspectRuntimeIdentity(projectRoot, runtimeRecord.claim) : undefined;
+  const runtimeIdentityVerified = Boolean(runtimeRecord && identityBefore?.status === "supported" &&
+    identityAfter?.status === "supported" && identityAfter.processStartTicks === identityBefore.processStartTicks &&
+    identityAfter.socketInode === identityBefore.socketInode && runtimeIdentityBytesCurrent(projectRoot, runtimeRecord));
   const currentArtifacts = input.artifacts.every((item) => artifactHashMatches(projectRoot, item.file, item.sha256));
   const currentInputs = inputHashes.every((item) => triggerInputHashes(projectRoot, [item.file])[0]?.sha256 === item.sha256);
   const viaResponse = Boolean(responseBody && (!callbackBody || responseAt <= callbackAt));
@@ -478,11 +514,17 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
     programSha256 && currentArtifacts && currentInputs);
   const finding = loadSec(projectRoot).snapshot.findings.find((item) => item.id === input.findingId)!;
   const proof: WitnessedGoalProof = {
-    version: 2, id, at: nowIso(), goalId: input.goalId, findingId: input.findingId,
+    version: 3, id, at: nowIso(), goalId: input.goalId, findingId: input.findingId,
     kind: viaResponse ? "runtime-response" : "runtime-callback",
     impact: finding.impact ?? "unknown", authMode: input.authMode,
     challengeKind: input.challengeKind,
     artifacts: input.artifacts, authEvidenceIds: input.authEvidenceIds, hops: input.hops,
+    ...(runtimeRecord ? { runtimeIdentity: { id: runtimeRecord.id, pid: runtimeRecord.claim.pid,
+      processStartTicks: runtimeRecord.processStartTicks!, socketInode: runtimeRecord.socketInode!,
+      verifiedAtWitness: runtimeIdentityVerified,
+      reason: runtimeIdentityVerified ? "same listener PID/socket and mapped ELF bytes before and after the witnessed request"
+        : identityAfter?.reason ?? "listener or mapped ELF changed before the effect was witnessed",
+      bindings: runtimeRecord.bindings } } : {}),
     target: { host: input.targetHost, port: input.targetPort, connectedIp, resolvedIps },
     trigger: { program: input.program, args: input.args.map((arg) => redactSecrets(arg).text), inputHashes,
       ...(programSha256 ? { programSha256 } : {}), exitCode,

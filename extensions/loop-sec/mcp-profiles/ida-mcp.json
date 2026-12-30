@@ -12,5 +12,7 @@
   "pathArg": "path",
   "instanceArg": "instance_id",
   "setCurrentArg": "set_current",
-  "skills": ["binary-exploitation-methodology"]
+  "skills": ["binary-exploitation-methodology"],
+  "implementationPackage": "ida-mcp",
+  "implementationFiles": ["package.json", "extension/omp.ts", "extension/core.ts", "ida_mcp/mcp.py", "uv.lock"]
 }

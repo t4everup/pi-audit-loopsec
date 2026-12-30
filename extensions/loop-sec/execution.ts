@@ -5,9 +5,10 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-import { secStateDir, resolveRunDir, loadSec, nowIso } from "./store.js";
+import { secBaseDir, secStateDir, resolveRunDir, loadSecIn, nowIso } from "./store.js";
 import { loadSettings } from "./settings.js";
 import { redactSecrets } from "./redaction.js";
+import { reserveExecutionId } from "./executionIds.js";
 
 export type ExecutionPurpose = "inspect" | "build" | "decompile" | "test" | "verify";
 export interface ExecutionInput {
@@ -27,6 +28,8 @@ export interface ExecutionRecord {
   toolName?: string;
   toolProfileId?: string;
   toolProfileSha256?: string;
+  toolImplementationVersion?: string;
+  toolImplementationSha256?: string;
   toolInput?: string;
   toolInputSha256?: string;
   sessionId?: string;
@@ -83,6 +86,12 @@ export function readExecutions(projectRoot: string, runDir?: string): ExecutionR
       } catch { return []; }
     });
   } catch { return []; }
+}
+
+/** Old collided ids remain visible for diagnosis but can never serve as unambiguous formal evidence. */
+export function uniqueExecution(projectRoot: string, id: string, runDir?: string): ExecutionRecord | undefined {
+  const matches = readExecutions(projectRoot, runDir).filter((item) => item.id === id);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function repeatedFailedExecution(projectRoot: string): string | undefined {
@@ -174,12 +183,15 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
     return { ok: false, error: "args must be at most 128 safe strings" };
   }
   if (!["inspect", "build", "decompile", "test", "verify"].includes(input.purpose)) return { ok: false, error: "invalid execution purpose" };
-  const settings = loadSettings(projectRoot).settings;
-  const existing = readExecutions(projectRoot);
-  const seq = existing.reduce((max, item) => Math.max(max, Number(item.id.slice(2)) || 0), 0) + 1;
-  const id = `E-${String(seq).padStart(4, "0")}`;
+  const logFile = executionLogPath(projectRoot);
+  const runRoot = path.dirname(logFile);
+  const runDir = path.relative(secBaseDir(projectRoot), runRoot) || ".";
+  const settings = loadSettings(projectRoot, runDir).settings;
+  let id: string;
+  try { id = reserveExecutionId(runRoot); }
+  catch (error) { return { ok: false, error: `E-id could not be reserved: ${String(error)}` }; }
   const workspace = input.workspace ?? (["build", "decompile", "test"].includes(input.purpose) ? "artifact" : "project");
-  const cwd = workspace === "artifact" ? path.join(secStateDir(projectRoot), "artifacts", id) : path.resolve(projectRoot);
+  const cwd = workspace === "artifact" ? path.join(runRoot, "artifacts", id) : path.resolve(projectRoot);
   try { fs.mkdirSync(cwd, { recursive: true }); }
   catch (error) { return { ok: false, error: `could not create execution workspace: ${String(error)}` }; }
   const env = { ...process.env };
@@ -193,7 +205,7 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
   const resolvedProgram = resolveProgram(program, cwd);
   const programSha256 = resolvedProgram ? hashFile(resolvedProgram) : undefined;
   const at = nowIso();
-  const outputDir = path.join(secStateDir(projectRoot), "artifacts", id);
+  const outputDir = path.join(runRoot, "artifacts", id);
   const outputFile = path.join(outputDir, "tool-output.txt");
   try { fs.mkdirSync(outputDir, { recursive: true }); fs.writeFileSync(outputFile, "", "utf8"); }
   catch (error) { return { ok: false, error: `could not create execution output file: ${String(error)}` }; }
@@ -257,7 +269,7 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
     ? `${head.slice(0, tailLimit)}\n… [omitted from model summary; redacted output: ${outputFile}${retentionTruncated ? "; file capped" : ""}]\n${tail}`
     : head;
   const artifacts = workspace === "artifact" ? artifactFiles(cwd) : { files: [], truncated: false };
-  const activeRound = loadSec(projectRoot).snapshot.loop?.round;
+  const activeRound = loadSecIn(projectRoot, runDir)?.snapshot.loop?.round;
   const executionError = spawnError && !(exitCode === 0 && (output.trim() || artifacts.files.length > 0))
     ? spawnError : writeError;
   const record: ExecutionRecord = {
@@ -273,8 +285,8 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
     ...(executionError ? { error: executionError } : {}),
   };
   try {
-    fs.mkdirSync(path.dirname(executionLogPath(projectRoot)), { recursive: true });
-    fs.appendFileSync(executionLogPath(projectRoot), JSON.stringify(record) + "\n", "utf8");
+    fs.mkdirSync(runRoot, { recursive: true });
+    fs.appendFileSync(logFile, JSON.stringify(record) + "\n", "utf8");
   } catch (error) {
     return { ok: false, error: `${id} ran but could not be recorded: ${String(error)}` };
   }
@@ -290,14 +302,17 @@ export function recordExternalBashResult(projectRoot: string, input: { toolCallI
   if (duplicate) return { ok: true, value: duplicate };
   if (!input.command?.trim() || !input.toolCallId) return { ok: false, error: "bash call has no command or toolCallId" };
   const settings = loadSettings(projectRoot).settings;
-  const seq = existing.reduce((max, item) => Math.max(max, Number(item.id.slice(2)) || 0), 0) + 1;
+  const logFile = executionLogPath(projectRoot);
+  let id: string;
+  try { id = reserveExecutionId(path.dirname(logFile)); }
+  catch (error) { return { ok: false, error: `bash call completed but E-id could not be reserved: ${String(error)}` }; }
   const program = resolveProgram("bash", projectRoot);
   const programSha256 = program ? hashFile(program) : undefined;
   const clipped = input.output.length > settings.maxOutputChars
     ? `${input.output.slice(0, settings.maxOutputChars)}\n… [clipped]` : input.output;
   const redacted = redactSecrets(clipped);
   const record: ExecutionRecord = {
-    id: `E-${String(seq).padStart(4, "0")}`, at: nowIso(), source: "pi-bash", toolCallId: input.toolCallId,
+    id, at: nowIso(), source: "pi-bash", toolCallId: input.toolCallId,
     ...(input.round !== undefined ? { round: input.round } : {}),
     purpose: "inspect", program: "bash", args: ["-lc", input.command], cwd: path.resolve(projectRoot),
     ...(program ? { resolvedProgram: program } : {}),
@@ -312,8 +327,8 @@ export function recordExternalBashResult(projectRoot: string, input: { toolCallI
     timedOut: false, ...(input.isError && input.exitCode == null ? { error: "Pi bash returned an error without a recorded exit code" } : {}),
   };
   try {
-    fs.mkdirSync(path.dirname(executionLogPath(projectRoot)), { recursive: true });
-    fs.appendFileSync(executionLogPath(projectRoot), JSON.stringify(record) + "\n", "utf8");
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.appendFileSync(logFile, JSON.stringify(record) + "\n", "utf8");
     return { ok: true, value: record };
   } catch (error) { return { ok: false, error: `bash call completed but E-id could not be recorded: ${String(error)}` }; }
 }

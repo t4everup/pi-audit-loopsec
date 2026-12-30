@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { executionLogPath, readExecutions, type ExecutionRecord } from "./execution.js";
+import { reserveExecutionId } from "./executionIds.js";
 import { MCP_PROFILE_DIR, loadMcpCatalog, profileForMcpTool, type McpProfile } from "./mcpCatalog.js";
 import { redactSecrets } from "./redaction.js";
 import { loadSettings } from "./settings.js";
@@ -57,6 +59,30 @@ function responseInstance(input: NativeToolResultInput): string | undefined {
     const parsed = object(JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g, "")));
     return typeof parsed.instance_id === "string" && parsed.instance_id.trim() ? parsed.instance_id : undefined;
   } catch { return undefined; }
+}
+
+function implementationIdentity(profile: McpProfile): { version: string; sha256: string } | undefined {
+  if (!profile.implementationPackage || !profile.implementationFiles?.length) return undefined;
+  const thisPackage = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const roots = [path.join(path.dirname(thisPackage), profile.implementationPackage)];
+  if (process.env.GOALSEC_HOST === "omp") roots.push(
+    path.join(os.homedir(), ".omp", "plugins", "node_modules", profile.implementationPackage));
+  for (const candidate of roots) {
+    try {
+      const root = fs.realpathSync(candidate);
+      const details = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version?: unknown };
+      if (typeof details.version !== "string" || !details.version) continue;
+      const digest = createHash("sha256");
+      for (const name of profile.implementationFiles) {
+        const file = fs.realpathSync(path.join(root, name));
+        const stat = fs.statSync(file);
+        if (!inside(root, file) || !stat.isFile() || stat.size > 10_000_000) throw new Error("invalid implementation file");
+        digest.update(name).update("\0").update(fs.readFileSync(file)).update("\0");
+      }
+      return { version: details.version, sha256: digest.digest("hex") };
+    } catch { /* Try another installed package root. */ }
+  }
+  return undefined;
 }
 
 /** A query belongs to the last current open in the same OMP session, or an explicitly named instance. */
@@ -140,7 +166,9 @@ export function recordMcpToolResult(projectRoot: string, runDir: string, input: 
   const duplicate = existing.find((item) => item.source === "mcp-tool" && item.toolCallId === input.toolCallId);
   if (duplicate) return { ok: true, value: duplicate };
   if (!input.toolCallId) return { ok: false, error: "MCP result has no toolCallId" };
-  const id = `E-${String(existing.reduce((max, item) => Math.max(max, Number(item.id.slice(2)) || 0), 0) + 1).padStart(4, "0")}`;
+  let id: string;
+  try { id = reserveExecutionId(path.dirname(executionLogPath(projectRoot, runDir))); }
+  catch (error) { return { ok: false, error: `MCP result E-id could not be reserved: ${String(error)}` }; }
   const params = object(input.input);
   const requestedInstance = typeof params[profile.instanceArg] === "string" && params[profile.instanceArg]
     ? params[profile.instanceArg] as string : undefined;
@@ -158,12 +186,15 @@ export function recordMcpToolResult(projectRoot: string, runDir: string, input: 
   let profileSha256: string | undefined;
   try { profileSha256 = sha256(fs.readFileSync(path.join(MCP_PROFILE_DIR, `${profile.id}.json`))); }
   catch { /* The tool call is retained but cannot be formal evidence without profile provenance. */ }
+  const implementation = implementationIdentity(profile);
   let rawInput = "";
   try { rawInput = JSON.stringify(input.input) ?? ""; } catch { /* Keep the call result without serializing cyclic input. */ }
   const cleanedInput = redactSecrets(rawInput.slice(0, 20_000));
   const record: ExecutionRecord = {
     id, at: nowIso(), source: "mcp-tool", toolCallId: input.toolCallId, toolName: input.toolName,
     toolProfileId: profile.id, ...(profileSha256 ? { toolProfileSha256: profileSha256 } : {}),
+    ...(implementation ? { toolImplementationVersion: implementation.version,
+      toolImplementationSha256: implementation.sha256 } : {}),
     ...(rawInput ? { toolInput: cleanedInput.text, toolInputSha256: sha256(rawInput) } : {}),
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     ...(input.round !== undefined ? { round: input.round } : {}),

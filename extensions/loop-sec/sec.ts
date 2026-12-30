@@ -63,10 +63,11 @@ import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import { redactSecrets } from "./redaction.js";
 export { redactSecrets } from "./redaction.js";
-import { readExecutions, repeatedFailedExecution, type ExecutionRecord } from "./execution.js";
+import { readExecutions, repeatedFailedExecution, uniqueExecution, type ExecutionRecord } from "./execution.js";
 import { loadMcpCatalog } from "./mcpCatalog.js";
 import { readMcpEvidenceOutput } from "./mcpEvidence.js";
 import { linkMatchesAnchors, linkVerificationCurrent, linksForSnapshot } from "./artifactLinks.js";
+import { runtimeIdentitiesForSnapshot, runtimeIdentityBytesCurrent } from "./runtimeIdentity.js";
 import { artifactHashMatches, readTargetManifest, targetManifestFresh } from "./targetManifest.js";
 import { loadToolCatalog } from "./toolCatalog.js";
 import { mergeSourceScans } from "./sourceScan.js";
@@ -1769,7 +1770,7 @@ function analyzerShowsAddress(projectRoot: string, run: ExecutionRecord, address
     run.source === "mcp-tool" && new RegExp(`(?:["'](?:address|ea|offset)["']\\s*:\\s*["']?0x0*${digits})(?=["',}\\s])`, "im").test(output);
 }
 
-function goalProofEvidenceCovers(projectRoot: string, snapshot: TreeSnapshot, id: string,
+export function goalProofEvidenceCovers(projectRoot: string, snapshot: TreeSnapshot, id: string,
   anchor: GoalProofAnchor): boolean {
   if (anchor.kind === "runtime") return id === anchor.executionId && Boolean(executionEvidence(projectRoot, id));
   if (/^B-\d+$/.test(id)) {
@@ -1779,6 +1780,10 @@ function goalProofEvidenceCovers(projectRoot: string, snapshot: TreeSnapshot, id
   }
   if (/^E-\d+$/.test(id)) {
     const execution = executionEvidence(projectRoot, id)?.record;
+    // ida_execute_python accepts arbitrary agent-authored Python. Its output is
+    // useful, artifact-bound analysis, but a printed address is not an independent
+    // machine check of the path endpoint.
+    if (execution?.source === "mcp-tool") return false;
     return Boolean(execution && execution.inputHashes.some((item) =>
       item.file === anchor.file && item.sha256 === anchor.sha256) &&
       (anchor.kind === "source" ? execution.output.includes(`${anchor.file}:${anchor.line}`)
@@ -1794,6 +1799,33 @@ function goalProofEvidenceCovers(projectRoot: string, snapshot: TreeSnapshot, id
     observation.text.toLowerCase().includes(anchor.address.toLowerCase());
 }
 
+/** Exact live ELF identity is required for a cross-file ELF hop or verified deployment goal. */
+export function runtimeIdentityGapForProof(projectRoot: string, snapshot: TreeSnapshot,
+  goal: SecGoal, proof: WitnessedGoalProof): string | undefined {
+  const manifest = readTargetManifest(projectRoot);
+  const elfArtifacts = proof.artifacts.filter((item) => manifest?.artifacts.some((artifact) =>
+    artifact.kind === "elf" && artifact.file === item.file && artifact.sha256 === item.sha256));
+  const crossesElf = proof.hops.some((hop) => {
+    if (hop.from.kind === "runtime" || hop.to.kind === "runtime" || hop.from.file === hop.to.file) return false;
+    const fromFile = hop.from.file;
+    const toFile = hop.to.file;
+    return elfArtifacts.some((item) => item.file === fromFile || item.file === toFile);
+  });
+  if (!crossesElf && !(elfArtifacts.length > 0 && goal.publicReach &&
+      goalExposureMode(goal, snapshot) === "verified")) return undefined;
+  const identity = proof.runtimeIdentity;
+  const receipt = identity ? runtimeIdentitiesForSnapshot(projectRoot, snapshot).find((item) => item.id === identity.id) : undefined;
+  if (proof.version < 3 || !identity?.verifiedAtWitness || !receipt || !runtimeIdentityBytesCurrent(projectRoot, receipt) ||
+      receipt.claim.host !== proof.target.connectedIp || receipt.claim.port !== proof.target.port ||
+      identity.pid !== receipt.claim.pid || identity.processStartTicks !== receipt.processStartTicks ||
+      identity.socketInode !== receipt.socketInode || elfArtifacts.some((item) => !identity.bindings.some((binding) =>
+        binding.file === item.file && binding.sha256 === item.sha256 &&
+        proof.artifacts.some((artifact) => artifact.file === item.file && artifact.deployedPath === binding.deployedPath)))) {
+    return "跨 ELF 或真实部署目标缺少与本次目标连接同一进程的 R-id 运行时产物身份";
+  }
+  return undefined;
+}
+
 /** One evidence route for source, binary and runtime work; no model-supplied verdict is trusted. */
 function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
   projectRoot: string): string[] | undefined {
@@ -1803,6 +1835,7 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
   const proof = attempts.filter((item) => witnessedGoalProofCurrent(projectRoot, item)).at(-1) ?? attempts.at(-1);
   if (!proof) return undefined;
   const gaps: string[] = [];
+  if (proof.version === 1) gaps.push(`历史 GP v1 ${proof.id} 保留为运行效果记录；需按当前逐跳标准重新核验后才能判目标达成`);
   if (f.impact !== goal.impact || proof.impact !== f.impact) gaps.push("效果类型与目标或记录时的发现不一致");
   const declaredTcpPort = /\b(\d{1,5})\s*\/\s*tcp\b/i.exec(goal.text)?.[1];
   if (declaredTcpPort && Number(declaredTcpPort) !== proof.target.port) {
@@ -1889,6 +1922,8 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
       }
     }
   }
+  const identityGap = runtimeIdentityGapForProof(projectRoot, snapshot, goal, proof);
+  if (identityGap) gaps.push(identityGap);
   const via = goalRequiredVia(goal, snapshot);
   if (via.length > 0) {
     let previous = -1;
@@ -1905,7 +1940,7 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
   if (goal.publicReach && goalExposureMode(goal, snapshot) === "verified") {
     for (const axis of ["deployment", "baseline"] as const) {
       const coverage = snapshot.loop?.research?.coverage?.find((item) => item.axis === axis);
-      if (coverage?.status !== "assessed" || checkedCoverage(snapshot, [coverage]).length > 0 ||
+      if (coverage?.status !== "assessed" || checkedCoverage(snapshot, [coverage], projectRoot).length > 0 ||
           coverage.evidenceIds.some((id) => !locatedEvidenceExists(snapshot, projectRoot, id))) {
         gaps.push(`${axis} 缺少当前可定位的部署证据`);
       }
@@ -2095,10 +2130,10 @@ const COVERAGE_AXES: readonly GoalCoverageAxis[] = ["entry", "auth", "flow", "si
 
 function executionEvidence(projectRoot: string, id: string): { record: ExecutionRecord; artifacts: { file: string; sha256: string }[] } | undefined {
   if (!/^E-\d+$/.test(id)) return undefined;
-  const record = readExecutions(projectRoot).find((item) => item.id === id);
+  const record = uniqueExecution(projectRoot, id);
   if (!record || record.exitCode !== 0 || record.timedOut || record.outputTruncated ||
       !(record.source === "mcp-tool"
-        ? record.toolName && record.toolCallId && record.toolProfileSha256 &&
+        ? record.toolName && record.toolCallId && record.toolProfileSha256 && record.toolImplementationSha256 &&
           readMcpEvidenceOutput(projectRoot, record)?.trim()
         : record.programSha256 && (record.output.trim() || record.artifacts.length > 0))) return undefined;
   const manifest = readTargetManifest(projectRoot);
@@ -2117,6 +2152,23 @@ function binaryResult(projectRoot: string, id: string): BinaryPathVerification |
 function binaryEvidence(projectRoot: string, id: string): BinaryPathVerification | undefined {
   const record = binaryResult(projectRoot, id);
   return record?.status === "supported" ? record : undefined;
+}
+
+export type EvidenceGrade = "passive" | "artifact-bound" | "independent-link" | "runtime-identity" | "runtime-effect" | "legacy";
+/** A grade describes what a record establishes; it is not the finding's severity. */
+export function evidenceGrade(snapshot: TreeSnapshot, projectRoot: string, id: string): EvidenceGrade {
+  if (/^E-\d+$/.test(id)) return executionEvidence(projectRoot, id) ? "artifact-bound" : "passive";
+  if (/^B-\d+$/.test(id)) return binaryEvidence(projectRoot, id) ? "independent-link" : "passive";
+  if (/^L-\d+$/.test(id)) return linksForSnapshot(projectRoot, snapshot)
+    .some((link) => link.id === id && linkVerificationCurrent(projectRoot, link)) ? "independent-link" : "passive";
+  if (/^R-\d+$/.test(id)) return runtimeIdentitiesForSnapshot(projectRoot, snapshot)
+    .some((item) => item.id === id && runtimeIdentityBytesCurrent(projectRoot, item)) ? "runtime-identity" : "passive";
+  if (/^GP-[a-f0-9]{16}$/.test(id)) {
+    const proof = goalProofsForSnapshot(projectRoot, snapshot).find((item) => item.id === id);
+    return proof?.version === 1 ? "legacy" : proof && witnessedGoalProofCurrent(projectRoot, proof)
+      ? "runtime-effect" : "passive";
+  }
+  return "passive";
 }
 
 type SourceStamp = { file: string; fingerprint: string };
@@ -2155,6 +2207,11 @@ function observationProvenance(projectRoot: string, observation: SecObservation)
 }
 
 function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id: string): { file: string; sha256: string }[] {
+  if (/^R-\d+$/.test(id)) {
+    const item = runtimeIdentitiesForSnapshot(projectRoot, snapshot).find((receipt) => receipt.id === id);
+    return item && runtimeIdentityBytesCurrent(projectRoot, item)
+      ? item.claim.artifacts.map((artifact) => ({ file: artifact.file, sha256: artifact.sha256 })) : [];
+  }
   if (/^L-\d+$/.test(id)) {
     const link = linksForSnapshot(projectRoot, snapshot).find((item) => item.id === id);
     return link && linkVerificationCurrent(projectRoot, link)
@@ -2185,6 +2242,8 @@ function recordedEvidence(snapshot: TreeSnapshot, id: string, projectRoot?: stri
   if (/^B-\d+$/.test(id)) return Boolean(projectRoot && binaryResult(projectRoot, id));
   if (/^L-\d+$/.test(id)) return Boolean(projectRoot && linksForSnapshot(projectRoot, snapshot)
     .some((link) => link.id === id && linkVerificationCurrent(projectRoot, link)));
+  if (/^R-\d+$/.test(id)) return Boolean(projectRoot && runtimeIdentitiesForSnapshot(projectRoot, snapshot)
+    .some((item) => item.id === id && runtimeIdentityBytesCurrent(projectRoot, item)));
   if (/^E-\d+$/.test(id)) return Boolean(projectRoot && executionEvidence(projectRoot, id));
   if (snapshot.observations.some((o) => o.id === id && (o.location || (o.files?.length ?? 0) > 0))) return true;
   if (snapshot.findings.some((f) => f.id === id && (f.location || f.artifactLocation || f.evidence || (f.path?.length ?? 0) > 0))) return true;
@@ -2206,6 +2265,7 @@ function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[], proj
           (/^B-/.test(id) && (item.axis !== "flow" && item.axis !== "sink" ||
             !projectRoot || !binaryEvidence(projectRoot, id))) ||
           (/^L-/.test(id) && item.axis !== "flow") ||
+          (/^R-/.test(id) && item.axis !== "deployment" && item.axis !== "baseline") ||
           ((item.axis === "deployment" || item.axis === "baseline") && /^E-/.test(id)) ||
           !recordedEvidence(snapshot, id, projectRoot)))) {
       errors.push(`${item.axis} needs matching located evidence (B-id only proves binary flow/sink, not entry, auth or deployment)`);
@@ -2883,6 +2943,8 @@ function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: 
   if (/^B-\d+$/.test(id)) return Boolean(binaryResult(projectRoot, id));
   if (/^L-\d+$/.test(id)) return Boolean(linksForSnapshot(projectRoot, snapshot)
     .some((link) => link.id === id && linkVerificationCurrent(projectRoot, link)));
+  if (/^R-\d+$/.test(id)) return Boolean(runtimeIdentitiesForSnapshot(projectRoot, snapshot)
+    .some((item) => item.id === id && runtimeIdentityBytesCurrent(projectRoot, item)));
   if (/^E-\d+$/.test(id)) return Boolean(executionEvidence(projectRoot, id));
   const observation = snapshot.observations.find((item) => item.id === id);
   if (observation) return observationProvenance(projectRoot, observation).valid;
@@ -2987,14 +3049,15 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
   artifact: { file: string; sha256?: string }, catalog = loadToolCatalog(), targetKind?: string): boolean {
   if (run.source === "mcp-tool") {
     if (run.exitCode !== 0 || run.timedOut || run.outputTruncated || !run.toolName || !run.toolProfileId ||
-        !run.toolProfileSha256 || !run.boundFromEvidenceId || !run.sessionId || !run.toolInputSha256 ||
+        !run.toolProfileSha256 || !run.toolImplementationSha256 || !run.boundFromEvidenceId ||
+        !run.sessionId || !run.toolInputSha256 ||
         !artifact.sha256 || !artifactHashMatches(projectRoot, artifact.file, artifact.sha256) ||
         !run.inputHashes.some((item) => item.file === artifact.file && item.sha256 === artifact.sha256) ||
         !readMcpEvidenceOutput(projectRoot, run)?.trim()) return false;
     const profile = loadMcpCatalog().profiles.find((item) => item.id === run.toolProfileId);
     if (!profile || !profile.queryTools.includes(run.toolName) ||
         targetKind && !profile.artifactKinds.includes(targetKind)) return false;
-    const open = readExecutions(projectRoot).find((item) => item.id === run.boundFromEvidenceId);
+    const open = uniqueExecution(projectRoot, run.boundFromEvidenceId);
     return Boolean(open?.source === "mcp-tool" && open.toolName === profile.openTool &&
       open.toolProfileId === profile.id && open.sessionId === run.sessionId && open.exitCode === 0 &&
       open.inputHashes.some((item) => item.file === artifact.file && item.sha256 === artifact.sha256) &&
@@ -6695,7 +6758,7 @@ export function renderResearchBrief(
   }
 
   if (snapshot.roundRecords.length < 2) {
-    lines.push("先用 `sec_target` 识别源码、编译交付物、CLI 和当前 OMP MCP 分析器；按需调用原生工具或 `sec_exec` 留存 E-id。IDA MCP 打开当前原件后，同会话查询可得到带原件哈希的 E-id。跨文件/产物跳用 `sec_link_verify` 核对 L-id；x86-64 ELF 内部直连可用 `sec_binary_verify` 核对 B-id。E/L/B 均不能单独证明外部入口、认证或实际效果。");
+    lines.push("先用 `sec_target` 识别源码、编译交付物、CLI 和当前 OMP MCP 分析器；按需调用原生工具或 `sec_exec` 留存 E-id。IDA MCP 同会话查询可得到原件绑定 E-id，但任意 Python 输出不独立证明地址。跨文件/产物跳用 `sec_link_verify` 核对 L-id；x86-64 ELF 内部直连用 `sec_binary_verify` 核对 B-id；本地 Linux 活目标可用 `sec_runtime_identity_verify` 将监听 PID 与映射 ELF 绑定为 R-id。E/L/B/R 均不能单独证明完整漏洞效果。");
     lines.push("");
   }
   if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") {
@@ -6752,7 +6815,7 @@ export function renderResearchBrief(
   lines.push("");
 
   if (compact) {
-    lines.push("工具：读源码；sec_target 识别目标及 CLI/MCP 分析器；sec_skill 按需加载方法；sec_exec 和已配置 MCP 查询留存 E-id；sec_link_verify 核对跨文件/产物 L-id；sec_binary_verify 核对 ELF 直连 B-id；sec_observe、sec_finding、sec_research 留存事实、发现和下一步。记录按需用 sec_recall、sec_show 取回。");
+    lines.push("工具：读源码；sec_target 识别目标及 CLI/MCP 分析器；sec_skill 按需加载方法；sec_exec 和已配置 MCP 查询留存 E-id；sec_link_verify 核对 L-id；sec_binary_verify 核对 ELF 内部 B-id；本地活 ELF 可用 sec_runtime_identity_verify 核对 R-id；sec_observe、sec_finding、sec_research 留存事实、发现和下一步。记录按需用 sec_recall、sec_show 取回。");
     lines.push("研究状态以 sec_research 持久保存；Pi todo 可用但不是每轮必需，不必把同一计划反复写两处。");
     if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("独立缺口可先用 sec_delegate_suggest 取可选任务卡，再用 sec_delegate 按需委派；用 sec_tasks 查看提议并在主会话核对正式证据后采纳。委派本身不算漏洞进展。");
   } else {
@@ -6765,6 +6828,7 @@ export function renderResearchBrief(
     lines.push("| `sec_target` / `sec_exec` | 识别源码与交付物；在没有 finding 时也可运行工具并保留 E-id、输出与产物。 | ");
     lines.push("| `sec_binary_verify` | 对 x86-64 ELF 直接调用和 rdi 参数逐跳机器核验；间接跳/守卫未知不算证明。 | ");
     lines.push("| `sec_link_verify` | 对当前原件的特定源码配置/字节码/ELF 跨文件连接独立核对；L-id 只证明静态连接。 | ");
+    lines.push("| `sec_runtime_identity_verify` | Linux 本地进程、IPv4 监听 socket 与实际映射 ELF 的同一进程身份；R-id 不替代认证或效果证明。 | ");
     lines.push("| `sec_skill` | 按当前语言和问题推荐已安装的 skill，只读取当下需要的一份并记录版本。 | ");
     lines.push("| `sec_source_scan` | 根目录扫描超预算时分目录继续，保留文件指纹；旧分片源码改变后需重扫。 | ");
     lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置或原始二进制地址及逐跳证据后再记录 finding。 | ");
@@ -7611,14 +7675,27 @@ export function renderSecReport(
             dynamicMet ? "动态见证仅证明本次目标端点可达，不代表公网暴露" : "静态假设；结论仅针对源码中的路由与认证路径，不代表线上可利用"}`
           : `  Public exposure: ${goalExposureMode(g, snapshot) === "verified" ? "live deployment and version evidence required" :
             dynamicMet ? "the witness proves this endpoint was reachable, not public exposure" : "source-audit premise; route and authentication path only, not a claim about a live deployment"}`);
+        if (!st.met) {
+          const legacy = runtimeProofs.filter((proof) => proof.goalId === g.id && proof.version === 1).at(-1);
+          if (legacy) lines.push(lang === "zh"
+            ? `  历史动态记录 ${legacy.id} 使用 GP v1 验收标准；记录保留，当前目标需重新核验逐跳路径。`
+            : `  Historical witness ${legacy.id} uses GP v1 criteria; the record is retained and the current goal needs path re-verification.`);
+        }
         if (st.met) {
           lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
-          const witness = runtimeProofs.filter((proof) => proof.goalId === g.id &&
+          const witness = runtimeProofs.filter((proof) => proof.version >= 2 && proof.goalId === g.id &&
             st.matched.includes(proof.findingId) && projectRoot && witnessedGoalProofCurrent(projectRoot, proof)).at(-1);
-          if (witness) lines.push(`  动态见证 ${witness.id}：${witness.challengeKind}；` +
-            `${witness.target.host}:${witness.target.port}；原件 ${witness.artifacts.length} 个；` +
-            `认证证据 ${witness.authEvidenceIds.join(", ")}；路径 ${witness.hops.length} 跳。` +
-            `用 sec_show ${witness.id} 查看完整记录。`);
+          if (witness) {
+            lines.push(`  动态见证 ${witness.id}：${witness.challengeKind}；` +
+              `${witness.target.host}:${witness.target.port}；原件 ${witness.artifacts.length} 个；` +
+              `认证证据 ${witness.authEvidenceIds.join(", ")}；路径 ${witness.hops.length} 跳。` +
+              `用 sec_show ${witness.id} 查看完整记录。`);
+            if (witness.runtimeIdentity?.verifiedAtWitness) lines.push(
+              `  运行时 ELF 身份：${witness.runtimeIdentity.id}，PID ${witness.runtimeIdentity.pid}；监听 socket 与映射原件在见证前后匹配。`);
+            else if (witness.hops.some((hop) => hop.from.kind !== "runtime" && hop.to.kind !== "runtime" &&
+                hop.from.file !== hop.to.file)) lines.push(
+              "  跨产物的运行时加载身份未独立核验；静态 L-id 与目标侧效果不等于已证明具体模块被加载。");
+          }
         } else if (g.state === "abandoned") {
           lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? t.goalNoReason));
         } else if (g.state === "inconclusive") {

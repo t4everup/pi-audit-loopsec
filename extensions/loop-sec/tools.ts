@@ -21,10 +21,10 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, evidenceGrade, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
-import { readExecutions, runExecution } from "./execution.js";
+import { readExecutions, runExecution, uniqueExecution } from "./execution.js";
 import { discoverTarget, readTargetManifest, saveTargetManifest } from "./targetManifest.js";
 import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from "./skillRouter.js";
 import { recordSourceScan } from "./sourceScan.js";
@@ -32,6 +32,7 @@ import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
 import { linkVerificationCurrent, readLinkVerifications, recordLinkVerification, type ArtifactLinkClaim } from "./artifactLinks.js";
+import { inspectRuntimeIdentity, readRuntimeIdentities, recordRuntimeIdentity } from "./runtimeIdentity.js";
 import { readGoalProofs, runWitnessedGoalProof } from "./goalProof.js";
 import { allowDestructiveProbesOf } from "./settings.js";
 import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, taskTargetFresh, AUDIT_ROLES } from "./board.js";
@@ -329,6 +330,37 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
     },
   }));
   pi.registerTool(defineTool({
+    name: "sec_runtime_identity_verify",
+    label: "Check the identity of ELF artifacts mapped by a local listener process",
+    description: "On Linux, confirm one PID owns the specified IPv4 listening socket and has mapped the declared original ELF bytes. Records an R-id with the process start time, socket inode and module paths. Remote targets and Python bytecode modules remain unknown without another runtime adapter.",
+    promptSnippet: "sec_runtime_identity_verify — bind a local ELF listener and mapped original libraries",
+    parameters: Type.Object({
+      id: Type.Optional(Type.String({ description: "Read a previous R-id." })),
+      pid: Type.Optional(Type.Number({ description: "Local listener process PID, not the audit client's PID." })),
+      host: Type.Optional(Type.String({ description: "Exact local IPv4 address on which that PID listens." })),
+      port: Type.Optional(Type.Number({ description: "Exact TCP listening port." })),
+      artifacts: Type.Optional(Type.Array(Type.Object({ file: Type.String(), sha256: Type.String(),
+        deployedPath: Type.String({ description: "Absolute path of the mapped executable or shared library." }) }))),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.id) {
+        const record = readRuntimeIdentities(root).find((item) => item.id === params.id);
+        return record ? text(JSON.stringify({ ...record, liveNow: inspectRuntimeIdentity(root, record.claim) }, null, 2),
+          { runtimeIdentityId: record.id }) : text(`${params.id} not found in this run`);
+      }
+      if (!params.pid || !params.host || !params.port || !params.artifacts) {
+        return toolError("pid, host, port and original ELF artifacts are required");
+      }
+      const checked = recordRuntimeIdentity(root, { pid: params.pid, host: params.host,
+        port: params.port, artifacts: params.artifacts });
+      return checked.ok ? text(`${checked.value.id} · ${checked.value.status} · ${checked.value.reason}\n` +
+        checked.value.bindings.map((binding) => `${binding.file} → ${binding.mappedPath}`).join("\n"),
+        { runtimeIdentityId: checked.value.id, status: checked.value.status }) : toolError(checked.error);
+    },
+  }));
+  pi.registerTool(defineTool({
     name: "sec_dynamic_verify",
     label: "Witness a target effect independently of the trigger program's own output",
     description: "Run an audit client with a fresh nonce and a local proxy to the chosen target. The plugin observes target response bytes or a target-IP callback, checking a fresh effect marker and original artifact hashes. Store a GP-id with typed path hops. PoC stdout alone is not proof. Investigation may use any other available tools.",
@@ -337,7 +369,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       "Prepare the client with any available tools. During this verifier run it must connect to GOALSEC_PROXY_HOST:GOALSEC_PROXY_PORT, not directly to the real target; the proxy forwards to targetHost:targetPort and records traffic.",
       "The verifier sets GOALSEC_NONCE, GOALSEC_CALLBACK_HOST and GOALSEC_CALLBACK_PORT. Shell adapters supply GOALSEC_PROOF_COMMAND; custom-command supplies GOALSEC_CHALLENGE_JSON with fresh operands and deployed paths. Have the target compute the result and hashes and return them either through its response on the proxied connection or a callback. A local print cannot satisfy the witness.",
       "First attach artifactLocation to the F-id from sec_target. Give current original artifact hashes and their absolute deployedPath on the target for shell challenges. The target command returns those hashes with the random calculation. Add typed hops covering the finding address with located B/E/O evidence; authEvidenceIds must include an O-id tied to original-artifact E/B analysis of the authentication boundary.",
-      "Use one exact 0x address per binary anchor; a range belongs in relation. New cross-artifact hops need a current L-id from sec_link_verify; source-to-source hops need sourceEdge with the exact carrier and kind so the source verifier can check the transition. B-ids verify supported direct calls; E-ids from analyzers, including bound MCP calls, locate endpoints but do not machine-prove an edge.",
+      "Use one exact 0x address per binary anchor; a range belongs in relation. Cross-artifact hops need a current L-id from sec_link_verify; ELF library links in a live local target also need an R-id from sec_runtime_identity_verify. Source-to-source hops need sourceEdge with the exact carrier and kind. Arbitrary MCP Python output is an analysis lead, not an independent path endpoint proof.",
     ],
     parameters: Type.Object({
       goalId: Type.String({ description: "Existing G-id whose impact this run tests." }),
@@ -360,6 +392,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       program: Type.String({ description: "Client executable; run with a reduced environment and no shell wrapper." }),
       args: Type.Array(Type.String({ description: "Client argv. The client reads GOALSEC_* environment variables." })),
       clientFiles: Type.Optional(Type.Array(Type.String({ description: "Additional project-local client script/dependency files to fingerprint." }))),
+      runtimeIdentityId: Type.Optional(Type.String({ description: "R-id that binds a local Linux listener PID to every declared mapped ELF at the actual target endpoint." })),
       expectedOutput: Type.Optional(Type.String({ description: "Predeclared target-side effect marker for callback/SSRF mode." })),
       timeoutMs: Type.Optional(Type.Number()), callbackWaitMs: Type.Optional(Type.Number()),
     }),
@@ -406,7 +439,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         if (unknown.length > 0) return text(`Unknown evidence IDs: ${unknown.join(", ")}`);
         if (params.status === "excluded") {
           const groupFiles = new Set(manifest.artifacts.filter((item) => item.role === params.role).map((item) => item.file));
-          const linked = (params.evidenceIds ?? []).some((id) => readExecutions(root).find((run) => run.id === id)?.inputHashes.some((file) => groupFiles.has(file.file)) ||
+          const linked = (params.evidenceIds ?? []).some((id) => uniqueExecution(root, id)?.inputHashes.some((file) => groupFiles.has(file.file)) ||
             snapshot.observations.find((item) => item.id === id)?.files?.some((file) => groupFiles.has(file)));
           if (!linked) return text("Excluding a dependency group needs an E-id or located observation tied to a file in that group.");
         }
@@ -578,8 +611,9 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       noteSecToolCall();
       const root = projectRootOf(ctx);
       if (params.id) {
-        const found = readExecutions(root).find((record) => record.id === params.id);
-        return found ? text(JSON.stringify(found, null, 2), { executionId: found.id }) : text(`${params.id} not found in this run`);
+        const found = uniqueExecution(root, params.id);
+        return found ? text(JSON.stringify({ ...found, grade: evidenceGrade(loadSec(root).snapshot, root, found.id) }, null, 2),
+          { executionId: found.id }) : text(`${params.id} not found or ambiguous in this run`);
       }
       const result = await runExecution(root, { program: params.program ?? "", args: params.args ?? [],
         purpose: params.purpose ?? "inspect", ...(params.workspace ? { workspace: params.workspace } : {}),
@@ -1418,37 +1452,43 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         name: "sec_show",
         label: "Open one record in full",
         description:
-          "Return a full O/F/S/E/B/L/GP record, including current link status and retained MCP output location. Use it to inspect evidence and state behind a brief.",
+          "Return a full O/F/S/E/B/L/R/GP record, including link and runtime identity status. Use it to inspect evidence and state behind a brief.",
         promptSnippet: "sec_show — the full record, not the brief's summary",
         promptGuidelines: [
           "Use it when the brief says '…and N more' or when you need a finding's full reasoning/path/PoC rather than the one-line entry.",
           "Use it on an observation id from `sec_recall` when you need the detail the recall line clipped.",
         ],
         parameters: Type.Object({
-          id: Type.String({ description: "O/F/S/E/B/L-0001 or GP-<16hex>." }),
+          id: Type.String({ description: "O/F/S/E/B/L/R-0001 or GP-<16hex>." }),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
           const root = projectRootOf(ctx);
           if (/^GP-[a-f0-9]{16}$/.test(params.id)) {
             const proof = readGoalProofs(root).find((item) => item.id === params.id);
-            return proof ? text(JSON.stringify(proof, null, 2), { kind: "goal-proof" })
+            return proof ? text(JSON.stringify({ ...proof, grade: evidenceGrade(loadSec(root).snapshot, root, proof.id) }, null, 2), { kind: "goal-proof" })
               : text(`${params.id} not found in this run`, { found: false });
           }
           if (/^E-\d+$/.test(params.id)) {
-            const record = readExecutions(root).find((item) => item.id === params.id);
-            return record ? text(JSON.stringify(record, null, 2), { kind: "execution" })
-              : text(`${params.id} not found in this run`, { found: false });
+            const record = uniqueExecution(root, params.id);
+            return record ? text(JSON.stringify({ ...record, grade: evidenceGrade(loadSec(root).snapshot, root, record.id) }, null, 2), { kind: "execution" })
+              : text(`${params.id} not found or ambiguous in this run`, { found: false });
           }
           if (/^B-\d+$/.test(params.id)) {
             const record = readBinaryVerifications(root).find((item) => item.id === params.id);
-            return record ? text(JSON.stringify(record, null, 2), { kind: "binary-verification" })
+            return record ? text(JSON.stringify({ ...record, grade: evidenceGrade(loadSec(root).snapshot, root, record.id!) }, null, 2), { kind: "binary-verification" })
               : text(`${params.id} not found in this run`, { found: false });
           }
           if (/^L-\d+$/.test(params.id)) {
             const record = readLinkVerifications(root).find((item) => item.id === params.id);
-            return record ? text(JSON.stringify({ ...record, current: linkVerificationCurrent(root, record) }, null, 2),
+            return record ? text(JSON.stringify({ ...record, current: linkVerificationCurrent(root, record),
+              grade: evidenceGrade(loadSec(root).snapshot, root, record.id) }, null, 2),
               { kind: "artifact-link" }) : text(`${params.id} not found in this run`, { found: false });
+          }
+          if (/^R-\d+$/.test(params.id)) {
+            const record = readRuntimeIdentities(root).find((item) => item.id === params.id);
+            return record ? text(JSON.stringify({ ...record, liveNow: inspectRuntimeIdentity(root, record.claim) }, null, 2),
+              { kind: "runtime-identity" }) : text(`${params.id} not found in this run`, { found: false });
           }
           const snapshot = loadSec(root).snapshot;
           const shown = showRecord(snapshot, params.id ?? "");
@@ -1857,6 +1897,7 @@ export const SEC_TOOL_NAMES = [
   "sec_delegate", "sec_tasks",
   "sec_binary_verify",
   "sec_link_verify",
+  "sec_runtime_identity_verify",
   "sec_dynamic_verify",
   "sec_artifact_scope",
   "sec_scope",

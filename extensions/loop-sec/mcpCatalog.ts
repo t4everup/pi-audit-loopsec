@@ -20,6 +20,9 @@ export interface McpProfile {
   instanceArg: string;
   setCurrentArg?: string;
   skills: string[];
+  /** Optional installed package files used to identify the actual MCP implementation. */
+  implementationPackage?: string;
+  implementationFiles?: string[];
 }
 
 export interface McpCatalog { profiles: McpProfile[]; errors: string[] }
@@ -29,7 +32,8 @@ const NAME = /^[a-zA-Z][a-zA-Z0-9_]*$/;
 const TAG = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/;
 const KINDS = new Set(["jar", "war", "apk", "class", "dotnet", "pe", "elf", "pyc", "ida"]);
 const KEYS = new Set(["schemaVersion", "id", "label", "description", "toolNames", "artifactKinds",
-  "capabilities", "openTool", "queryTools", "closeTool", "pathArg", "instanceArg", "setCurrentArg", "skills"]);
+  "capabilities", "openTool", "queryTools", "closeTool", "pathArg", "instanceArg", "setCurrentArg", "skills",
+  "implementationPackage", "implementationFiles"]);
 
 function list(value: unknown, name: string, pattern: RegExp): string[] {
   if (!Array.isArray(value) || value.length > 32 || !value.every((item) => typeof item === "string" &&
@@ -59,6 +63,13 @@ export function parseMcpProfile(value: unknown, filename: string): McpProfile {
   if (!capabilities.length) throw new Error("capabilities must not be empty");
   const queryTools = list(raw.queryTools, "queryTools", NAME);
   const skills = list(raw.skills ?? [], "skills", ID);
+  if (raw.implementationPackage !== undefined &&
+      (typeof raw.implementationPackage !== "string" || !ID.test(raw.implementationPackage))) {
+    throw new Error("implementationPackage must be a safe package name");
+  }
+  const implementationFiles = raw.implementationFiles === undefined ? undefined
+    : list(raw.implementationFiles, "implementationFiles", /^[A-Za-z0-9_.+-]+(?:\/[A-Za-z0-9_.+-]+)*$/);
+  if (implementationFiles && !raw.implementationPackage) throw new Error("implementationFiles need implementationPackage");
   for (const field of ["openTool", "pathArg", "instanceArg"] as const) {
     if (typeof raw[field] !== "string" || !NAME.test(raw[field])) throw new Error(`${field} must be a tool or argument name`);
   }
@@ -76,7 +87,9 @@ export function parseMcpProfile(value: unknown, filename: string): McpProfile {
     toolNames, artifactKinds, capabilities, openTool: raw.openTool as string,
     queryTools, pathArg: raw.pathArg as string, instanceArg: raw.instanceArg as string,
     ...(raw.closeTool ? { closeTool: raw.closeTool as string } : {}),
-    ...(raw.setCurrentArg ? { setCurrentArg: raw.setCurrentArg as string } : {}), skills };
+    ...(raw.setCurrentArg ? { setCurrentArg: raw.setCurrentArg as string } : {}), skills,
+    ...(raw.implementationPackage ? { implementationPackage: raw.implementationPackage as string } : {}),
+    ...(implementationFiles ? { implementationFiles } : {}) };
 }
 
 /** Re-read when queried; adding another MCP profile does not require TypeScript changes. */
