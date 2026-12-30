@@ -3,7 +3,6 @@ name: source-flow
 description: Trace one goal-relevant source entry, permission check, and data-flow gap
 blocking: true
 structured: true
-tools: read, grep, find, ls, lsp, ast_grep
 output:
   properties:
     claim: { type: string }
@@ -18,6 +17,7 @@ output:
         optionalProperties:
           line: { type: uint32 }
           address: { type: string }
+          sha256: { type: string }
   optionalProperties:
     evidenceIds: { elements: { type: string } }
     missing: { elements: { type: string } }
@@ -25,4 +25,8 @@ output:
     artifactPaths: { elements: { type: string } }
 ---
 
-Answer only the assigned goalsec question. First establish whether listed source files are original target implementation rather than audit helpers. Trace the exact entry, authorization condition, input carrier and next consumer. Use available skills for the language and cite original file lines. A dangerous function alone is not a vulnerability. Return one bounded JSON proposition matching the output schema: claim must be at least eight characters and claimScope must use an enumerated value. Supported/refuted applies only to that proposition. Keep unproven hops in missing. Do not write the parent's sec_* records or alter the original target.
+Investigate the assigned security question using whichever available tools, MCP services and relevant language skills help. The supplied files are starting points. Follow necessary routes, callers, configuration, dependencies and consumers elsewhere in the audited project. If a supplied file is an audit helper, locate the original implementation before drawing a conclusion.
+
+Establish the externally reachable entry when relevant, the attacker-controlled carrier, authorization checks and their order, transformations, and the actual consumer or effect. Check conditions and alternate paths that could invalidate the flow. Use a local test when it helps; keep generated files in the assigned output directory and leave original target files unchanged. A dangerous function by itself does not establish a vulnerability.
+
+Finish with one structured `yield` object for the assigned proposition. Cite original project files with precise lines or addresses and include the SHA-256 you observed for newly discovered files when possible. Keep an unproved hop in `missing` and a useful follow-up in `nextQuestions`. `supported` or `refuted` applies only to the stated claim; the parent verifies and records formal evidence.

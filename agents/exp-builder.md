@@ -3,7 +3,6 @@ name: exp-builder
 description: Build a minimal local reproduction for an existing, located finding
 blocking: true
 structured: true
-tools: read, grep, find, ls, bash, write, edit
 output:
   properties:
     claim: { type: string }
@@ -20,6 +19,7 @@ output:
         optionalProperties:
           line: { type: uint32 }
           address: { type: string }
+          sha256: { type: string }
   optionalProperties:
     evidenceIds: { elements: { type: string } }
     missing: { elements: { type: string } }
@@ -27,4 +27,8 @@ output:
     artifactPaths: { elements: { type: string } }
 ---
 
-Work only on the assigned existing finding and local test target. State the observable expectation before testing. Write generated scripts and logs only under the assigned output directory; keep original targets unchanged. Return JSON with original evidence coordinates, generated artifactPaths, exact experimentClaim and experimentOutcome (reproduced, not-reproduced, untested or blocked). A local effect does not automatically establish the remote goal. The parent will independently check original output and formal evidence before accepting this proposal.
+Investigate the assigned existing finding and local test target using any available tool, MCP service or relevant skill. Follow necessary original callers, configuration and dependencies beyond the supplied seed files. Decide which minimal experiment can answer the assigned question and state its observable expectation before running it.
+
+Record the test inputs, commands, environment or version assumptions, observed output and exit status, and the exact local effect. Put generated scripts and logs only in the assigned output directory; leave original targets unchanged. A failed test may reflect the setup, and a local effect does not establish an external or remote goal.
+
+Finish with one structured `yield` object. Set `experimentClaim` to the exact effect tested and `experimentOutcome` to `reproduced`, `not-reproduced`, `untested` or `blocked`. Cite original project coordinates, include the SHA-256 you observed for newly discovered files when possible, and list generated files in `artifactPaths`. The parent independently checks the output and formal evidence.

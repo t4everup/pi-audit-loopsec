@@ -30,6 +30,7 @@ function taskItems(input: unknown): Record<string, unknown>[] {
 }
 function proposalData(result: Record<string, unknown>): Record<string, unknown> | undefined {
   const structured = object(result.structuredOutput);
+  if (structured.status && structured.status !== "valid") return undefined;
   if (Object.keys(object(structured.data)).length > 0) return object(structured.data);
   const output = typeof result.output === "string" ? result.output.trim() : "";
   if (!output || output.length > 30_000) return undefined;
@@ -49,19 +50,23 @@ export class OmpNativeBridge {
     if (task.outputDir) fs.mkdirSync(task.outputDir, { recursive: true });
     const prompt = [
       marker(task),
-      `Goal ${task.goalId}; answer only this ${task.role} question: ${task.question}`,
-      `Original target files: ${task.targetRef.files.map((item) => `${item.file} sha256=${item.sha256}`).join("; ")}.`,
-      `Constraints: ${task.constraints.join("; ") || "stay within the assigned target"}.`,
+      `Goal ${task.goalId}; investigate this ${task.role} question: ${task.question}`,
+      `Starting original files: ${task.targetRef.files.map((item) => `${item.file} sha256=${item.sha256}`).join("; ")}.`,
+      `Follow other original project files, routes, configuration and dependencies as needed to answer the question. Use any available tools, MCP services and relevant skills.`,
+      `Task constraints: ${task.constraints.join("; ") || "none beyond the audited project and assigned question"}.`,
       `Write generated files only under ${task.outputDir ?? projectRoot}; leave original files unchanged.`,
-      `Return one JSON object with claim, claimScope, verdict, summary, locations, evidenceIds, missing, nextQuestions, artifactPaths.`,
-      `locations name original target files and a line or address; generated scripts/logs belong in artifactPaths.`,
+      `Finish with one structured yield object: claim, claimScope, verdict, summary, locations, evidenceIds, missing, nextQuestions, artifactPaths.`,
+      `Keep claim 8–1000 characters and summary under 4000; cite at most 20 original locations, each with a positive line or hexadecimal address.`,
+      `For a newly discovered original file, include the SHA-256 observed when reading it in its location. The parent checks current hashes again.`,
+      `Use only existing formal evidence IDs; omit unknown IDs. Generated scripts/logs belong in artifactPaths, not locations.`,
       `For exp-builder also include experimentOutcome and experimentClaim for the effect actually tested.`,
       `The parent will independently review this proposal; do not claim the whole goal is proven.`,
     ].join("\n");
     const runNo = /sec(\d+)/.exec(task.runDir)?.[1] ?? "0";
     const name = `Goalsec${runNo}${task.taskId.replace(/[^A-Za-z0-9]/g, "")}`.slice(0, 32);
-    const native = { context: `Audited goalsec run ${task.runDir}. Use only the assigned original files and goal.`,
-      tasks: [{ name, agent: task.role, task: prompt }] };
+    const native = { context: `Audited goalsec run ${task.runDir} in ${projectRoot}. The assigned files are starting points; follow relevant evidence across the audited project.`,
+      tasks: [{ name, agent: task.role, task: prompt,
+        solutionSpace: "One specific evidence question; investigation paths and available tools are open" }] };
     const note = `Call OMP's native task tool once with these arguments: ${JSON.stringify(native)}. The configured agent is blocking; inspect sec_tasks after it returns.`;
     // OMP resolves task.agentModelOverrides before agent frontmatter. Its native result
     // is the authority for the actual model; this bridge must not pin a stale default.
@@ -152,7 +157,12 @@ export class OmpNativeBridge {
             } : {}),
           });
           proposalNote = posted.ok ? `P-id ${posted.value.proposalId} awaits main review` : `proposal rejected: ${posted.error}`;
-        } else proposalNote = "no structured proposal; inspect native task output and original evidence";
+        } else {
+          const schemaError = object(result.structuredOutput).error;
+          proposalNote = typeof schemaError === "string" && schemaError.trim()
+            ? `child output rejected by OMP schema: ${redactSecrets(schemaError.slice(0, 500)).text}`
+            : "no structured proposal; inspect native task output and original evidence";
+        }
         const state = childReportedState === "failed" ? "failed"
           : modelAttribution === "matched" || modelAttribution === "reported" ? "completed" : "blocked";
         updateTask(ctx.cwd, run.dir, task.taskId, { state, childReportedState, modelAttribution,

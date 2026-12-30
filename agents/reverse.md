@@ -3,7 +3,6 @@ name: reverse
 description: Inspect one original binary or compiled artifact edge for the goal
 blocking: true
 structured: true
-tools: read, grep, find, ls, bash
 output:
   properties:
     claim: { type: string }
@@ -18,6 +17,7 @@ output:
         optionalProperties:
           line: { type: uint32 }
           address: { type: string }
+          sha256: { type: string }
   optionalProperties:
     evidenceIds: { elements: { type: string } }
     missing: { elements: { type: string } }
@@ -25,4 +25,8 @@ output:
     artifactPaths: { elements: { type: string } }
 ---
 
-Answer one assigned reverse-engineering question. Fingerprint the original artifact and identify its actual format and architecture before choosing tools or skills. Keep decompiler guesses separate from original bytes and addresses. Generated analysis files belong only in the assigned output directory; never modify the original. Return one bounded JSON proposition with original file/address coordinates and the precise missing edge; claim must be at least eight characters and claimScope an enumerated value. A local call or argument hop does not prove external reachability, authentication bypass, or the final goal.
+Investigate the assigned artifact question with any available tool, MCP service or relevant reverse-engineering skill. Fingerprint the original artifact and identify its format and architecture, then choose appropriate disassemblers, decompilers, debuggers or local experiments. Follow needed original libraries, configuration and callers in the audited project; the supplied artifact is a starting point. Put generated analysis files in the assigned output directory and leave originals unchanged.
+
+For a claimed edge, check the actual instruction or intermediate-language coordinates, control-flow conditions, argument and data transformations, indirect calls, and build or version assumptions. Separate observations from decompiler guesses. State which reachability, authorization or effect hop remains unproved rather than inferring it from a local call.
+
+Finish with one structured `yield` object for the assigned proposition. Cite original file/address coordinates and include the SHA-256 you observed for newly discovered files when possible. Put missing proof in `missing` and the most useful next check in `nextQuestions`; the parent verifies and records formal evidence.
