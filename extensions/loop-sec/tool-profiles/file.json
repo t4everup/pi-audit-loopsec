@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "file",
+  "label": "file",
+  "description": "Identify a file format and basic architecture before selecting deeper analysis tools.",
+  "executables": ["file"],
+  "artifactKinds": ["jar", "war", "apk", "class", "dotnet", "pe", "elf", "pyc", "ida"],
+  "capabilities": ["binary.identify"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 90,
+  "outputFormats": ["text"],
+  "skills": []
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "ida-headless",
+  "label": "IDA batch analysis",
+  "description": "IDA text-mode batch analysis of native binaries or an existing IDA database; scripted exports depend on installed components.",
+  "executables": ["idat"],
+  "artifactKinds": ["elf", "pe", "ida"],
+  "capabilities": ["binary.disassemble", "binary.functions", "binary.xrefs", "binary.cfg"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 20,
+  "outputFormats": ["text"],
+  "skills": ["ida-agent-bridge", "binary-exploitation-methodology"],
+  "usage": "Use batch mode and write the analysis database or export under the run directory. Do not infer Hex-Rays decompilation availability from idat alone."
+}

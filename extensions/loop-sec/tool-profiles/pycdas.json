@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "pycdas",
+  "label": "pycdas",
+  "description": "Disassemble Python bytecode when decompilation is uncertain or incomplete.",
+  "executables": ["pycdas"],
+  "artifactKinds": ["pyc"],
+  "capabilities": ["bytecode.disassemble"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 20,
+  "outputFormats": ["text"],
+  "skills": ["pyc-re-skill"]
+}

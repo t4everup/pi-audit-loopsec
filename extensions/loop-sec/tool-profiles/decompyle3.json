@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "decompyle3",
+  "label": "decompyle3",
+  "description": "Python bytecode decompilation for supported CPython versions.",
+  "executables": ["decompyle3"],
+  "artifactKinds": ["pyc"],
+  "capabilities": ["bytecode.decompile"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 30,
+  "outputFormats": ["text"],
+  "skills": ["pyc-re-skill"]
+}

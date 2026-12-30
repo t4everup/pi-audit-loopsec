@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "radare2",
+  "label": "radare2",
+  "description": "Command-line native binary analysis with functions, disassembly, cross references and JSON-capable queries.",
+  "executables": ["r2", "radare2"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.disassemble", "binary.functions", "binary.xrefs", "binary.cfg"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 30,
+  "outputFormats": ["text", "json"],
+  "skills": ["binary-exploitation-tools"],
+  "usage": "Use bounded function or address queries and prefer JSON output where supported. Record the original binary hash, queried address and analysis command."
+}

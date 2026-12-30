@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "strace",
+  "label": "strace",
+  "description": "Observe Linux system calls of a running process or a locally launched executable.",
+  "executables": ["strace"],
+  "artifactKinds": ["elf"],
+  "capabilities": ["runtime.syscalls", "runtime.trace"],
+  "mode": "dynamic",
+  "analysisRole": "supporting",
+  "priority": 80,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"]
+}

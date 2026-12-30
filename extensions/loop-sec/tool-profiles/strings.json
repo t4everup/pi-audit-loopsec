@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "strings",
+  "label": "GNU strings",
+  "description": "Extract printable strings as leads to symbols, routes and configuration references.",
+  "executables": ["strings"],
+  "artifactKinds": ["elf", "pe", "dotnet", "jar", "war", "apk", "class", "pyc"],
+  "capabilities": ["binary.strings"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 88,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"],
+  "usage": "String hits are candidate references. Recheck a real call or data path in the original artifact before claiming reachability."
+}

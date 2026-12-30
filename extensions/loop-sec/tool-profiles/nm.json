@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "nm",
+  "label": "GNU nm",
+  "description": "List symbols from native object files and binaries.",
+  "executables": ["nm"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.symbols", "binary.metadata"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 65,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"]
+}

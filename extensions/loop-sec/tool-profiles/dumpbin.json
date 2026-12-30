@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "dumpbin",
+  "label": "dumpbin",
+  "description": "Inspect PE headers, symbols and disassembly when the Windows toolchain is available.",
+  "executables": ["dumpbin"],
+  "artifactKinds": ["pe"],
+  "capabilities": ["binary.metadata", "binary.disassemble", "binary.symbols"],
+  "mode": "static",
+  "analysisRole": "supporting",
+  "priority": 85,
+  "outputFormats": ["text"],
+  "skills": []
+}

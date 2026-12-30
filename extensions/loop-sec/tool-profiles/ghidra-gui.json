@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "ghidra-gui",
+  "label": "Ghidra GUI launcher",
+  "description": "Interactive Ghidra interface for manual native binary analysis.",
+  "executables": ["ghidra"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.disassemble", "binary.functions", "binary.xrefs", "binary.cfg", "binary.decompile"],
+  "mode": "static",
+  "analysisRole": "supporting",
+  "priority": 45,
+  "outputFormats": ["interactive"],
+  "skills": ["binary-exploitation-methodology"],
+  "usage": "For unattended analysis, prefer the analyzeHeadless profile. A GUI launch alone is not a recorded function result."
+}

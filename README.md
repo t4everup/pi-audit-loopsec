@@ -54,7 +54,34 @@ The status and report state open scope, evidence gaps and reasons for a pause or
 
 `/goalsec` also exposes `sec_target` (source and artifact manifest), `sec_skill` (on-demand local skill routing), and `sec_exec` (recorded local execution before a finding exists). `sec_exec` writes `E-xxxx` records to the current run's `executions.jsonl`; observations and findings can cite them with `executionIds`, and `sec_verify` can use `executionId` without running the command again. Pi tools used during a round are passively summarized in `tool-events.jsonl`; this hook never blocks them. Build, decompile and test executions default to a per-run artifact directory. These are audit records, not an OS sandbox.
 
-Pi's own `bash` tool remains available. Its completed calls gain an E-id passively when the host provides a result; the E-id is appended to the model-visible result. Passive Bash records have no trusted target-file input hashes, including when an older log inferred them from filename words in a command. `sec_verify` treats those records as inconclusive for target-backed proof. `sec_exec` records caller-declared `inputFiles`; compiled artifact scope counts a successful inspection only when a recognized analyzer receives the same original artifact as a direct argument. `sec_exec` streams redacted output to `artifacts/E-xxxx/tool-output.txt`, returns a bounded head/tail summary, and records the byte counts. `maxExecutionOutputBytes` bounds the retained output file; it does not make a clipped result proof of a vulnerability.
+Pi's own `bash` tool remains available. Its completed calls gain an E-id passively when the host provides a result; the E-id is appended to the model-visible result. Passive Bash records have no trusted target-file input hashes, including when an older log inferred them from filename words in a command. `sec_verify` treats those records as inconclusive for target-backed proof. `sec_exec` records caller-declared `inputFiles`; compiled artifact scope counts a successful inspection only when a profiled analyzer receives the same original artifact as a direct argument or a declared `--option=/path` form. `sec_exec` streams redacted output to `artifacts/E-xxxx/tool-output.txt`, returns a bounded head/tail summary, and records the byte counts. `maxExecutionOutputBytes` bounds the retained output file; it does not make a clipped result proof of a vulnerability.
+
+### External tool profiles
+
+The package ships one JSON file per external tool in `extensions/loop-sec/tool-profiles/`. The profile loader reads this directory every time `sec_target` refreshes the manifest. It searches the current process `PATH` for the declared executable, then lists all matching candidates for each compiled artifact and relevant source analyzers. A missing or malformed profile is reported by `sec_target`. Profiles are suggestions, never a tool allowlist: the main model can still use any tool OMP/Pi exposes. `sec_exec` remains a generic argv-based runner. The special `sec_binary_verify` and `sec_dynamic_verify` proof rules remain code because an external tool's presence or output alone cannot prove a goal.
+
+For a new CLI, add `extensions/loop-sec/tool-profiles/<id>.json` to the repository, commit and push it, then run `omp plugin upgrade pi-audit-loopsec` and start a new OMP session or `/reload`. No TypeScript edit is needed for an existing artifact kind or a supported source language. The next `sec_target` records the refreshed catalog. Avoid editing the installed copy in `~/.omp/plugins/node_modules/`, because an upgrade replaces it. The existing `package.json` already packs everything under `extensions/`.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "radare2",
+  "label": "radare2",
+  "description": "Command-line native binary analysis with JSON-capable queries.",
+  "executables": ["r2", "radare2"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.disassemble", "binary.xrefs"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 30,
+  "outputFormats": ["text", "json"],
+  "skills": ["binary-exploitation-tools"]
+}
+```
+
+`id` must match the filename. `artifactKinds` may contain `jar`, `war`, `apk`, `class`, `dotnet`, `pe`, `elf`, `pyc`, or `ida`; `sourceLanguages` can be used instead for source scanners. `mode` is `metadata`, `static`, `dynamic`, or `source`. `analysisRole=primary` marks a tool that can inspect an artifact beyond metadata; `supporting` tools still appear as alternatives. `priority` ranks suggestions, with smaller values first. Optional `usage` gives a short prompt hint, `versionArgs` documents a version command, and `inputOptions` lists `--option=/original/file` forms in addition to a plain path argument. Profiles do not execute commands or assert that a format, architecture, license, running target, or post-processing script is ready. The model checks those conditions during its investigation.
+
+An `E-id` counts toward compiled-artifact inspection only when `sec_exec` ran an installed `metadata` or `static` profile, received the current original file as a direct argument (or a declared `inputOptions` form), retained an output, and recorded the original file and program hashes. A profile cannot turn a tool result into a verified vulnerability. For formats or proof semantics outside the generic interfaces, add an adapter or verifier instead of claiming support in JSON.
 
 An original binary location can be recorded as `artifactLocation={file,sha256,address,symbol?}` after `sec_target` fingerprints it. `sec_binary_verify` checks the original x86-64 ELF against fresh radare2 disassembly. Give it a parameter entry or local `argv[1]` binding, one to eight exact direct-call addresses and targets, and a final imported symbol or internal function address. It checks straight-line `rdi` forwarding and writes a B-id with per-hop results and the backend hash. A finding can attach that B-id only if its address appears in the checked path of the same original artifact. Branches, indirect calls, register or memory transformations, unsupported architectures, external reachability, authentication, and exploit effects remain unproved. `sec_verify` requires a predeclared checkable `expectOutput` to mark a command as reproduced; exit code alone is inconclusive. Existing exit-only verification records are re-evaluated as inconclusive when read. `maxActiveMs=0` keeps the active time budget uncapped; set it through `/goalsec config` to pause a long run after a chosen number of milliseconds.
 

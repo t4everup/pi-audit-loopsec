@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "objdump",
+  "label": "GNU objdump",
+  "description": "Disassembly, headers and symbol tables for supported native binary formats.",
+  "executables": ["objdump"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.disassemble", "binary.metadata"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 50,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"],
+  "usage": "Query a bounded address range when possible; keep the original artifact hash and exact disassembly offsets."
+}

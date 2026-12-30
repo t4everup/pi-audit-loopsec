@@ -117,6 +117,10 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         question: `Inspect one goal-relevant internal call or data edge in original ${artifact.file} (${artifact.kind}); give its exact coordinate and current hash, or state the missing fact.`,
         targetFiles: [artifact.file], provenance: "original artifact fingerprinted by target manifest",
         suggestedTool: artifact.suggestedTool, toolAvailable: artifact.toolAvailable,
+        toolCandidates: (artifact.toolCandidates ?? []).slice(0, 8).map((id) => {
+          const tool = manifest?.toolCatalog?.find((item) => item.id === id);
+          return { id, available: tool?.available ?? false, capabilities: tool?.capabilities ?? [] };
+        }),
         independentVerifier: artifact.kind === "elf"
           ? "sec_binary_verify supports only x86-64 ELF direct calls and straight-line rdi; check the actual architecture first"
           : "no built-in independent path verifier for this format; use available Pi tools and keep unverified hops unknown",
@@ -470,10 +474,22 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         `Target manifest: ${file}`,
         `Scanned ${manifest.scannedFiles} files; source languages: ${JSON.stringify(manifest.sourceLanguages)}; compiled artifacts: ${manifest.artifactCount}`,
         `Dependency manifests: ${manifest.dependencyManifests.map((item) => item.file).join(", ") || "none"}; optional scanners: ${JSON.stringify(manifest.optionalScanners)}`,
+        `Tool profiles: ${manifest.toolCatalog?.length ?? 0} loaded, ${manifest.toolCatalog?.filter((tool) => tool.available).length ?? 0} available; add JSON under the plugin repository's extensions/loop-sec/tool-profiles/, upgrade/reload the installed plugin, then rerun sec_target. Profiles suggest tools and never restrict native tools.`,
+        ...(manifest.toolProfileErrors ?? []).map((error) => `TOOL PROFILE ERROR: ${error}`),
         ...(manifest.truncated ? [`INCOMPLETE: ${manifest.reason ?? "inventory limit"}`] : []),
-        ...manifest.artifacts.slice(0, 30).map((item) =>
-          `${item.file} [${item.kind}/${item.role}, priority ${item.priority}] sha256=${item.sha256 ?? "not hashed"} → ${item.suggestedTool} ${item.toolAvailable ? "available" : "unavailable"}${item.skill ? ` · skill ${item.skill}` : ""}`),
+        ...manifest.artifacts.slice(0, 30).map((item) => {
+          const candidates = (item.toolCandidates ?? []).slice(0, 6).map((id) => {
+            const tool = manifest.toolCatalog?.find((entry) => entry.id === id);
+            return `${id}${tool?.available ? " ✓" : " (not installed)"}`;
+          });
+          return `${item.file} [${item.kind}/${item.role}, priority ${item.priority}] sha256=${item.sha256 ?? "not hashed"} → ${item.suggestedTool} ${item.toolAvailable ? "available" : "unavailable"}${item.skill ? ` · skill ${item.skill}` : ""}\n  tool candidates: ${candidates.join(", ") || "none"}${(item.toolCandidates?.length ?? 0) > 6 ? `, +${item.toolCandidates!.length - 6} more in manifest` : ""}`;
+        }),
         ...(manifest.artifacts.length > 30 ? [`… ${manifest.artifacts.length - 30} more artifacts in the manifest`] : []),
+        ...(manifest.toolCatalog ?? []).filter((tool) => tool.available && (
+          manifest.artifacts.some((artifact) => artifact.toolCandidates?.includes(tool.id)) ||
+          tool.sourceLanguages.some((language) => manifest.sourceLanguages[language])))
+          .slice(0, 24).map((tool) =>
+            `Available tool: ${tool.id} (${tool.command}) — ${tool.mode}; ${tool.capabilities.join(", ")}${tool.usage ? `; ${tool.usage}` : ""}`),
         ...manifest.suggestedSkills.map((skill) => `Suggested skill: ${skill}`),
       ];
       return text(lines.join("\n"), { manifestPath: file, artifactCount: manifest.artifactCount, truncated: manifest.truncated });

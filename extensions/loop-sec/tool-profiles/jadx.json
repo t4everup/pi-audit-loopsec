@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "jadx",
+  "label": "JADX",
+  "description": "Decompile Java and Android archive bytecode into reviewable source-like output.",
+  "executables": ["jadx"],
+  "artifactKinds": ["jar", "war", "apk"],
+  "capabilities": ["bytecode.decompile", "bytecode.resources"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 10,
+  "outputFormats": ["text", "files"],
+  "skills": ["jadx-re-skill"],
+  "usage": "Write decompiled output under the goalsec run. Decompiled text is a lead; cite the original archive hash and class or method when recording evidence."
+}

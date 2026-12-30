@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "ilspycmd",
+  "label": "ILSpy command line",
+  "description": "Decompile .NET assemblies for source-like review and inspect managed structure.",
+  "executables": ["ilspycmd"],
+  "artifactKinds": ["dotnet"],
+  "capabilities": ["bytecode.decompile", "bytecode.metadata"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 10,
+  "outputFormats": ["text", "files"],
+  "skills": ["net-re-skill"]
+}

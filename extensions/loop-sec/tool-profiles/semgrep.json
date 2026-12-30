@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "semgrep",
+  "label": "Semgrep",
+  "description": "Scan source code with configured rules and emit candidate findings.",
+  "executables": ["semgrep"],
+  "sourceLanguages": ["c", "cpp", "csharp", "go", "java", "javascript", "kotlin", "php", "python", "ruby", "rust", "typescript"],
+  "capabilities": ["source.scan"],
+  "mode": "source",
+  "analysisRole": "supporting",
+  "priority": 35,
+  "outputFormats": ["json", "sarif", "text"],
+  "skills": [],
+  "usage": "Choose rules relevant to the goal and review each reported source location and path in the original project."
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "llvm-objdump",
+  "label": "LLVM objdump",
+  "description": "LLVM disassembly and object metadata for supported binaries.",
+  "executables": ["llvm-objdump"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.disassemble", "binary.metadata"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 51,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"]
+}

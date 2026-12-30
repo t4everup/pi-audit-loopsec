@@ -31,11 +31,10 @@ export function suggestSkillNames(manifest: TargetManifest, topic = ""): string[
   if (hasJava) names.add("java-audit-pipeline");
   if (hasPhp) names.add("php-audit-pipeline");
   for (const item of manifest.artifacts) {
-    if (["jar", "war", "apk"].includes(item.kind)) names.add("jadx-re-skill");
-    if (item.kind === "dotnet") names.add("net-re-skill");
-    if (item.kind === "pyc") names.add("pyc-re-skill");
-    if (item.kind === "elf" || item.kind === "pe") names.add("binary-exploitation-methodology");
-    if (item.kind === "ida") names.add("ida-agent-bridge");
+    if (item.skill) names.add(path.basename(path.dirname(item.skill)));
+    for (const id of item.toolCandidates ?? []) {
+      for (const name of manifest.toolCatalog?.find((tool) => tool.id === id)?.skills ?? []) names.add(name);
+    }
   }
   for (const [category, pattern] of Object.entries(CATEGORY)) {
     if (!pattern.test(topic)) continue;

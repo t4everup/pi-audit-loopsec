@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { languageForFile } from "./languageRegistry.js";
 import { secStateDir, resolveRunDir, nowIso } from "./store.js";
 import { piSkillsDir } from "./skillRouter.js";
+import { loadToolCatalog, toolsForArtifact, type DiscoveredTool, type ToolCatalog } from "./toolCatalog.js";
 
 export type ArtifactKind = "jar" | "war" | "apk" | "class" | "dotnet" | "pe" | "elf" | "pyc" | "ida";
 export type ArtifactRole = "service" | "application" | "plugin" | "library" | "runtime" | "unknown";
@@ -19,6 +20,9 @@ export interface TargetArtifact {
   bytes: number;
   mtimeMs: number;
   sha256?: string;
+  /** Data-driven alternatives, including supporting tools and unavailable profiles. */
+  toolCandidates?: string[];
+  /** Legacy summary fields, now derived from the first usable primary profile. */
   suggestedTool: string;
   toolAvailable: boolean;
   skill?: string;
@@ -34,6 +38,9 @@ export interface TargetManifest {
   directoryStamps: { directory: string; mtimeMs: number }[];
   artifacts: TargetArtifact[];
   dependencyManifests: { file: string; sha256?: string }[];
+  /** Snapshot of the installed tools and their plugin-shipped JSON profiles. */
+  toolCatalog?: DiscoveredTool[];
+  toolProfileErrors?: string[];
   optionalScanners: Record<string, boolean>;
   artifactCount: number;
   truncated: boolean;
@@ -44,23 +51,6 @@ export interface TargetManifest {
 
 const SKIP = new Set([".git", ".pi-loopsec", ".pi-hypothesis", "node_modules", "vendor", ".venv", "venv", ".gradle"]);
 const DEPENDENCY_FILES = /^(?:composer\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pom\.xml|build\.gradle(?:\.kts)?|requirements(?:-[^/]*)?\.txt|poetry\.lock|Cargo\.lock|go\.mod|Gemfile\.lock|packages\.config)$/i;
-const TOOL_FOR: Record<ArtifactKind, string> = {
-  jar: "jadx", war: "jadx", apk: "jadx", class: "javap", dotnet: "ilspycmd",
-  pe: "ghidra", elf: "ghidra", pyc: "pycdc", ida: "ida",
-};
-const SKILL_FOR: Partial<Record<ArtifactKind, string>> = {
-  jar: "jadx-re-skill", war: "jadx-re-skill", apk: "jadx-re-skill", dotnet: "net-re-skill",
-  pyc: "pyc-re-skill", elf: "binary-exploitation-methodology", pe: "binary-exploitation-methodology",
-  ida: "ida-agent-bridge",
-};
-
-function toolAvailable(name: string): boolean {
-  const candidates = (process.env.PATH ?? "").split(path.delimiter).map((dir) => path.join(dir, name));
-  candidates.push(path.join("/home/ubuntu/a_tools/bin", name));
-  return candidates.some((file) => {
-    try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
-  });
-}
 
 function classify(file: string, head: Buffer): ArtifactKind | undefined {
   const ext = path.extname(file).toLowerCase();
@@ -109,7 +99,7 @@ function artifactPriority(file: string, kind: ArtifactKind, objective: string): 
   return { role, priority, priorityReason: named ? "named in objective" : `${role} path and artifact kind` };
 }
 
-export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective = ""): TargetManifest {
+export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective = "", catalog: ToolCatalog = loadToolCatalog()): TargetManifest {
   const root = path.resolve(projectRoot);
   const stack = [root];
   const artifacts: TargetArtifact[] = [];
@@ -173,23 +163,35 @@ export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective 
       if (!kind) continue;
       artifactCount++;
       if (artifacts.length >= 200) { truncated = true; reason = "more than 200 compiled artifacts"; continue; }
-      const skill = SKILL_FOR[kind];
+      const candidates = toolsForArtifact(catalog, kind).sort((a, b) =>
+        Number(b.available) - Number(a.available) ||
+        Number(b.analysisRole === "primary") - Number(a.analysisRole === "primary") ||
+        a.priority - b.priority || a.id.localeCompare(b.id));
+      const primary = candidates.find((tool) => tool.analysisRole === "primary" && tool.available) ??
+        candidates.find((tool) => tool.analysisRole === "primary");
+      const skillName = primary?.skills.find((name) => fs.existsSync(path.join(piSkillsDir(), name, "SKILL.md")));
       const fingerprint = sha256(absolute);
       artifacts.push({ file: relative, kind, ...artifactPriority(relative, kind, objective), bytes, mtimeMs,
         ...(fingerprint ? { sha256: fingerprint } : {}),
-        suggestedTool: TOOL_FOR[kind], toolAvailable: toolAvailable(TOOL_FOR[kind]),
-        ...(skill && fs.existsSync(path.join(piSkillsDir(), skill, "SKILL.md")) ? { skill: path.join(piSkillsDir(), skill, "SKILL.md") } : {}) });
+        toolCandidates: candidates.map((tool) => tool.id),
+        suggestedTool: primary?.executables[0] ?? "none", toolAvailable: primary?.available ?? false,
+        ...(skillName ? { skill: path.join(piSkillsDir(), skillName, "SKILL.md") } : {}) });
     }
     if (scannedFiles > maxFiles) break;
   }
-  const suggestedSkills = new Set(artifacts.flatMap((item) => item.skill ? [item.skill] : []));
+  const suggestedSkills = new Set(artifacts.flatMap((item) => (item.toolCandidates ?? []).flatMap((id) =>
+    catalog.tools.find((tool) => tool.id === id)?.skills.filter((name) =>
+      fs.existsSync(path.join(piSkillsDir(), name, "SKILL.md"))).map((name) =>
+      path.join(piSkillsDir(), name, "SKILL.md")) ?? [])));
   artifacts.sort((a, b) => a.priority - b.priority || a.file.localeCompare(b.file));
   for (const language of Object.keys(sourceLanguages)) {
     const name = language === "php" ? "php-audit-pipeline" : language === "java" || language === "kotlin" ? "java-audit-pipeline" : undefined;
     if (name && fs.existsSync(path.join(piSkillsDir(), name, "SKILL.md"))) suggestedSkills.add(path.join(piSkillsDir(), name, "SKILL.md"));
   }
   return { at: nowIso(), projectRoot: root, ...(objective ? { objective } : {}), scannedFiles, sourceLanguages, modules, directoryStamps, artifacts, dependencyManifests,
-    optionalScanners: { semgrep: toolAvailable("semgrep"), codeql: toolAvailable("codeql") }, artifactCount,
+    toolCatalog: catalog.tools, ...(catalog.errors.length ? { toolProfileErrors: catalog.errors } : {}),
+    optionalScanners: Object.fromEntries(catalog.tools.filter((tool) => tool.mode === "source")
+      .map((tool) => [tool.id, tool.available])), artifactCount,
     truncated, ...(reason ? { reason } : {}), excludedDirectories, suggestedSkills: [...suggestedSkills] };
 }
 

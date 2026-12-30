@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "llvm-nm",
+  "label": "LLVM nm",
+  "description": "LLVM object symbol listing.",
+  "executables": ["llvm-nm"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.symbols", "binary.metadata"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 66,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"]
+}

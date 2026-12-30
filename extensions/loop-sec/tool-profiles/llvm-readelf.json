@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "llvm-readelf",
+  "label": "LLVM readelf",
+  "description": "LLVM ELF metadata, sections, symbols and relocations.",
+  "executables": ["llvm-readelf"],
+  "artifactKinds": ["elf"],
+  "capabilities": ["binary.metadata", "binary.sections", "binary.symbols", "binary.imports"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 61,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"]
+}

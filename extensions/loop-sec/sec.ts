@@ -65,6 +65,7 @@ import { redactSecrets } from "./redaction.js";
 export { redactSecrets } from "./redaction.js";
 import { readExecutions, repeatedFailedExecution, type ExecutionRecord } from "./execution.js";
 import { artifactHashMatches, readTargetManifest, targetManifestFresh } from "./targetManifest.js";
+import { loadToolCatalog } from "./toolCatalog.js";
 import { mergeSourceScans } from "./sourceScan.js";
 import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
 import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
@@ -2926,21 +2927,23 @@ export interface GoalAuditReadiness {
   deferred: string[];
 }
 
-/** Only a located, successful inspection of the original file can settle its tool-analysis item. */
-const ARTIFACT_INSPECTORS = new Set([
-  "file", "readelf", "llvm-readelf", "objdump", "llvm-objdump", "nm", "llvm-nm",
-  "strings", "r2", "rabin2", "ghidra", "analyzeheadless", "jadx", "javap",
-  "ilspycmd", "pycdc", "pycdas", "decompyle3", "uncompyle6", "otool", "dumpbin",
-]);
-
 function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
-  artifact: { file: string; sha256?: string }): boolean {
+  artifact: { file: string; sha256?: string }, catalog = loadToolCatalog(), targetKind?: string): boolean {
   if (run.source !== "sec_exec" || !["inspect", "decompile"].includes(run.purpose) ||
       run.exitCode !== 0 || run.timedOut || !run.programSha256 ||
       !(run.output.trim() || run.artifacts.length > 0) || !artifact.sha256 ||
       !run.inputHashes.some((input) => input.file === artifact.file && input.sha256 === artifact.sha256)) return false;
-  const executable = path.basename(run.resolvedProgram ?? run.program).toLowerCase();
-  if (!ARTIFACT_INSPECTORS.has(executable)) return false;
+  const registered = catalog.tools.some((tool) => tool.available && tool.resolvedPath &&
+    (tool.mode === "static" || tool.mode === "metadata") &&
+    tool.artifactKinds.length > 0 && (!targetKind || tool.artifactKinds.includes(targetKind)) &&
+    tool.resolvedPath === run.resolvedProgram &&
+    run.args.some((arg) => {
+      const original = path.resolve(projectRoot, artifact.file);
+      if (!arg.startsWith("-") && path.resolve(run.cwd, arg) === original) return true;
+      return (tool.inputOptions ?? []).some((option) => arg.startsWith(`${option}=`) &&
+        path.resolve(run.cwd, arg.slice(option.length + 1)) === original);
+    }));
+  if (!registered) return false;
   if (run.args.some((arg) => ["--help", "--version", "-h", "-V"].includes(arg))) return false;
   try {
     const root = fs.realpathSync(projectRoot);
@@ -2951,8 +2954,7 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
     if (relative === "" || relative !== ".." && !relative.startsWith(`..${path.sep}`) &&
         !path.isAbsolute(relative)) return false;
   } catch { return false; }
-  const original = path.resolve(projectRoot, artifact.file);
-  return run.args.some((arg) => !arg.startsWith("-") && path.resolve(run.cwd, arg) === original);
+  return true;
 }
 
 const SCOPE_CATEGORY_SIGNALS: Record<string, readonly string[]> = {
@@ -3005,6 +3007,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
   const deferred: string[] = [];
   if (tasksWaiting(snapshot).length > 0) gaps.push(`${tasksWaiting(snapshot).length} 个子任务仍待结果；任务完成不等于证据采纳`);
   if (projectRoot) {
+    const toolCatalog = loadToolCatalog();
     const manifest = readTargetManifest(projectRoot, runDir);
     if (!manifest) {
       gaps.push("尚未建立源码与交付物目标清单；先调用 sec_target");
@@ -3028,7 +3031,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         const examined = binaryVerifications.some((record) => record.status === "supported" &&
           record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
           artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
-          executions.some((record) => executionAnalyzedArtifact(projectRoot, record, artifact));
+          executions.some((record) => executionAnalyzedArtifact(projectRoot, record, artifact, toolCatalog, artifact.kind));
         if (examined) continue;
         const disposition = dispositions.find((item) => item.role === artifact.role);
         if (disposition?.status === "excluded") { excludedArtifacts++; continue; }

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "frida",
+  "label": "Frida",
+  "description": "Instrument a live process for selected call, argument and control-flow observations.",
+  "executables": ["frida"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["runtime.instrument", "runtime.trace", "runtime.arguments"],
+  "mode": "dynamic",
+  "analysisRole": "supporting",
+  "priority": 75,
+  "outputFormats": ["text", "json"],
+  "skills": ["binary-exploitation-tools"],
+  "usage": "Requires a runnable or attachable target and a script. Record process identity, loaded module base, original artifact hash and exact observed events."
+}

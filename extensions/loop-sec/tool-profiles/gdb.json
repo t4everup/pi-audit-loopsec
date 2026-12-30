@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "gdb",
+  "label": "GNU Debugger",
+  "description": "Inspect an executable process, breakpoints, registers, call stacks and memory at runtime.",
+  "executables": ["gdb"],
+  "artifactKinds": ["elf"],
+  "capabilities": ["runtime.debug", "runtime.callstack", "runtime.registers"],
+  "mode": "dynamic",
+  "analysisRole": "supporting",
+  "priority": 70,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"],
+  "usage": "Requires a runnable target or attachable process. Distinguish runtime addresses from original file offsets and record the loaded module base."
+}

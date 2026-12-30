@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "readelf",
+  "label": "GNU readelf",
+  "description": "Inspect ELF headers, sections, symbols, relocations and dynamic dependencies.",
+  "executables": ["readelf"],
+  "artifactKinds": ["elf"],
+  "capabilities": ["binary.metadata", "binary.sections", "binary.symbols", "binary.imports"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 60,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"]
+}

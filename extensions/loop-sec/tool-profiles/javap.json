@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "javap",
+  "label": "javap",
+  "description": "Inspect JVM class declarations and bytecode instructions.",
+  "executables": ["javap"],
+  "artifactKinds": ["class"],
+  "capabilities": ["bytecode.disassemble", "bytecode.metadata"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 10,
+  "outputFormats": ["text"],
+  "skills": ["jadx-re-skill"]
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "pycdc",
+  "label": "pycdc",
+  "description": "Decompile Python bytecode to source-like text where the bytecode version is supported.",
+  "executables": ["pycdc"],
+  "artifactKinds": ["pyc"],
+  "capabilities": ["bytecode.decompile"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 10,
+  "outputFormats": ["text"],
+  "skills": ["pyc-re-skill"]
+}

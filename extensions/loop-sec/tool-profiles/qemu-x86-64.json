@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "qemu-x86-64",
+  "label": "QEMU x86-64 user mode",
+  "description": "Run an x86-64 Linux user program when local execution requires emulation.",
+  "executables": ["qemu-x86_64"],
+  "artifactKinds": ["elf"],
+  "capabilities": ["runtime.emulate-x86-64"],
+  "mode": "dynamic",
+  "analysisRole": "supporting",
+  "priority": 85,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-tools"],
+  "usage": "Execution support only. The target's architecture and libraries must match; a successful launch does not verify a security claim."
+}

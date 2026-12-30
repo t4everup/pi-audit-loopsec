@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "uncompyle6",
+  "label": "uncompyle6",
+  "description": "Python bytecode decompilation for supported CPython versions.",
+  "executables": ["uncompyle6"],
+  "artifactKinds": ["pyc"],
+  "capabilities": ["bytecode.decompile"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 35,
+  "outputFormats": ["text"],
+  "skills": ["pyc-re-skill"]
+}

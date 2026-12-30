@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "rabin2",
+  "label": "rabin2",
+  "description": "Extract binary metadata, sections, imports, exports and symbols.",
+  "executables": ["rabin2"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.metadata", "binary.sections", "binary.symbols", "binary.imports"],
+  "mode": "metadata",
+  "analysisRole": "supporting",
+  "priority": 55,
+  "outputFormats": ["text", "json"],
+  "skills": ["binary-exploitation-tools"]
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "ghidra-headless",
+  "label": "Ghidra Headless",
+  "description": "Headless import and analysis of original compiled programs; scripts can export bounded functions, xrefs and decompilation.",
+  "executables": ["analyzeHeadless"],
+  "artifactKinds": ["elf", "pe"],
+  "capabilities": ["binary.disassemble", "binary.functions", "binary.xrefs", "binary.cfg", "binary.decompile"],
+  "mode": "static",
+  "analysisRole": "primary",
+  "priority": 10,
+  "outputFormats": ["text"],
+  "skills": ["binary-exploitation-methodology"],
+  "usage": "Use a project directory under this goalsec run. Import the original binary by path; a postScript is needed for structured function/decompiler exports. Keep the original hash and address base with the result."
+}
