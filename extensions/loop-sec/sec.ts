@@ -69,6 +69,8 @@ import { mergeSourceScans } from "./sourceScan.js";
 import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
 import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
 import { binaryProofContainsAddress, readBinaryVerifications, type BinaryPathVerification } from "./binaryPathVerifier.js";
+import { goalProofsForSnapshot, witnessedGoalProofCurrent, type GoalProofAnchor,
+  type WitnessedGoalProof } from "./goalProof.js";
 import { boardSummary, readTaskProposals, tasksWaiting } from "./board.js";
 import {
   allowDestructiveProbesOf,
@@ -1706,7 +1708,157 @@ function needsDirectAnonymousEntry(goal: SecGoal, f: SecFinding): boolean {
     (goal.authPath === "either" && f.preAuth === true);
 }
 
-export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean, snapshot?: TreeSnapshot, projectRoot?: string): boolean {
+function goalProofAnchorKey(anchor: GoalProofAnchor): string {
+  return anchor.kind === "runtime" ? `runtime:${anchor.executionId}`
+    : anchor.kind === "source" ? `source:${anchor.file}:${anchor.sha256}:${anchor.line}`
+      : `binary:${anchor.file}:${anchor.sha256}:${anchor.address.toLowerCase()}`;
+}
+
+function goalProofAnchorCurrent(projectRoot: string, anchor: GoalProofAnchor, proof: WitnessedGoalProof): boolean {
+  if (!anchor || typeof anchor !== "object") return false;
+  if (anchor.kind === "runtime") return Boolean(executionEvidence(projectRoot, anchor.executionId));
+  if (anchor.kind === "source") return sourceFileFingerprint(projectRoot, anchor.file) === anchor.sha256 &&
+    sourceCoordinateExists(projectRoot, anchor.file, anchor.line);
+  if (anchor.kind !== "binary" || !/^0x[0-9a-f]+$/i.test(anchor.address)) return false;
+  return proof.artifacts.some((item) => item.file === anchor.file && item.sha256 === anchor.sha256) &&
+    artifactHashMatches(projectRoot, anchor.file, anchor.sha256);
+}
+
+function analyzerShowsAddress(run: ExecutionRecord, address: string): boolean {
+  if (!/^0x[0-9a-f]+$/i.test(address)) return false;
+  const digits = address.slice(2).replace(/^0+/, "") || "0";
+  const tool = path.basename(run.resolvedProgram ?? run.program).toLowerCase();
+  if (tool === "pycdas") {
+    const offset = Number.parseInt(digits, 16);
+    return Number.isSafeInteger(offset) && new RegExp(`^\\s*${offset}\\s+[A-Z_]+`, "m").test(run.output);
+  }
+  return new RegExp(`(?:^|\\n)\\s*(?:0x)?0*${digits}(?=\\s|:)`, "im").test(run.output);
+}
+
+function goalProofEvidenceCovers(projectRoot: string, snapshot: TreeSnapshot, id: string,
+  anchor: GoalProofAnchor): boolean {
+  if (anchor.kind === "runtime") return id === anchor.executionId && Boolean(executionEvidence(projectRoot, id));
+  if (/^B-\d+$/.test(id)) {
+    const binary = binaryEvidence(projectRoot, id);
+    return Boolean(binary && anchor.kind === "binary" && binary.claim.file === anchor.file &&
+      binary.claim.sha256 === anchor.sha256 && binaryProofContainsAddress(binary, anchor.address));
+  }
+  if (/^E-\d+$/.test(id)) {
+    const execution = executionEvidence(projectRoot, id)?.record;
+    return Boolean(execution && execution.inputHashes.some((item) =>
+      item.file === anchor.file && item.sha256 === anchor.sha256) &&
+      (anchor.kind === "source" ? execution.output.includes(`${anchor.file}:${anchor.line}`)
+        : executionAnalyzedArtifact(projectRoot, execution, anchor) && analyzerShowsAddress(execution, anchor.address)));
+  }
+  const observation = snapshot.observations.find((item) => item.id === id);
+  if (!observation || !observationProvenance(projectRoot, observation).valid) return false;
+  if (anchor.kind === "source") return observation.location?.file === anchor.file &&
+    observation.location.line === anchor.line && observation.sourceFingerprints?.some((item) =>
+      item.file === anchor.file && item.fingerprint === anchor.sha256) === true;
+  return observationProvenance(projectRoot, observation).artifacts.some((item) =>
+    item.file === anchor.file && item.sha256 === anchor.sha256) &&
+    observation.text.toLowerCase().includes(anchor.address.toLowerCase());
+}
+
+/** One evidence route for source, binary and runtime work; no model-supplied verdict is trusted. */
+function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
+  projectRoot: string): string[] | undefined {
+  const attempts = goalProofsForSnapshot(projectRoot, snapshot).filter((item) =>
+    item.goalId === goal.id && item.findingId === f.id);
+  // A later failed probe does not erase an earlier current, independently witnessed result.
+  const proof = attempts.filter((item) => witnessedGoalProofCurrent(projectRoot, item)).at(-1) ?? attempts.at(-1);
+  if (!proof) return undefined;
+  const gaps: string[] = [];
+  if (f.impact !== goal.impact || proof.impact !== f.impact) gaps.push("效果类型与目标或记录时的发现不一致");
+  const declaredTcpPort = /\b(\d{1,5})\s*\/\s*tcp\b/i.exec(goal.text)?.[1];
+  if (declaredTcpPort && Number(declaredTcpPort) !== proof.target.port) {
+    gaps.push("动态见证的目标端口与声明目标不一致");
+  }
+  if (!f.artifactLocation) gaps.push("发现尚未锚定原始编译产物的哈希和地址");
+  else if (!proof.artifacts.some((item) => item.file === f.artifactLocation!.file &&
+      item.sha256 === f.artifactLocation!.sha256) || !proof.hops.some((hop) =>
+      [hop.from, hop.to].some((anchor) => anchor.kind === "binary" &&
+        anchor.file === f.artifactLocation!.file && anchor.sha256 === f.artifactLocation!.sha256 &&
+        anchor.address.toLowerCase() === f.artifactLocation!.address.toLowerCase()))) {
+    gaps.push("动态见证没有覆盖发现所锚定的原始二进制地址");
+  }
+  if (goal.impact.startsWith("rce") && proof.challengeKind === "callback") {
+    gaps.push("普通回连只证明目标侧网络效果；RCE 需要随机命令输出挑战");
+  } else if (!goal.impact.startsWith("rce") && proof.challengeKind !== "callback") {
+    gaps.push("命令执行挑战与目标的效果类型不一致");
+  } else if (proof.challengeKind === "callback" && goal.impact !== "ssrf") {
+    gaps.push("普通网络回连目前只支持 SSRF 目标验收");
+  }
+  if (!witnessedGoalProofCurrent(projectRoot, proof)) gaps.push(`动态见证 ${proof.id} 不成功或原始产物已变化：${proof.reason}`);
+  if (f.pursuitClosed || (f.assumptions ?? []).length || (f.blockers ?? []).length) gaps.push("发现仍有关闭状态、假设或未打开的门");
+  if (goal.preAuth !== undefined && f.preAuth !== goal.preAuth) gaps.push("发现的认证位置与目标不符");
+  if (proof.authMode === "direct" && (f.preAuth !== true || f.authPath === "bypass")) gaps.push("直接认证前路径尚未由发现字段确认");
+  if (proof.authMode === "bypass") {
+    if (f.authPath !== "bypass") gaps.push("认证绕过路径尚未由发现字段确认");
+    if (!(f.chainOf ?? []).some((id) => snapshot.findings.some((part) =>
+      part.id === id && part.impact === "auth-bypass" && part.preAuth === true &&
+      !part.pursuitClosed && !(part.assumptions ?? []).length && !(part.blockers ?? []).length &&
+      locatedEvidenceExists(snapshot, projectRoot, part.id))) ||
+        !proof.hops.some((hop) => hop.capability === "auth-bypass")) {
+      gaps.push("认证绕过发现尚未连接到当前动态路径");
+    }
+  }
+  if (goal.authPath === "direct" && proof.authMode !== "direct" ||
+      goal.authPath === "bypass" && proof.authMode !== "bypass") gaps.push("见证的认证路径与目标不符");
+  if (goal.publicReach && f.publicReach !== true) gaps.push("外部可达性仍未由发现确认");
+  if (!Array.isArray(proof.authEvidenceIds) || proof.authEvidenceIds.length === 0 ||
+      proof.authEvidenceIds.some((id) => !locatedEvidenceExists(snapshot, projectRoot, id)) ||
+      !proof.authEvidenceIds.some((id) => /^O-\d+$/.test(id) && artifactEvidenceStamps(snapshot, projectRoot, id).some((stamp) =>
+        proof.artifacts.some((item) => item.file === stamp.file && item.sha256 === stamp.sha256)))) {
+    gaps.push("认证边界缺少当前原始产物与 E/B 分析绑定的 O-id 观察");
+  }
+  if (!Array.isArray(proof.hops) || proof.hops.length === 0 || proof.hops.length > 24) gaps.push("没有可核对的结构化路径跳");
+  else for (const [index, hop] of proof.hops.entries()) {
+    if (!goalProofAnchorCurrent(projectRoot, hop.from, proof) || !goalProofAnchorCurrent(projectRoot, hop.to, proof)) {
+      gaps.push(`第 ${index + 1} 跳的原始锚点已变化或无法定位`); continue;
+    }
+    if (index > 0 && goalProofAnchorKey(proof.hops[index - 1]!.to) !== goalProofAnchorKey(hop.from)) {
+      gaps.push(`第 ${index}→${index + 1} 跳没有连接`);
+    }
+    const currentIds = Array.isArray(hop.evidenceIds) && hop.evidenceIds.every((id) =>
+      locatedEvidenceExists(snapshot, projectRoot, id));
+    const fromIds = currentIds ? hop.evidenceIds.filter((id) =>
+      (hop.from.kind === "source" || /^(?:B|E)-\d+$/.test(id)) &&
+      goalProofEvidenceCovers(projectRoot, snapshot, id, hop.from)) : [];
+    const toIds = currentIds ? hop.evidenceIds.filter((id) =>
+      (hop.to.kind === "source" || /^(?:B|E)-\d+$/.test(id)) &&
+      goalProofEvidenceCovers(projectRoot, snapshot, id, hop.to)) : [];
+    if (!currentIds || fromIds.length === 0 || toIds.length === 0) {
+      gaps.push(`第 ${index + 1} 跳缺少绑定两端原件的当前 B/E 核验`);
+    }
+  }
+  const via = goalRequiredVia(goal, snapshot);
+  if (via.length > 0) {
+    let previous = -1;
+    for (const impact of via) {
+      const next = proof.hops.findIndex((hop, index) => index > previous && hop.capability === impact);
+      if (next < 0 || !(f.chainOf ?? []).some((id) => snapshot.findings.some((part) =>
+        part.id === id && part.impact === impact && !part.pursuitClosed &&
+        !(part.assumptions ?? []).length && !(part.blockers ?? []).length &&
+        locatedEvidenceExists(snapshot, projectRoot, part.id)))) {
+        gaps.push(`中间能力 ${impact} 未连接到动态路径`);
+      } else previous = next;
+    }
+  }
+  if (goal.publicReach && goalExposureMode(goal, snapshot) === "verified") {
+    for (const axis of ["deployment", "baseline"] as const) {
+      const coverage = snapshot.loop?.research?.coverage?.find((item) => item.axis === axis);
+      if (coverage?.status !== "assessed" || checkedCoverage(snapshot, [coverage]).length > 0 ||
+          coverage.evidenceIds.some((id) => !locatedEvidenceExists(snapshot, projectRoot, id))) {
+        gaps.push(`${axis} 缺少当前可定位的部署证据`);
+      }
+    }
+  }
+  return gaps;
+}
+
+function sourceGoalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean,
+  snapshot?: TreeSnapshot, projectRoot?: string): boolean {
   if (f.impact !== goal.impact) return false;
   if (f.pursuitClosed) return false;
   // A live goal run needs a source-to-result trace. A matching label and an isolated sink line are leads.
@@ -1773,6 +1925,28 @@ export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced:
   if ((f.blockers ?? []).length > 0) return false;
   if (requireReproduced && !reproducedWithCurrentProvenance(f, projectRoot, snapshot)) return false;
   return true;
+}
+
+export interface GoalEvidenceEvaluation {
+  met: boolean;
+  route: "source" | "witnessed-runtime" | "unmet";
+  runtimeGaps?: string[];
+}
+
+/** One decision point for the existing source adapter and the witnessed compiled-target adapter. */
+export function evaluateGoalEvidence(goal: SecGoal, finding: SecFinding, requireReproduced: boolean,
+  snapshot?: TreeSnapshot, projectRoot?: string): GoalEvidenceEvaluation {
+  const runtimeGaps = snapshot && projectRoot ? witnessedGoalGaps(goal, finding, snapshot, projectRoot) : undefined;
+  if (runtimeGaps?.length === 0) return { met: true, route: "witnessed-runtime", runtimeGaps: [] };
+  if (sourceGoalSatisfiedBy(goal, finding, requireReproduced, snapshot, projectRoot)) {
+    return { met: true, route: "source", ...(runtimeGaps ? { runtimeGaps } : {}) };
+  }
+  return { met: false, route: "unmet", ...(runtimeGaps ? { runtimeGaps } : {}) };
+}
+
+export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean,
+  snapshot?: TreeSnapshot, projectRoot?: string): boolean {
+  return evaluateGoalEvidence(goal, f, requireReproduced, snapshot, projectRoot).met;
 }
 
 /** The findings that satisfy this goal, in record order. */
@@ -1921,6 +2095,10 @@ function observationProvenance(projectRoot: string, observation: SecObservation)
 }
 
 function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id: string): { file: string; sha256: string }[] {
+  if (/^GP-[a-f0-9]{16}$/.test(id)) {
+    const proof = goalProofsForSnapshot(projectRoot, snapshot).find((item) => item.id === id);
+    return proof && witnessedGoalProofCurrent(projectRoot, proof) ? proof.artifacts : [];
+  }
   const binary = binaryResult(projectRoot, id);
   if (binary) return [{ file: binary.claim.file, sha256: binary.claim.sha256 }];
   const observation = snapshot.observations.find((item) => item.id === id);
@@ -1936,6 +2114,8 @@ function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id:
 }
 
 function recordedEvidence(snapshot: TreeSnapshot, id: string, projectRoot?: string): boolean {
+  if (/^GP-[a-f0-9]{16}$/.test(id)) return Boolean(projectRoot &&
+    goalProofsForSnapshot(projectRoot, snapshot).some((proof) => proof.id === id && witnessedGoalProofCurrent(projectRoot, proof)));
   if (/^B-\d+$/.test(id)) return Boolean(projectRoot && binaryResult(projectRoot, id));
   if (/^E-\d+$/.test(id)) return Boolean(projectRoot && executionEvidence(projectRoot, id));
   if (snapshot.observations.some((o) => o.id === id && (o.location || (o.files?.length ?? 0) > 0))) return true;
@@ -1954,6 +2134,7 @@ function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[], proj
     if (item.status !== "open" && !item.note?.trim()) errors.push(`${item.axis} needs a disposition note`);
     if ((item.status === "assessed" || item.status === "excluded") &&
         (!item.evidenceIds?.length || item.evidenceIds.some((id) =>
+          (/^GP-/.test(id) && item.axis !== "entry" && item.axis !== "sink") ||
           (/^B-/.test(id) && (item.axis !== "flow" && item.axis !== "sink" ||
             !projectRoot || !binaryEvidence(projectRoot, id))) ||
           ((item.axis === "deployment" || item.axis === "baseline") && /^E-/.test(id)) ||
@@ -2343,6 +2524,7 @@ export function findingsInState(
  */
 export function approachForGoalFinding(snapshot: TreeSnapshot, goal: SecGoal,
   f: SecFinding, projectRoot?: string): GoalApproach {
+    const evaluation = evaluateGoalEvidence(goal, f, goal.requireReproduced === true, snapshot, projectRoot);
     const authOk = goal.preAuth === undefined || f.preAuth === goal.preAuth;
     const blockers = (f.blockers ?? []).length;
     const gaps: string[] = [];
@@ -2388,11 +2570,15 @@ export function approachForGoalFinding(snapshot: TreeSnapshot, goal: SecGoal,
     if (goal.requireReproduced === true && !reproducedWithCurrentProvenance(f, projectRoot, snapshot)) {
       gaps.push("复现证据缺少当前可核验的来源或断言（目标要求 PoC）");
     }
+    const runtimeGaps = evaluation.runtimeGaps;
+    const visibleGaps = evaluation.met ? [] : runtimeGaps &&
+      (gaps.length === 0 || runtimeGaps.length < gaps.length) ? runtimeGaps
+      : gaps.length > 0 ? gaps : ["目标尚缺可核验的证据条件"];
     return {
       finding: f,
       matchesTarget: authOk,
       blockers,
-      gaps,
+      gaps: visibleGaps,
       ...(f.pursuitClosed ? { closed: f.pursuitClosed } : {}),
     };
 }
@@ -2423,7 +2609,7 @@ export function findingGoalFeedback(projectRoot: string, findingId: string): str
   return goals.flatMap((goal) => {
     if (finding.impact !== goal.impact) return [];
     const state = goalStates(snapshot, [goal], projectRoot)[0];
-    if (state?.matched.includes(findingId)) return [`${goal.id}: ${findingId} 已通过目标的源码与路径核验。`];
+    if (state?.matched.includes(findingId)) return [`${goal.id}: ${findingId} 已通过目标的证据与路径核验。`];
     const own = approachForGoalFinding(snapshot, goal, finding, projectRoot);
     const first = finding.path?.[0];
     const firstLine = first?.file && first.line && sourceCoordinateExists(projectRoot, first.file, first.line)
@@ -2431,6 +2617,9 @@ export function findingGoalFeedback(projectRoot: string, findingId: string): str
       : undefined;
     return [`${goal.id}: ${findingId} 尚未达成目标；${own.gaps.slice(0, 4).join("；") || "仍有待核实条件"}。`,
       ...(firstLine ? [`路径起点 ${first!.file}:${first!.line} 的实际源码：${clip(firstLine.trim(), 160)}`] : []),
+      ...(readTargetManifest(projectRoot)?.artifacts.length ? [
+        "若目标是编译产物且可运行，先为发现记录原始 artifactLocation，再用 sec_dynamic_verify 连接原件哈希、认证边界证据、结构化路径和目标侧随机效果见证；PoC 自己打印成功不能满足目标。",
+      ] : []),
       "请按未证实原因修正 path 或证据。请求字段的赋值语句可以作为攻击者输入起点；路由注册另作入口证据。"];
   });
 }
@@ -2621,6 +2810,8 @@ function sourceEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: s
 
 /** A binary execution is located by the current original artifact hash, never by prose alone. */
 function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: string): boolean {
+  if (/^GP-[a-f0-9]{16}$/.test(id)) return Boolean(goalProofsForSnapshot(projectRoot, snapshot)
+    .some((proof) => proof.id === id && witnessedGoalProofCurrent(projectRoot, proof)));
   if (/^B-\d+$/.test(id)) return Boolean(binaryResult(projectRoot, id));
   if (/^E-\d+$/.test(id)) return Boolean(executionEvidence(projectRoot, id));
   const observation = snapshot.observations.find((item) => item.id === id);
@@ -2726,7 +2917,7 @@ export interface GoalAuditReadiness {
 const ARTIFACT_INSPECTORS = new Set([
   "file", "readelf", "llvm-readelf", "objdump", "llvm-objdump", "nm", "llvm-nm",
   "strings", "r2", "rabin2", "ghidra", "analyzeheadless", "jadx", "javap",
-  "ilspycmd", "pycdc", "decompyle3", "uncompyle6", "otool", "dumpbin",
+  "ilspycmd", "pycdc", "pycdas", "decompyle3", "uncompyle6", "otool", "dumpbin",
 ]);
 
 function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
@@ -2892,14 +3083,14 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
     }
   }
   // An accepted goal path already independently verifies attacker input, entry, auth,
-  // each handoff and the terminal against source. Requiring a different observation
+  // each handoff and the terminal against source or a witnessed runtime path. Requiring a different observation
   // ID for every coverage axis after that only rewards duplicate notes about the
   // same lines. Unmet goals still need distinct coverage evidence for negative claims.
-  const sourceVerifiedGoal = Boolean(projectRoot && goalStates(snapshot, loop.goals, projectRoot).some((state) => state.met));
+  const verifiedGoal = Boolean(projectRoot && goalStates(snapshot, loop.goals, projectRoot).some((state) => state.met));
   for (const axis of required) {
     const item = coverage.find((entry) => entry.axis === axis);
     if (!item || item.status !== "assessed") continue;
-    if (sourceVerifiedGoal && (axis === "entry" || axis === "auth" || axis === "flow" || axis === "sink")) continue;
+    if (verifiedGoal && (axis === "entry" || axis === "auth" || axis === "flow" || axis === "sink")) continue;
     const otherIds = new Set(coverage.filter((entry) => entry.axis !== axis).flatMap((entry) => entry.evidenceIds));
     if (!item.evidenceIds.some((id) => !otherIds.has(id))) gaps.push(`${axis} 缺少独立证据`);
   }
@@ -3443,7 +3634,7 @@ export function renderSecGoalBrief(
   lines.push("  - `via` —— 明确指定的中间能力必须出现在同一条有证据的组合链里");
   lines.push("  - 首跳必须有可独立核验的外部输入来源；只写一个函数参数不等于攻击者可控");
   lines.push("  - 没有 `assumptions`（[假设] 的跳不算）、没有 `blockers`（被门挡住的不算达成）");
-  lines.push("  - 若目标设定公网可达，需有源码中可定位的路由与入口到终点路径；仅实际部署验证模式还需部署可达性和版本基线");
+  lines.push("  - 若目标设定公网可达，需有源码路由证据或原始产物绑定的动态端点见证；实际部署验证模式还需部署可达性和版本基线");
   lines.push("  - 若目标允许认证绕过，需把认证前绕过发现与后续终点连接成一条链");
   lines.push("");
   lines.push("目标要写成**本次要求的结果**，然后给出同口径的 impact。下面只是字段格式示例，不要把示例当成额外目标：");
@@ -3477,7 +3668,7 @@ export function renderSecGoalBrief(
   lines.push("```");
   lines.push("");
   lines.push("约束会进入**每一轮简报的顶部**，并且印在报告里 —— 声明的边界要能压过「再看一个入口」的冲动。");
-  lines.push("下一轮登记与目标有关的入口、能力起点、控制条件、数据流和终点；仅在目标涉及时追认证边界。公网可达作为静态前提时，核对源码中的路由注册与认证门槛；仅在目标明确要求真实部署验证时，才要求实际部署与版本证据。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
+  lines.push("下一轮登记与目标有关的入口、能力起点、控制条件、数据流和终点；仅在目标涉及时追认证边界。源码目标核对路由注册与认证门槛；编译目标可用原始产物哈希、结构化逐跳证据和 sec_dynamic_verify 的目标侧动态见证。实际部署验证模式另需部署可达性和版本基线。用 `sec_surface` 列位置，用 `sec_research` 维护 coverage 和候选链。");
   lines.push("");
   if (declared.length > 0 || constraints.length > 0) {
     lines.push("--- 已声明 ---");
@@ -3536,6 +3727,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, co
     return lines.join("\n");
   }
   const actionableSourceWork = goalHasActionableSourceWork(snapshot, projectRoot);
+  const hasOriginalArtifacts = Boolean(projectRoot && readTargetManifest(projectRoot)?.artifacts.length);
   const lines: string[] = [];
   lines.push(`--- 目标（${goalTally(states)}）---`);
   if (states.length === 0) {
@@ -3543,6 +3735,8 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, co
   }
   for (const st of states) {
     const g = st.goal;
+    const actionableCompiledWork = hasOriginalArtifacts && snapshot.findings.some((finding) =>
+      finding.impact === g.impact && !finding.pursuitClosed);
     const via = goalRequiredVia(g, snapshot);
     const tag = st.met ? "✅ met" : g.state === "abandoned" ? "⊘ abandoned" : g.state === "blocked" ? "⏸ blocked" : "open";
     const where =
@@ -3555,18 +3749,20 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, co
             : "";
     lines.push(`  ${g.id} [${tag}]  ${g.impact}${via.length ? ` · 经由 ${via.join("、")}` : ""}${g.preAuth === true ? " · 认证前" : g.preAuth === false ? " · 认证后" : ""}${g.publicReach ? ` · 公网入口（${goalExposureMode(g, snapshot) === "verified" ? "实际部署" : "静态前提"}）` : ""}${g.authPath ? ` · 路径 ${g.authPath}` : ""}${g.count > 1 ? ` · ${g.count} 条` : ""}${where}`);
     lines.push(`      ${clip(g.text, 110)}`);
-    if (g.state === "blocked" && actionableSourceWork) lines.push("      已记录的阻塞仍留在历史中，但源码工作未穷尽；继续核查入口、候选点和链路，静态前提不要求真实公网实例。");
+    if (g.state === "blocked" && (actionableSourceWork || actionableCompiledWork)) lines.push(
+      "      已记录的阻塞仍留在历史中；若源码或原始编译产物加授权的动态目标仍可核验，继续逐跳取证，不能把插件缺源码适配当成必须等待操作者。",
+    );
     // What would satisfy it, said at the point of use rather than in a rule the model read in round 1.
-    if (!st.met && (g.state === "open" || (g.state === "blocked" && actionableSourceWork))) {
+    if (!st.met && (g.state === "open" || (g.state === "blocked" && (actionableSourceWork || actionableCompiledWork)))) {
       lines.push(
         `      达成条件：一条 finding 满足 impact=${g.impact}` +
           (g.preAuth !== undefined ? `、preAuth=${g.preAuth}` : "") +
-          (g.publicReach ? (goalExposureMode(g, snapshot) === "verified" ? "、公网入口逐跳路径及部署/版本证据" : "、静态公网前提下的入口逐跳路径") : "") +
+          (g.publicReach ? (goalExposureMode(g, snapshot) === "verified" ? "、公网入口及部署/版本证据" : "、静态或动态的外部入口证据") : "") +
           (g.authPath ? `、认证路径=${g.authPath}` : "") +
-          (via.length ? `、chainOf 与逐跳 path 连接 ${via.join("、")}` : "") +
-          "、攻击者输入来源到结果的可定位 path，且每一跳有两端证据、精确传递变量及源码独立核验" +
+          (via.length ? `、chainOf 与逐跳源码或编译目标路径连接 ${via.join("、")}` : "") +
+          "、攻击者输入来源到结果的可定位 path；源码规则或原始产物哈希、认证证据、两端锚点与 sec_dynamic_verify 的目标侧随机见证均可参与独立核验" +
           "、**无 assumptions**、**无 blockers**" +
-          (g.requireReproduced ? "、且 `verification.verdict === \"reproduced\"`" : ""),
+          (g.requireReproduced ? "、且有当前 `verification.verdict === \"reproduced\"` 或受支持的 GP 动态见证" : ""),
       );
       const nearest = closestToGoal(snapshot, g, projectRoot);
       if (nearest?.gaps.length) {
@@ -3599,7 +3795,7 @@ export function renderGoalBlock(snapshot: TreeSnapshot, projectRoot?: string, co
           "      继续扫清单\*\*不会改变这个结论\*\*。现在做一个决定，而不是再消耗一轮：",
         );
         lines.push(
-          `        · 源码路径已查完且确实需要操作者提供材料 → \`sec_goal block=${g.id} reason="需要什么"\`，` +
+          `        · 源码与编译产物的可核验路径均已查完且确实需要操作者提供材料 → \`sec_goal block=${g.id} reason="需要什么"\`，` +
             "运行会暂停并把话说给操作者",
         );
         lines.push(
@@ -6081,7 +6277,7 @@ export function renderGoalTaskCard(snapshot: TreeSnapshot, round: number, projec
   if (alternatives.length > 0) lines.push(`其它可选方向：${alternatives.slice(0, 2).join("；")}`);
   lines.push("开局先判断是继续、换到另一条证据链，还是补覆盖缺口；必要时先读证据，再用 sec_research 更新 direction、why、next，写明选择依据。任务卡只是建议。");
   if (task && (active || research?.direction)) lines.push("执行此动作时仍在**同一条线**上；若要换线，先把开放链设为 parked/closed 并写 closure，再记录原方向为何结束。");
-  lines.push("完成后用 sec_research 更新交接；目标是否达成仍由源码和记录的逐跳证据判定。");
+  lines.push("完成后用 sec_research 更新交接；目标是否达成由源码路径或原始产物绑定的逐跳证据与独立动态见证判定。");
   return lines.join("\n");
 }
 
@@ -6298,7 +6494,7 @@ export function renderResearchBrief(
       if (states.some((state) => state.met)) {
         lines.push("**目标已有命中记录。现在优先交代审计范围与未解线索，完成后运行才会结束。**");
       } else if (allGoalsSettled(states)) {
-        lines.push("**目标结果虽已标记未证实或放弃，审计范围仍未交代完；继续核对剩余源码，不得报告为已完成。**");
+        lines.push("**目标结果虽已标记未证实或放弃，审计范围仍未交代完；继续核对剩余源码、原始编译产物和登记的攻击面，不得报告为已完成。**");
       }
     }
     if (!snapshot.surfaces.some((item) => item.kind === "entrypoint")) {
@@ -6387,7 +6583,7 @@ export function renderResearchBrief(
     lines.push("| `sec_binary_verify` | 对 x86-64 ELF 直接调用和 rdi 参数逐跳机器核验；间接跳/守卫未知不算证明。 | ");
     lines.push("| `sec_skill` | 按当前语言和问题推荐已安装的 skill，只读取当下需要的一份并记录版本。 | ");
     lines.push("| `sec_source_scan` | 根目录扫描超预算时分目录继续，保留文件指纹；旧分片源码改变后需重扫。 | ");
-    lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置和逐跳证据后再记录 finding。 | ");
+    lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置或原始二进制地址及逐跳证据后再记录 finding。 | ");
     if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("| `sec_delegate_suggest` / `sec_delegate` / `sec_tasks` | 先看可选的具体问题，再有归属地委派、审阅提议；主会话核对后关联正式 O/F/S/E/B，任务完成不等于目标达成。 | ");
     lines.push(
       `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
@@ -7021,6 +7217,10 @@ export function renderSecReport(
   };
   const lines: string[] = [];
   const findings = snapshot.findings;
+  const runtimeProofs = projectRoot ? goalProofsForSnapshot(projectRoot, snapshot) : [];
+  const runtimeMetFindingIds = new Set(projectRoot ? (snapshot.loop?.goals ?? []).flatMap((goal) =>
+    findings.filter((finding) => evaluateGoalEvidence(goal, finding, goal.requireReproduced === true,
+      snapshot, projectRoot).route === "witnessed-runtime").map((finding) => finding.id)) : []);
   const { rated, unrated } = secFindingsBySeverity(snapshot);
   const preAuth = findings.filter((f) => f.preAuth === true).length;
 
@@ -7109,7 +7309,8 @@ export function renderSecReport(
       .filter((x) => !x.endsWith(" 0"))
       .join(" / ");
     const unverified = findings.filter(
-      (f) => !!f.severity && severityRank(f.severity) <= severityRank(PURSUIT_MIN_SEVERITY) && !f.verification,
+      (f) => !!f.severity && severityRank(f.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
+        !f.verification && !runtimeMetFindingIds.has(f.id),
     ).length;
     // A CLOSED PURSUIT IS A CONCLUSION THE OPERATOR SHOULD NOT HAVE TO REDISCOVER. The reason is the run's own
     // account of why that door does not open, and it is the most reusable thing a failed run produces.
@@ -7210,11 +7411,20 @@ export function renderSecReport(
       lines.push("");
       for (const st of states) {
         const g = st.goal;
+        const dynamicMet = st.matched.some((id) => runtimeMetFindingIds.has(id));
         if (g.publicReach) lines.push(lang === "zh"
-          ? `  公网前提：${goalExposureMode(g, snapshot) === "verified" ? "要求真实部署与版本证据" : "静态假设；结论仅针对源码中的路由与认证路径，不代表线上可利用"}`
-          : `  Public exposure: ${goalExposureMode(g, snapshot) === "verified" ? "live deployment and version evidence required" : "source-audit premise; route and authentication path only, not a claim about a live deployment"}`);
+          ? `  公网前提：${goalExposureMode(g, snapshot) === "verified" ? "要求真实部署与版本证据" :
+            dynamicMet ? "动态见证仅证明本次目标端点可达，不代表公网暴露" : "静态假设；结论仅针对源码中的路由与认证路径，不代表线上可利用"}`
+          : `  Public exposure: ${goalExposureMode(g, snapshot) === "verified" ? "live deployment and version evidence required" :
+            dynamicMet ? "the witness proves this endpoint was reachable, not public exposure" : "source-audit premise; route and authentication path only, not a claim about a live deployment"}`);
         if (st.met) {
           lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
+          const witness = runtimeProofs.filter((proof) => proof.goalId === g.id &&
+            st.matched.includes(proof.findingId) && projectRoot && witnessedGoalProofCurrent(projectRoot, proof)).at(-1);
+          if (witness) lines.push(`  动态见证 ${witness.id}：${witness.challengeKind}；` +
+            `${witness.target.host}:${witness.target.port}；原件 ${witness.artifacts.length} 个；` +
+            `认证证据 ${witness.authEvidenceIds.join(", ")}；路径 ${witness.hops.length} 跳。` +
+            `用 sec_show ${witness.id} 查看完整记录。`);
         } else if (g.state === "abandoned") {
           lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? t.goalNoReason));
         } else if (g.state === "inconclusive") {
@@ -7555,9 +7765,14 @@ export function renderSecReport(
     lines.push(t.noneRecorded);
     lines.push("");
   } else {
-    [...rated, ...unrated].forEach((f, i) =>
-      lines.push(...renderSecFinding(f, i + 1, t, lang, fenceLanguage, depthCtx)),
-    );
+    [...rated, ...unrated].forEach((f, i) => {
+      lines.push(...renderSecFinding(f, i + 1, t, lang, fenceLanguage, depthCtx));
+      for (const proof of runtimeProofs.filter((item) => item.findingId === f.id).slice(-2)) {
+        lines.push(`  动态见证 ${proof.id}：${proof.status}；${proof.reason}。` +
+          `目标侧效果与原件哈希另见 sec_show ${proof.id}；E-id 仅锚定工具输出，` +
+          `不能单独证明内部调用语义。`);
+      }
+    });
   }
 
   // ---- what was not read --------------------------------------------------

@@ -77,10 +77,20 @@ function classify(file: string, head: Buffer): ArtifactKind | undefined {
   return undefined;
 }
 
-function sha256(file: string, bytes: number): string | undefined {
-  if (bytes > 50_000_000) return undefined;
-  try { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
-  catch { return undefined; }
+function sha256(file: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    const hash = createHash("sha256");
+    fd = fs.openSync(file, "r");
+    const chunk = Buffer.allocUnsafe(65_536);
+    for (;;) {
+      const length = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (length === 0) break;
+      hash.update(chunk.subarray(0, length));
+    }
+    return hash.digest("hex");
+  } catch { return undefined; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function artifactPriority(file: string, kind: ArtifactKind, objective: string): Pick<TargetArtifact, "role" | "priority" | "priorityReason"> {
@@ -153,7 +163,7 @@ export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective 
       } catch { continue; }
       const kind = classify(relative, head);
       if (DEPENDENCY_FILES.test(entry.name)) {
-        const dependencyHash = sha256(absolute, bytes);
+        const dependencyHash = sha256(absolute);
         dependencyManifests.push({ file: relative, ...(dependencyHash ? { sha256: dependencyHash } : {}) });
       }
       if (language || kind) {
@@ -164,7 +174,7 @@ export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective 
       artifactCount++;
       if (artifacts.length >= 200) { truncated = true; reason = "more than 200 compiled artifacts"; continue; }
       const skill = SKILL_FOR[kind];
-      const fingerprint = sha256(absolute, bytes);
+      const fingerprint = sha256(absolute);
       artifacts.push({ file: relative, kind, ...artifactPriority(relative, kind, objective), bytes, mtimeMs,
         ...(fingerprint ? { sha256: fingerprint } : {}),
         suggestedTool: TOOL_FOR[kind], toolAvailable: toolAvailable(TOOL_FOR[kind]),
@@ -239,7 +249,7 @@ export function targetManifestFresh(projectRoot: string, manifest: TargetManifes
   for (const dependency of manifest.dependencyManifests ?? []) {
     const absolute = inside(dependency.file);
     try {
-      if (!absolute || !dependency.sha256 || sha256(absolute, fs.statSync(absolute).size) !== dependency.sha256) {
+      if (!absolute || !dependency.sha256 || sha256(absolute) !== dependency.sha256) {
         return { fresh: false, reason: `dependency manifest changed or unavailable: ${dependency.file}` };
       }
     } catch { return { fresh: false, reason: `dependency manifest unavailable: ${dependency.file}` }; }
@@ -255,6 +265,6 @@ export function artifactHashMatches(projectRoot: string, file: string, sha: stri
     const absolute = fs.realpathSync(path.resolve(root, file));
     const relative = path.relative(root, absolute);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
-    return sha256(absolute, fs.statSync(absolute).size) === sha;
+    return sha256(absolute) === sha;
   } catch { return false; }
 }

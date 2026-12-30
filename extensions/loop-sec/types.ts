@@ -1211,10 +1211,11 @@ export interface SecLoopDeep {
  * verified as DONE. A goal that cannot be checked by the record is a wish, and a run measured against
  * wishes never ends honestly.
  *
- * For a code audit the deliverable is a finding, so the check is mechanical over the finding's own fields:
- * `impact` (what the attacker gets), `preAuth` (from where), no `assumptions`, no `blockers`. The model
- * records findings; THE LOOP decides whether a goal is met. There is deliberately no "prove the goal" tool —
- * ARTEX has one and guards it fail-closed; not having one at all is stronger.
+ * For a code audit the deliverable is a finding. The loop checks its impact, authentication position,
+ * assumptions and blockers against either a current source path or a separately witnessed runtime proof.
+ * The model records evidence; the loop recomputes whether the goal is met. A GP record from
+ * sec_dynamic_verify is an observed effect plus independently located path evidence, never a model-selected
+ * goal verdict.
  */
 export interface SecGoal {
   id: string;

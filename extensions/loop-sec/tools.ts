@@ -23,7 +23,7 @@ import {
   type SecSurfaceKind,
   type Severity,
 } from "./types.js";
-import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
+import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, submitSecRecon, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 import { readExecutions, runExecution } from "./execution.js";
@@ -33,6 +33,8 @@ import { recordSourceScan } from "./sourceScan.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
+import { readGoalProofs, runWitnessedGoalProof } from "./goalProof.js";
+import { allowDestructiveProbesOf } from "./settings.js";
 import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, taskTargetFresh, AUDIT_ROLES } from "./board.js";
 import { listRuns, loadSecIn, readActiveRun, readTurnClaim } from "./store.js";
 import type { SubagentBridge } from "./subagentBridge.js";
@@ -44,6 +46,10 @@ export { noteSecToolCall, secToolCallCount } from "./activity.js";
 
 function text(value: string, details: Record<string, unknown> = {}): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } {
   return { content: [{ type: "text", text: value }], details };
+}
+
+function toolError(value: string): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: true } {
+  return { content: [{ type: "text", text: value }], details: {}, isError: true };
 }
 
 function projectRootOf(ctx: ExtensionContext): string {
@@ -256,6 +262,58 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         proof.hops.map((hop) => `${hop.from} → ${hop.to}: ${hop.status} — ${hop.reason}`).join("\n") +
         "\nThis does not establish remote reachability, authentication bypass or an exploit effect.",
         { binaryVerificationId: proof.id, status: proof.status });
+    },
+  }));
+  const proofAnchor = Type.Union([
+    Type.Object({ kind: Type.Literal("binary"), file: Type.String(), sha256: Type.String(), address: Type.String() }),
+    Type.Object({ kind: Type.Literal("source"), file: Type.String(), sha256: Type.String(), line: Type.Number() }),
+    Type.Object({ kind: Type.Literal("runtime"), executionId: Type.String() }),
+  ]);
+  pi.registerTool(defineTool({
+    name: "sec_dynamic_verify",
+    label: "Witness a target effect independently of the trigger program's own output",
+    description: "Run an audit client with a fresh nonce and a local proxy to the chosen target. A plugin-owned callback listener checks the target peer and a predeclared effect marker. Store a GP-id with original artifact hashes and typed path hops. This is one evidence route for /goalsec goals, not a proof from PoC stdout alone. The client may use any other available tools while preparing this run.",
+    promptSnippet: "sec_dynamic_verify — witness a remote effect with target traffic, original hashes and B/E/O path evidence",
+    promptGuidelines: [
+      "Prepare the client with any available tools. During this verifier run it must connect to GOALSEC_PROXY_HOST:GOALSEC_PROXY_PORT, not directly to the real target; the proxy forwards to targetHost:targetPort and records traffic.",
+      "The verifier sets GOALSEC_NONCE, GOALSEC_CALLBACK_HOST, GOALSEC_CALLBACK_PORT and (for shell challenges) GOALSEC_PROOF_COMMAND. Have the target execute the fresh proof command and send its output to the callback. A local print by the client cannot satisfy the witness.",
+      "First attach artifactLocation to the F-id from sec_target. Give current original artifact hashes and their absolute deployedPath on the target for shell challenges. The target command returns those hashes with the random calculation. Add typed hops covering the finding address with located B/E/O evidence; authEvidenceIds must include an O-id tied to original-artifact E/B analysis of the authentication boundary.",
+      "Use one exact 0x address per binary anchor; a range belongs in relation. B-ids verify the supported direct calls; E-ids from a real analyzer may locate other endpoints but do not machine-prove every edge.",
+    ],
+    parameters: Type.Object({
+      goalId: Type.String({ description: "Existing G-id whose impact this run tests." }),
+      findingId: Type.String({ description: "Existing F-id with the same impact as the goal." }),
+      authMode: Type.Union([Type.Literal("direct"), Type.Literal("bypass")]),
+      artifacts: Type.Array(Type.Object({ file: Type.String({ description: "Project-relative original artifact from sec_target." }),
+        sha256: Type.String(), deployedPath: Type.Optional(Type.String({ description: "Absolute path on the target host; required for shell challenges." })) })),
+      authEvidenceIds: Type.Array(Type.String({ description: "Current authentication-boundary evidence, including an O-id linked to original-artifact E/B analysis." })),
+      hops: Type.Array(Type.Object({ from: proofAnchor, to: proofAnchor, relation: Type.String(),
+        evidenceIds: Type.Array(Type.String()), capability: Type.Optional(Type.String()) })),
+      targetHost: Type.String({ description: "Actual target endpoint host; the verifier's local proxy connects here." }),
+      targetPort: Type.Number(), callbackHost: Type.String({ description: "IP assigned to this machine that the target can reach for the callback." }),
+      challengeKind: Type.Union([Type.Literal("posix-shell"), Type.Literal("powershell"), Type.Literal("callback")]),
+      program: Type.String({ description: "Client executable; run with a reduced environment and no shell wrapper." }),
+      args: Type.Array(Type.String({ description: "Client argv. The client reads GOALSEC_* environment variables." })),
+      clientFiles: Type.Optional(Type.Array(Type.String({ description: "Additional project-local client script/dependency files to fingerprint." }))),
+      expectedOutput: Type.Optional(Type.String({ description: "Predeclared target-side effect marker for callback/SSRF mode." })),
+      timeoutMs: Type.Optional(Type.Number()), callbackWaitMs: Type.Optional(Type.Number()),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      if (!allowDestructiveProbesOf(ctx.cwd) && looksDestructive([params.program, ...params.args].join(" "))) {
+        return toolError("Dynamic verification refused: allowDestructiveProbes=false for this project; preparation tools remain available");
+      }
+      const result = await runWitnessedGoalProof(projectRootOf(ctx), { ...params, signal });
+      if (!result.ok) return toolError(`Dynamic verification refused: ${result.error}`);
+      const proof = result.value;
+      const goal = loadSec(ctx.cwd).snapshot.loop?.goals?.find((item) => item.id === proof.goalId);
+      const state = goal ? goalStates(loadSec(ctx.cwd).snapshot, [goal], ctx.cwd)[0] : undefined;
+      return text(`${proof.id} · ${proof.status} · ${proof.reason}\n` +
+        `Target traffic: ${proof.witness.proxyConnections} connection(s), ${proof.witness.requestBytes} request byte(s); ` +
+        `callback peer: ${proof.witness.callbackPeer ?? "none"}. ` +
+        `Goal ${proof.goalId}: ${state?.met ? "met by current evidence" : "not yet met; inspect missing entry/auth/path/identity evidence"}.\n` +
+        findingGoalFeedback(ctx.cwd, proof.findingId).join("\n"),
+      { goalProofId: proof.id, status: proof.status, goalMet: state?.met ?? false });
     },
   }));
   pi.registerTool(defineTool({
@@ -1294,18 +1352,23 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         name: "sec_show",
         label: "Open one record in full",
         description:
-          "Return the complete record for an id — F-0001, S-0003 or O-0007 — with nothing truncated. The brief shows only the 30 most recent findings and the 40 most recent clearances; this is how you get the rest, and how you re-read your own earlier work instead of guessing at it. Accepts observation ids too.",
+          "Return the complete record for an id — F-0001, S-0003, O-0007 or a GP-<16hex> goal proof — with nothing truncated. Use it to inspect the evidence and current state behind a brief.",
         promptSnippet: "sec_show — the full record, not the brief's summary",
         promptGuidelines: [
           "Use it when the brief says '…and N more' or when you need a finding's full reasoning/path/PoC rather than the one-line entry.",
           "Use it on an observation id from `sec_recall` when you need the detail the recall line clipped.",
         ],
         parameters: Type.Object({
-          id: Type.String({ description: "F-0001, S-0003 or O-0007." }),
+          id: Type.String({ description: "F-0001, S-0003, O-0007 or GP-<16hex>." }),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
           const root = projectRootOf(ctx);
+          if (/^GP-[a-f0-9]{16}$/.test(params.id)) {
+            const proof = readGoalProofs(root).find((item) => item.id === params.id);
+            return proof ? text(JSON.stringify(proof, null, 2), { kind: "goal-proof" })
+              : text(`${params.id} not found in this run`, { found: false });
+          }
           const snapshot = loadSec(root).snapshot;
           const shown = showRecord(snapshot, params.id ?? "");
           if (!shown) {
@@ -1530,15 +1593,14 @@ pi.registerTool(
     // GOALS — the finish line of a /goalsec run
     // ---------------------------------------------------------------
     //
-    // There is NO "prove the goal" tool, and that is the design. ARTEX has `prove_goal` guarded fail-closed
-    // (a fact proves a goal only when verified and observed); here the model records FINDINGS and the loop
-    // computes whether a goal is met from the finding's own fields. Nothing can be sealed by asserting it.
+    // There is no model-selected goal verdict. Findings and current source or witnessed-runtime records
+    // are evaluated mechanically; sec_dynamic_verify produces evidence, not a "mark goal met" switch.
     pi.registerTool(
       defineTool({
         name: "sec_goal",
         label: "Declare or settle a goal",
         description:
-          "Declare ONE outcome goal for a /goalsec run, or abandon one with a reason. Conditions named by the operator are retained on outcome goals. A required intermediate capability uses via=[impact] and must appear in a connected chain. Matching requires the impact, relevant path evidence, and no unresolved assumptions or blockers. Goal matching is a milestone; the run also accounts for its registered audit scope before completion.",
+          "Declare ONE outcome goal for a /goalsec run, or abandon one with a reason. Conditions named by the operator are retained on outcome goals. A required intermediate capability uses via=[impact] and must appear in a connected chain. Matching accepts current source path evidence or original-artifact-backed witnessed runtime evidence, plus the requested impact and no unresolved assumptions or blockers. Goal matching is a milestone; the run also accounts for its registered audit scope before completion.",
         promptSnippet: "sec_goal — what counts as done",
         promptGuidelines: [
           "A goal is the RESULT, not the process. '确认可控请求触达内部服务' or '沿已发现的 SSRF 找到命令执行链' are goals; '侦察入口' is not.",
@@ -1713,6 +1775,7 @@ export const SEC_TOOL_NAMES = [
   "sec_delegate_suggest",
   "sec_delegate", "sec_tasks",
   "sec_binary_verify",
+  "sec_dynamic_verify",
   "sec_artifact_scope",
   "sec_scope",
   "sec_source_scan",
