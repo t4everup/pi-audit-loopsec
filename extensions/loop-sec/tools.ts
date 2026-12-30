@@ -31,12 +31,14 @@ import { recordSourceScan } from "./sourceScan.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
+import { linkVerificationCurrent, readLinkVerifications, recordLinkVerification, type ArtifactLinkClaim } from "./artifactLinks.js";
 import { readGoalProofs, runWitnessedGoalProof } from "./goalProof.js";
 import { allowDestructiveProbesOf } from "./settings.js";
 import { boardSummary, createAuditTask, readTaskProposals, repairTaskOutbox, reviewProposal, taskFor, taskTargetFresh, AUDIT_ROLES } from "./board.js";
 import { listRuns, loadSecIn, readActiveRun, readTurnClaim } from "./store.js";
 import type { SubagentBridge } from "./subagentBridge.js";
 import { loadSettings } from "./settings.js";
+import { loadMcpCatalog } from "./mcpCatalog.js";
 
 // The activity counter lives in activity.ts, which imports nothing: a test that needs it must not
 // pull in the host SDK through this file. Third time this bit, so the seam is now structural.
@@ -119,6 +121,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
           const tool = manifest?.toolCatalog?.find((item) => item.id === id);
           return { id, available: tool?.available ?? false, capabilities: tool?.capabilities ?? [] };
         }),
+        mcpCandidates: (artifact.mcpCandidates ?? []).map((id) => manifest?.mcpAnalyzers?.find((item) => item.id === id)),
         independentVerifier: artifact.kind === "elf"
           ? "sec_binary_verify supports only x86-64 ELF direct calls and straight-line rdi; check the actual architecture first"
           : "no built-in independent path verifier for this format; use available Pi tools and keep unverified hops unknown",
@@ -281,6 +284,50 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
     Type.Object({ kind: Type.Literal("source"), file: Type.String(), sha256: Type.String(), line: Type.Number() }),
     Type.Object({ kind: Type.Literal("runtime"), executionId: Type.String() }),
   ]);
+  const linkFrom = Type.Union([
+    Type.Object({ kind: Type.Literal("binary"), file: Type.String(), sha256: Type.String(), address: Type.String() }),
+    Type.Object({ kind: Type.Literal("source"), file: Type.String(), sha256: Type.String(), line: Type.Number() }),
+  ]);
+  const linkTo = Type.Object({ kind: Type.Literal("binary"), file: Type.String(), sha256: Type.String(), address: Type.String() });
+  pi.registerTool(defineTool({
+    name: "sec_link_verify",
+    label: "Independently check a cross-file or cross-artifact link",
+    description: "Re-read current originals and use a bounded analyzer to check one precise source/config-to-bytecode, Python bytecode import/call, or ELF import/relocation/export link. An L-id proves only that static link, not external reachability or a complete exploit path. Unsupported forms remain unknown and native tools stay available.",
+    promptSnippet: "sec_link_verify — check a typed link between two current original files",
+    parameters: Type.Object({
+      id: Type.Optional(Type.String({ description: "Read an existing L-id and its current file status." })),
+      kind: Type.Optional(Type.Union([Type.Literal("pyc-config-read"), Type.Literal("pyc-import-call"), Type.Literal("elf-symbol-bind")])),
+      from: Type.Optional(linkFrom), to: Type.Optional(linkTo),
+      literal: Type.Optional(Type.String({ description: "pyc-config-read: literal config filename loaded by the bytecode." })),
+      module: Type.Optional(Type.String({ description: "pyc-import-call: imported module name." })),
+      member: Type.Optional(Type.String({ description: "pyc-import-call: directly called member in that module." })),
+      symbol: Type.Optional(Type.String({ description: "elf-symbol-bind: exact imported/exported symbol." })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.id) {
+        const found = readLinkVerifications(root).find((item) => item.id === params.id);
+        return found ? text(JSON.stringify({ ...found, current: linkVerificationCurrent(root, found) }, null, 2),
+          { linkVerificationId: found.id }) : text(`${params.id} not found in this run`);
+      }
+      if (!params.kind || !params.from || !params.to) return toolError("kind, from and to are required for a new link check");
+      let claim: ArtifactLinkClaim;
+      if (params.kind === "pyc-config-read" && params.from.kind === "source") {
+        claim = { kind: params.kind, from: params.from, to: params.to, literal: params.literal ?? "" };
+      } else if (params.kind === "pyc-import-call" && params.from.kind === "binary") {
+        claim = { kind: params.kind, from: params.from, to: params.to,
+          module: params.module ?? "", member: params.member ?? "" };
+      } else if (params.kind === "elf-symbol-bind" && params.from.kind === "binary") {
+        claim = { kind: params.kind, from: params.from, to: params.to, symbol: params.symbol ?? "" };
+      } else return toolError("link kind and from anchor are incompatible");
+      const verified = recordLinkVerification(root, claim);
+      if (!verified.ok) return toolError(verified.error);
+      const proof = verified.value;
+      return text(`${proof.id} · ${proof.status} · ${proof.reason}\n${proof.checks.join("\n")}\nThis L-id proves a bounded static connection only.`,
+        { linkVerificationId: proof.id, status: proof.status });
+    },
+  }));
   pi.registerTool(defineTool({
     name: "sec_dynamic_verify",
     label: "Witness a target effect independently of the trigger program's own output",
@@ -290,7 +337,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       "Prepare the client with any available tools. During this verifier run it must connect to GOALSEC_PROXY_HOST:GOALSEC_PROXY_PORT, not directly to the real target; the proxy forwards to targetHost:targetPort and records traffic.",
       "The verifier sets GOALSEC_NONCE, GOALSEC_CALLBACK_HOST and GOALSEC_CALLBACK_PORT. Shell adapters supply GOALSEC_PROOF_COMMAND; custom-command supplies GOALSEC_CHALLENGE_JSON with fresh operands and deployed paths. Have the target compute the result and hashes and return them either through its response on the proxied connection or a callback. A local print cannot satisfy the witness.",
       "First attach artifactLocation to the F-id from sec_target. Give current original artifact hashes and their absolute deployedPath on the target for shell challenges. The target command returns those hashes with the random calculation. Add typed hops covering the finding address with located B/E/O evidence; authEvidenceIds must include an O-id tied to original-artifact E/B analysis of the authentication boundary.",
-      "Use one exact 0x address per binary anchor; a range belongs in relation. B-ids verify the supported direct calls; E-ids from a real analyzer may locate other endpoints but do not machine-prove every edge.",
+      "Use one exact 0x address per binary anchor; a range belongs in relation. New cross-artifact hops need a current L-id from sec_link_verify; source-to-source hops need sourceEdge with the exact carrier and kind so the source verifier can check the transition. B-ids verify supported direct calls; E-ids from analyzers, including bound MCP calls, locate endpoints but do not machine-prove an edge.",
     ],
     parameters: Type.Object({
       goalId: Type.String({ description: "Existing G-id whose impact this run tests." }),
@@ -300,7 +347,12 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         sha256: Type.String(), deployedPath: Type.Optional(Type.String({ description: "Absolute path on the target host; required for shell challenges." })) })),
       authEvidenceIds: Type.Array(Type.String({ description: "Current authentication-boundary evidence, including an O-id linked to original-artifact E/B analysis." })),
       hops: Type.Array(Type.Object({ from: proofAnchor, to: proofAnchor, relation: Type.String(),
-        evidenceIds: Type.Array(Type.String()), capability: Type.Optional(Type.String()) })),
+        evidenceIds: Type.Array(Type.String()), capability: Type.Optional(Type.String()),
+        linkVerificationId: Type.Optional(Type.String({ description: "Current L-id for this exact cross-file/artifact hop." })),
+        sourceEdge: Type.Optional(Type.Object({ kind: Type.Union([Type.Literal("call"), Type.Literal("flow"),
+          Type.Literal("storage"), Type.Literal("trigger")]), carrier: Type.String(),
+          transfer: Type.Optional(Type.Object({ product: Type.String(), object: Type.String(),
+            consumption: Type.String(), trigger: Type.Optional(Type.Object({ file: Type.String(), line: Type.Number() })) })) })) })),
       targetHost: Type.String({ description: "Actual target endpoint host; the verifier's local proxy connects here." }),
       targetPort: Type.Number(), callbackHost: Type.Optional(Type.String({ description: "IP assigned to this machine that the target can reach for callbacks; optional for inline response proofs." })),
       challengeKind: Type.Union([Type.Literal("posix-shell"), Type.Literal("powershell"),
@@ -465,6 +517,15 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       noteSecToolCall();
       const root = projectRootOf(ctx);
       const manifest = discoverTarget(root, 8_000, loadSec(root).snapshot.loop?.objective ?? "");
+      const mcp = loadMcpCatalog();
+      const activeTools = new Set((pi as ExtensionAPI & { getActiveTools?: () => string[] }).getActiveTools?.() ?? []);
+      manifest.mcpAnalyzers = mcp.profiles.map((profile) => ({ id: profile.id, label: profile.label,
+        capabilities: profile.capabilities, artifactKinds: profile.artifactKinds,
+        available: activeTools.has(profile.openTool) &&
+          profile.queryTools.every((name) => activeTools.has(name)), toolNames: profile.toolNames }));
+      if (mcp.errors.length) manifest.toolProfileErrors = [...(manifest.toolProfileErrors ?? []), ...mcp.errors];
+      for (const artifact of manifest.artifacts) artifact.mcpCandidates = manifest.mcpAnalyzers
+        .filter((profile) => profile.artifactKinds.includes(artifact.kind)).map((profile) => profile.id);
       let file: string;
       try { file = saveTargetManifest(root, manifest); }
       catch (error) { return text(`Target inventory completed but could not be saved: ${String(error)}`); }
@@ -480,7 +541,11 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
             const tool = manifest.toolCatalog?.find((entry) => entry.id === id);
             return `${id}${tool?.available ? " ✓" : " (not installed)"}`;
           });
-          return `${item.file} [${item.kind}/${item.role}, priority ${item.priority}] sha256=${item.sha256 ?? "not hashed"} → ${item.suggestedTool} ${item.toolAvailable ? "available" : "unavailable"}${item.skill ? ` · skill ${item.skill}` : ""}\n  tool candidates: ${candidates.join(", ") || "none"}${(item.toolCandidates?.length ?? 0) > 6 ? `, +${item.toolCandidates!.length - 6} more in manifest` : ""}`;
+          const mcpCandidates = (item.mcpCandidates ?? []).map((id) => {
+            const tool = manifest.mcpAnalyzers?.find((entry) => entry.id === id);
+            return `${id}${tool?.available ? " ✓" : " (not active)"}`;
+          });
+          return `${item.file} [${item.kind}/${item.role}, priority ${item.priority}] sha256=${item.sha256 ?? "not hashed"} → ${item.suggestedTool} ${item.toolAvailable ? "available" : "unavailable"}${item.skill ? ` · skill ${item.skill}` : ""}\n  CLI candidates: ${candidates.join(", ") || "none"}${(item.toolCandidates?.length ?? 0) > 6 ? `, +${item.toolCandidates!.length - 6} more in manifest` : ""}; MCP candidates: ${mcpCandidates.join(", ") || "none"}`;
         }),
         ...(manifest.artifacts.length > 30 ? [`… ${manifest.artifacts.length - 30} more artifacts in the manifest`] : []),
         ...(manifest.toolCatalog ?? []).filter((tool) => tool.available && (
@@ -488,6 +553,9 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
           tool.sourceLanguages.some((language) => manifest.sourceLanguages[language])))
           .slice(0, 24).map((tool) =>
             `Available tool: ${tool.id} (${tool.command}) — ${tool.mode}; ${tool.capabilities.join(", ")}${tool.usage ? `; ${tool.usage}` : ""}`),
+        ...(manifest.mcpAnalyzers ?? []).filter((profile) => profile.available &&
+          manifest.artifacts.some((artifact) => artifact.mcpCandidates?.includes(profile.id)))
+          .map((profile) => `Available MCP analyzer: ${profile.id} — ${profile.capabilities.join(", ")}; open with ${profile.toolNames[0]}, then use its query tools. MCP results gain run-local E-ids with original hash binding when the database matches this target.`),
         ...manifest.suggestedSkills.map((skill) => `Suggested skill: ${skill}`),
       ];
       return text(lines.join("\n"), { manifestPath: file, artifactCount: manifest.artifactCount, truncated: manifest.truncated });
@@ -1350,14 +1418,14 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         name: "sec_show",
         label: "Open one record in full",
         description:
-          "Return the complete record for an id — F-0001, S-0003, O-0007 or a GP-<16hex> goal proof — with nothing truncated. Use it to inspect the evidence and current state behind a brief.",
+          "Return a full O/F/S/E/B/L/GP record, including current link status and retained MCP output location. Use it to inspect evidence and state behind a brief.",
         promptSnippet: "sec_show — the full record, not the brief's summary",
         promptGuidelines: [
           "Use it when the brief says '…and N more' or when you need a finding's full reasoning/path/PoC rather than the one-line entry.",
           "Use it on an observation id from `sec_recall` when you need the detail the recall line clipped.",
         ],
         parameters: Type.Object({
-          id: Type.String({ description: "F-0001, S-0003, O-0007 or GP-<16hex>." }),
+          id: Type.String({ description: "O/F/S/E/B/L-0001 or GP-<16hex>." }),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
@@ -1366,6 +1434,21 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
             const proof = readGoalProofs(root).find((item) => item.id === params.id);
             return proof ? text(JSON.stringify(proof, null, 2), { kind: "goal-proof" })
               : text(`${params.id} not found in this run`, { found: false });
+          }
+          if (/^E-\d+$/.test(params.id)) {
+            const record = readExecutions(root).find((item) => item.id === params.id);
+            return record ? text(JSON.stringify(record, null, 2), { kind: "execution" })
+              : text(`${params.id} not found in this run`, { found: false });
+          }
+          if (/^B-\d+$/.test(params.id)) {
+            const record = readBinaryVerifications(root).find((item) => item.id === params.id);
+            return record ? text(JSON.stringify(record, null, 2), { kind: "binary-verification" })
+              : text(`${params.id} not found in this run`, { found: false });
+          }
+          if (/^L-\d+$/.test(params.id)) {
+            const record = readLinkVerifications(root).find((item) => item.id === params.id);
+            return record ? text(JSON.stringify({ ...record, current: linkVerificationCurrent(root, record) }, null, 2),
+              { kind: "artifact-link" }) : text(`${params.id} not found in this run`, { found: false });
           }
           const snapshot = loadSec(root).snapshot;
           const shown = showRecord(snapshot, params.id ?? "");
@@ -1773,6 +1856,7 @@ export const SEC_TOOL_NAMES = [
   "sec_delegate_suggest",
   "sec_delegate", "sec_tasks",
   "sec_binary_verify",
+  "sec_link_verify",
   "sec_dynamic_verify",
   "sec_artifact_scope",
   "sec_scope",

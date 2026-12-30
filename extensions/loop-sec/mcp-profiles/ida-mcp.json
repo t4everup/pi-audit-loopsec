@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "ida-mcp",
+  "label": "Hex-Rays IDA MCP",
+  "description": "Open original binaries in a headless IDA worker and query functions, addresses, xrefs and pseudocode through OMP MCP tools.",
+  "toolNames": ["ida_open_database", "ida_execute_python", "ida_reference", "ida_list_databases", "ida_save_database", "ida_close_database"],
+  "artifactKinds": ["elf", "pe", "ida"],
+  "capabilities": ["binary.disassemble", "binary.functions", "binary.xrefs", "binary.cfg", "binary.decompile"],
+  "openTool": "ida_open_database",
+  "queryTools": ["ida_execute_python"],
+  "closeTool": "ida_close_database",
+  "pathArg": "path",
+  "instanceArg": "instance_id",
+  "setCurrentArg": "set_current",
+  "skills": ["binary-exploitation-methodology"]
+}

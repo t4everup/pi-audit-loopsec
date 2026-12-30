@@ -24,12 +24,18 @@ export interface GoalProofHop {
   relation: string;
   evidenceIds: string[];
   capability?: string;
+  /** New proofs cite an independently checked L-id for every cross-file/artifact jump. */
+  linkVerificationId?: string;
+  /** Source-to-source hops use the same bounded call/flow rules as findings. */
+  sourceEdge?: { kind: "call" | "flow" | "storage" | "trigger"; carrier: string;
+    transfer?: { product: string; object: string; consumption: string;
+      trigger?: { file: string; line: number } } };
 }
 
 export interface GoalProofArtifact { file: string; sha256: string; deployedPath?: string }
 
 export interface WitnessedGoalProof {
-  version: 1;
+  version: 1 | 2;
   id: string;
   at: string;
   goalId: string;
@@ -145,6 +151,17 @@ function validAnchor(anchor: GoalProofAnchor): boolean {
     : anchor.kind === "source" && Number.isInteger(anchor.line) && anchor.line > 0;
 }
 
+function validSourceEdge(value: GoalProofHop["sourceEdge"]): boolean {
+  if (value === undefined) return true;
+  if (!value || !["call", "flow", "storage", "trigger"].includes(value.kind) ||
+      typeof value.carrier !== "string" || !value.carrier.trim() || value.carrier.length > 256) return false;
+  const transfer = value.transfer;
+  return !transfer || typeof transfer.product === "string" && typeof transfer.object === "string" &&
+    typeof transfer.consumption === "string" &&
+    (!transfer.trigger || typeof transfer.trigger.file === "string" &&
+      Number.isSafeInteger(transfer.trigger.line) && transfer.trigger.line > 0);
+}
+
 function validateInput(projectRoot: string, input: WitnessedGoalProofInput): string | undefined {
   const snapshot = loadSec(projectRoot).snapshot;
   const goal = snapshot.loop?.goals?.find((item) => item.id === input.goalId);
@@ -177,7 +194,9 @@ function validateInput(projectRoot: string, input: WitnessedGoalProofInput): str
       input.hops.some((hop) => !hop || !validAnchor(hop.from) || !validAnchor(hop.to) ||
         typeof hop.relation !== "string" || !hop.relation.trim() || hop.relation.length > 500 ||
         !Array.isArray(hop.evidenceIds) || hop.evidenceIds.length < 1 || hop.evidenceIds.length > 12 ||
-        hop.evidenceIds.some((id) => !/^(?:B|E|O)-\d+$/.test(id)))) {
+        hop.evidenceIds.some((id) => !/^(?:B|E|O)-\d+$/.test(id)) ||
+        hop.linkVerificationId !== undefined && !/^L-\d+$/.test(hop.linkVerificationId) ||
+        !validSourceEdge(hop.sourceEdge))) {
     return "hops need current typed endpoints, a relation and located B/E/O evidence IDs";
   }
   if (!input.hops.some((hop) => [hop.from, hop.to].some((anchor) => anchor.kind === "binary" &&
@@ -231,7 +250,7 @@ export function readGoalProofs(projectRoot: string, runDir?: string): WitnessedG
 function validProofRecord(item: unknown): item is WitnessedGoalProof {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
   const p = item as Partial<WitnessedGoalProof>;
-  return p.version === 1 && typeof p.id === "string" && /^GP-[a-f0-9]{16}$/.test(p.id) &&
+  return (p.version === 1 || p.version === 2) && typeof p.id === "string" && /^GP-[a-f0-9]{16}$/.test(p.id) &&
     (p.kind === "runtime-callback" || p.kind === "runtime-response") &&
     typeof p.goalId === "string" && typeof p.findingId === "string" &&
     typeof p.impact === "string" && (p.authMode === "direct" || p.authMode === "bypass") &&
@@ -241,7 +260,9 @@ function validProofRecord(item: unknown): item is WitnessedGoalProof {
     p.artifacts.every((a) => a && typeof a.file === "string" && typeof a.sha256 === "string" && SHA256.test(a.sha256)) &&
     Array.isArray(p.authEvidenceIds) && Array.isArray(p.hops) && p.hops.length <= 24 &&
     p.hops.every((hop) => hop && validAnchor(hop.from) && validAnchor(hop.to) &&
-      typeof hop.relation === "string" && Array.isArray(hop.evidenceIds)) &&
+      typeof hop.relation === "string" && Array.isArray(hop.evidenceIds) &&
+      (hop.linkVerificationId === undefined || /^L-\d+$/.test(hop.linkVerificationId)) &&
+      validSourceEdge(hop.sourceEdge)) &&
     typeof p.target?.host === "string" && Number.isInteger(p.target.port) &&
     typeof p.target.connectedIp === "string" && net.isIP(p.target.connectedIp) !== 0 &&
     Array.isArray(p.target.resolvedIps) && p.target.resolvedIps.every((address) => typeof address === "string") &&
@@ -271,7 +292,7 @@ export function goalProofsForSnapshot(projectRoot: string, snapshot: TreeSnapsho
 export function witnessedGoalProofCurrent(projectRoot: string, proof: WitnessedGoalProof): boolean {
   if (!validProofRecord(proof)) return false;
   const manifest = readTargetManifest(projectRoot);
-  return proof.status === "supported" && proof.version === 1 &&
+  return proof.status === "supported" && (proof.version === 1 || proof.version === 2) &&
     (proof.kind === "runtime-callback" || proof.kind === "runtime-response") &&
     Array.isArray(proof.artifacts) && proof.artifacts.length > 0 && proof.artifacts.every((item) =>
       manifest?.artifacts.some((original) => original.file === item.file && original.sha256 === item.sha256) &&
@@ -457,7 +478,7 @@ export async function runWitnessedGoalProof(projectRoot: string, input: Witnesse
     programSha256 && currentArtifacts && currentInputs);
   const finding = loadSec(projectRoot).snapshot.findings.find((item) => item.id === input.findingId)!;
   const proof: WitnessedGoalProof = {
-    version: 1, id, at: nowIso(), goalId: input.goalId, findingId: input.findingId,
+    version: 2, id, at: nowIso(), goalId: input.goalId, findingId: input.findingId,
     kind: viaResponse ? "runtime-response" : "runtime-callback",
     impact: finding.impact ?? "unknown", authMode: input.authMode,
     challengeKind: input.challengeKind,

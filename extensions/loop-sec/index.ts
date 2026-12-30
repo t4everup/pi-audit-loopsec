@@ -79,6 +79,7 @@ import { noteSecToolCall } from "./activity.js";
 import { recordToolResult, suggestExistingPaths, toolResultsForRound } from "./toolTrace.js";
 import { recordUsage, usageTokensForRound } from "./usage.js";
 import { recordExternalBashResult } from "./execution.js";
+import { recordMcpToolResult } from "./mcpEvidence.js";
 import { SubagentBridge } from "./subagentBridge.js";
 import { boardSummary, tasksWaiting } from "./board.js";
 import { redactSecrets } from "./redaction.js";
@@ -242,6 +243,7 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
         isError: event.isError,
         });
         let bashEvidence: string | undefined;
+        let mcpEvidence: string | undefined;
         let readHint: string | undefined;
         if (event.toolName === "read" && event.isError && typeof event.input.path === "string" &&
             event.content.some((part) => part.type === "text" && /ENOENT|no such file/i.test(part.text))) {
@@ -261,6 +263,14 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
             isError: event.isError });
           if (recorded.ok) bashEvidence = recorded.value.id;
         }
+        if (event.toolName !== "bash" && !event.toolName.startsWith("sec_")) {
+          const recorded = recordMcpToolResult(ctx.cwd, pending.dir, { toolName: event.toolName,
+            toolCallId: event.toolCallId, input: event.input, content: event.content,
+            details: event.details, structuredContent: event.structuredContent,
+            isError: event.isError, sessionId: ctx.sessionManager?.getSessionId?.(),
+            ...(round !== undefined && round !== null ? { round } : {}) });
+          if (recorded?.ok) mcpEvidence = recorded.value.id;
+        }
         if (round !== undefined && round !== null) {
           const key = claimKey(ctx.cwd, pending.dir, round);
           const previous = roundToolCounts.get(key);
@@ -272,8 +282,9 @@ export default function loopsecExtension(pi: ExtensionAPI, bridgeOverride?: Suba
             ctx.abort();
           }
         }
-        if (bashEvidence || readHint) return { content: [...event.content,
+        if (bashEvidence || mcpEvidence || readHint) return { content: [...event.content,
           ...(bashEvidence ? [{ type: "text" as const, text: `Audit execution evidence: ${bashEvidence} (use executionIds=["${bashEvidence}"] when relevant).` }] : []),
+          ...(mcpEvidence ? [{ type: "text" as const, text: `Audit MCP evidence: ${mcpEvidence} (original-file binding is recorded only when the current target was identified; inspect with sec_show before citing).` }] : []),
           ...(readHint ? [{ type: "text" as const, text: readHint }] : [])],
           ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}) };
       }

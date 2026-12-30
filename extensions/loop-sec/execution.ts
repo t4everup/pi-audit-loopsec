@@ -21,8 +21,20 @@ export interface ExecutionInput {
 export interface ExecutionRecord {
   id: string;
   at: string;
-  source?: "sec_exec" | "pi-bash";
+  source?: "sec_exec" | "pi-bash" | "mcp-tool";
   toolCallId?: string;
+  /** Native MCP tool identity; a profile binds a successful query to a prior open call. */
+  toolName?: string;
+  toolProfileId?: string;
+  toolProfileSha256?: string;
+  toolInput?: string;
+  toolInputSha256?: string;
+  sessionId?: string;
+  mcpInstanceId?: string;
+  mcpSetCurrent?: boolean;
+  boundFromEvidenceId?: string;
+  /** SHA-256 of the retained, redacted output file when one exists. */
+  outputFileSha256?: string;
   /** Active audit round when this tool ran; absent on legacy records. */
   round?: number;
   purpose: ExecutionPurpose;

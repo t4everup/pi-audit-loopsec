@@ -22,6 +22,8 @@ export interface TargetArtifact {
   sha256?: string;
   /** Data-driven alternatives, including supporting tools and unavailable profiles. */
   toolCandidates?: string[];
+  /** MCP analyzers exposed by the current OMP session, filled by sec_target. */
+  mcpCandidates?: string[];
   /** Legacy summary fields, now derived from the first usable primary profile. */
   suggestedTool: string;
   toolAvailable: boolean;
@@ -40,6 +42,8 @@ export interface TargetManifest {
   dependencyManifests: { file: string; sha256?: string }[];
   /** Snapshot of the installed tools and their plugin-shipped JSON profiles. */
   toolCatalog?: DiscoveredTool[];
+  mcpAnalyzers?: { id: string; label: string; capabilities: string[]; artifactKinds: string[];
+    available: boolean; toolNames: string[] }[];
   toolProfileErrors?: string[];
   optionalScanners: Record<string, boolean>;
   artifactCount: number;

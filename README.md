@@ -70,19 +70,21 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 | 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_source_scan` |
 | 目标与研究状态 | `sec_goal`、`sec_constraint`、`sec_research` |
 | 攻击面与事实 | `sec_surface`、`sec_observe`、`sec_clear`、`sec_reopen`、`sec_dig` |
-| 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_dynamic_verify` |
+| 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_link_verify`、`sec_dynamic_verify` |
 | 子任务 | `sec_delegate_suggest`、`sec_delegate`、`sec_tasks` |
 | 范围与回读 | `sec_scope`、`sec_artifact_scope`、`sec_recall`、`sec_show`、`sec_escalate` |
 
-主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`B-id` 为二进制内部路径核验，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
+主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`B-id` 为二进制内部路径核验，`L-id` 为跨文件/跨产物静态连接核验，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
 
-`sec_exec` 以 argv 运行本地程序，保存命令、原始输入文件哈希、输出和生成产物。原生 bash 与 MCP 工具仍可使用；插件被动记录工具结果，不替宿主增加工具白名单。`allowCommandProbes` 只控制插件专用的命令/动态探测工具，不控制 OMP/Pi 的其他工具。`allowDestructiveProbes` 是这些专用探测工具的独立设置。
+`sec_exec` 以 argv 运行本地程序，保存命令、原始输入文件哈希、输出和生成产物。原生 bash 与 MCP 工具仍可使用；插件不替宿主增加工具白名单。配置了 MCP 描述文件的分析工具结果也会获得运行目录内的 E-id。例如 IDA MCP 的 `ida_open_database` 必须匹配当前目标清单中的原件，随后同一 OMP 会话的 `ida_execute_python` 才可继承其哈希与实例绑定。关闭实例、换会话或原件变化会使后续结果失去该绑定。完整输出按保留预算复制到运行目录，`sec_show <E-id>` 可查看记录；没有原件绑定的输出仍可阅读，但不能作为目标路径证明。`allowCommandProbes` 只控制插件专用的命令/动态探测工具，不控制 OMP/Pi 的其他工具。`allowDestructiveProbes` 是这些专用探测工具的独立设置。
 
 ### 目标验收边界
 
 目标是否达成由已记录发现和当前原件重新计算。源码路线检查目标影响类型、外部输入、入口与认证条件、逐跳传递、实际效果，以及是否仍有 `assumptions` 或 `blockers`。源文件或引用位置变化后，旧证据会失效。
 
-编译产物可记录原件 SHA-256 和精确地址。`sec_binary_verify` 当前只能独立核对 **x86-64 ELF 的直接调用与有限的 `rdi` 传递**，其 `B-id` 不证明外部可达、认证状态或完整漏洞。`sec_dynamic_verify` 可把目标侧随机挑战的响应或回连与原件、认证边界和类型化路径绑定为 `GP-id`；没有可检查的效果、地址或逐跳证据时仍保持未知。反编译文本与扫描器输出属于调查材料，不能直接替代原始产物证据。
+编译产物可记录原件 SHA-256 和精确地址。`sec_binary_verify` 当前只能独立核对 **x86-64 ELF 的直接调用与有限的 `rdi` 传递**，其 `B-id` 不证明外部可达、认证状态或完整漏洞。`sec_link_verify` 会重新读取原件，使用有界分析器核对三种静态连接：配置文件到 Python 字节码读取、两个 Python 字节码模块的直接导入调用、两个 ELF 的导入/重定位/导出符号连接；生成 `L-id`，并在文件变化后失效。ELF 的实际调用点还需相应 `B-id`，静态符号连接本身不证明运行时加载的是哪份库。
+
+`sec_dynamic_verify` 可把目标侧随机挑战的响应或回连与原件、认证边界和类型化路径绑定为 `GP-id`。新生成的 GP 记录为 v2：源码到源码的跳需要可独立检查的 `sourceEdge`；跨文件或产物的跳需要对应当前原件的 `linkVerificationId=L-id`。旧 v1 记录仍可读取，不会被自动改写。没有可检查的效果、地址或逐跳证据时目标保持未知。反编译文本与扫描器输出属于调查材料，不能直接替代原始产物证据。
 
 源码候选扫描与语言验证器都是有界能力：能提示可能的入口和危险点，不能保证覆盖任意框架、间接调用或所有语言。需要全面范围的目标可用 `sec_scope` 逐项记录模块与类别的审查结果；命中一条发现不会自动关闭其余范围。
 
@@ -92,7 +94,7 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 新增与现有目标类型匹配的 CLI 时，复制一份描述文件、修改字段、提交推送，然后执行 `omp plugin upgrade pi-audit-loopsec` 并新开会话。工具在安装副本中的手工改动会被升级覆盖。描述文件需要 `schemaVersion`、与文件名一致的 `id`、`executables`、`artifactKinds` 或 `sourceLanguages`、`capabilities`、`mode`、`analysisRole`、`priority`、`outputFormats` 和 `skills`；可选 `usage` 和 `inputOptions`。可参考 [radare2.json](extensions/loop-sec/tool-profiles/radare2.json)。`sec_target` 会报告格式错误的配置。
 
-OMP 的 MCP 工具由各自的 MCP 插件或连接提供，与这些 CLI JSON 分开。例如安装官方 IDA MCP 后，模型可在 OMP 会话中使用 `ida_open_database` 等工具；`/goalsec` 当前不会强制它优先使用 IDA MCP。新的目标文件类型或新的独立证明规则仍需代码适配。
+OMP 的 MCP 工具由各自的 MCP 插件或连接提供。插件的 MCP 分析器绑定描述位于 `extensions/loop-sec/mcp-profiles/*.json`；`sec_target` 读取 OMP 当前激活的工具名，展示与目标产物匹配的 MCP 候选。例如官方 IDA MCP 的 `ida_open_database` 和 `ida_execute_python` 可形成绑定原件的 E-id。主模型按证据缺口自行选择工具；描述文件不是强制调度或工具白名单。新增同类 MCP 分析器可用 JSON 声明其打开、查询、关闭和实例参数；新的目标文件类型或独立证明规则仍需代码适配。
 
 ## 子 agent
 
@@ -113,6 +115,7 @@ OMP 版提供五个按问题分工的角色：`source-flow`（源码入口与数
     target-manifest.json         源码、编译产物与工具清单
     executions.jsonl             E-id 执行记录
     binary-verifications.jsonl   B-id 内部路径记录（使用时）
+    artifact-links.jsonl          L-id 跨文件/跨产物连接记录（使用时）
     goal-proofs.jsonl            GP-id 动态见证（使用时）
     tool-events.jsonl            被动工具结果摘要
     SEC-REPORT.md                当前报告
