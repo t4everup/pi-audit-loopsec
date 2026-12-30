@@ -37,7 +37,8 @@ test("OMP native task binds one D-id and stores a proposal without accepting it"
   assert.equal(taskFor(root, ".", queued.taskId)?.state, "running");
   bridge.onToolResult({ toolName: "task", toolCallId: "omp-task-call", details: { results: [{ agent: "source-flow",
     exitCode: 0, resolvedModel: "tg-newapi/qax-deepseek-v4.1-flash:high",
-    resolvedModelIdentity: { provider: "tg-newapi", id: "qax-deepseek-v4.1-flash" }, requests: 2, tokens: 500,
+    resolvedModelIdentity: { provider: "tg-newapi", id: "qax-deepseek-v4.1-flash" },
+    resolvedThinkingLevel: "high", requests: 2, tokens: 500,
     output: "Structured child result without secrets",
     structuredOutput: { data: { claim: "The local handler reads its argument", claimScope: "internal-flow",
       verdict: "unresolved", summary: "The caller outside this file remains unknown",
@@ -47,7 +48,8 @@ test("OMP native task binds one D-id and stores a proposal without accepting it"
   const task = taskFor(root, ".", queued.taskId);
   assert.equal(task?.state, "completed");
   assert.equal(task?.actualModel, "tg-newapi/qax-deepseek-v4.1-flash");
-  assert.equal(task?.modelAttribution, "matched");
+  assert.equal(task?.modelAttribution, "reported");
+  assert.equal(task?.actualThinkingLevel, "high");
   const proposal = readTaskProposals(root, ".", queued.taskId).proposals[0];
   assert.ok(proposal);
   assert.ok(fs.existsSync(path.join(root, ".pi-loopsec", "blackboard", "sessions", queued.taskId, "omp-task-output.txt")));
@@ -58,6 +60,32 @@ test("OMP native task binds one D-id and stores a proposal without accepting it"
   assert.equal(reviewProposal(root, ".", proposal.proposalId, "accepted", [evidence.value.id],
     "The main session checked the exact original line; the external caller remains unresolved").ok, true);
   assert.equal(loadSec(root).snapshot.proposalReviews.length, 1);
+});
+
+test("OMP role model overrides remain configurable without a goalsec code edit", async () => {
+  const { root, goalId } = fixture();
+  const bridge = new OmpNativeBridge();
+  const created = createAuditTask(root, ".", "parent-session", { role: "skeptic", goalId,
+    question: "Challenge the synthetic external entry", targetFiles: ["service.c"], evidenceIds: [], constraints: [] });
+  if (!created.ok) return assert.fail(created.error);
+  const queued = await bridge.spawn(root, "parent-session", created.value);
+  assert.equal(queued.expectedModel, undefined);
+  const args = JSON.parse(queued.note!.slice(queued.note!.indexOf("{"), queued.note!.lastIndexOf("}") + 1));
+  const ctx = { cwd: root, agent: { kind: "main" }, sessionManager: { getSessionId: () => "parent-session" } };
+  bridge.onToolCall({ toolName: "task", toolCallId: "alternate-model", input: args }, ctx);
+  bridge.onToolResult({ toolName: "task", toolCallId: "alternate-model", details: { results: [{ agent: "skeptic",
+    exitCode: 0, resolvedModel: "free-gpt/gpt-6.2-sol:xhigh",
+    resolvedModelIdentity: { provider: "free-gpt", id: "gpt-6.2-sol" }, resolvedThinkingLevel: "xhigh",
+    structuredOutput: { data: { claim: "A local handler is not an external entry", claimScope: "external-entry",
+      verdict: "unresolved", summary: "No external caller was supplied", locations: [{ file: "service.c", line: 1,
+        claim: "local handler only" }], missing: ["external caller"], nextQuestions: [], artifactPaths: [] } },
+  }] } }, ctx);
+  const task = taskFor(root, ".", queued.taskId);
+  assert.equal(task?.state, "completed");
+  assert.equal(task?.actualModel, "free-gpt/gpt-6.2-sol");
+  assert.equal(task?.actualThinkingLevel, "xhigh");
+  assert.equal(task?.modelAttribution, "reported");
+  assert.equal(readTaskProposals(root, ".", queued.taskId).proposals.length, 1);
 });
 
 test("OMP bridge does not invent a child run when the native task was never called", async () => {

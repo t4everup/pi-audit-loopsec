@@ -97,7 +97,22 @@ The main Pi session stays in its normal `~/.pi/agent/sessions/` directory. `exp-
 
 ### OMP native task variant
 
-The same package has a separate `omp.extensions` entry at `extensions/loop-sec/omp.ts`. OMP uses its native blocking `task` agents from this package's `agents/` directory; it does not load `pi-subagents`. The five roles use the currently configured OMP selector `tg-newapi/qax-deepseek-v4.1-flash`. To install from a checkout, run `omp plugin link /absolute/path/to/pi-audit-loopsec`, then `node scripts/install-omp-skills.mjs` to copy the existing Pi audit skills into `~/.omp/agent/skills` without changing the Pi originals. Run the skill installer with `--dry-run` first to inspect conflicts. Open a fresh OMP session after linking; an existing session keeps its loaded extension code.
+The same package has a separate `omp.extensions` entry at `extensions/loop-sec/omp.ts`. OMP uses its native blocking `task` agents from this package's `agents/` directory; it does not load `pi-subagents`. The five roles default to the installed OMP selector `tg-newapi/qax-deepseek-v4.1-flash`. To install from a checkout, run `omp plugin link /absolute/path/to/pi-audit-loopsec`, then `node scripts/install-omp-skills.mjs` to copy the existing Pi audit skills into `~/.omp/agent/skills` without changing the Pi originals. Run the skill installer with `--dry-run` first to inspect conflicts. Open a fresh OMP session after linking; an existing session keeps its loaded extension code.
+
+Choose each child's model and thinking level in `~/.omp/agent/config.yml`; OMP's `task.agentModelOverrides` takes precedence over the role file's `model`. For example:
+
+```yaml
+task:
+  agentModelOverrides:
+    source-flow: "tg-newapi/qax-deepseek-v4.1-flash:medium"
+    reverse: "free-gpt/gpt-6.2-sol:high"
+    chain: "free-gpt/gpt-6.2-sol:xhigh"
+    skeptic: "tg-newapi/qax-deepseek-v4.1-flash:high"
+    exp-builder: "free-gpt/gpt-6.2-sol:high"
+  capEffortAtParent: false
+```
+
+`capEffortAtParent` defaults to `true`; set it to `false` only when children should be allowed to use a higher thinking level than the parent. `task.enableEffort` defaults to `false`, so task calls normally do not expose a per-call `effort` field. Check available selectors and supported levels with `omp models tg-newapi --json` or `omp models free-gpt --json`. OMP resolves the model at task dispatch; goalsec records the actual model and thinking level reported by OMP without overriding the user's choice. A user or project `.omp/agents/<role>.md` can also replace the package role definition when different tools or prompt instructions are needed.
 
 In OMP, `sec_delegate` records a D-id and returns exact arguments for the native `task` tool. The main model calls `task` with those arguments; the role runs inline and returns one structured proposition. The bridge checks the task call, original target stamps and actual model, records a valid result as an unaccepted P-id, and copies the child result text into this run's `blackboard/sessions/<D-id>/`. The main auditor still checks original evidence before accepting a proposal. If the native task is not invoked, the D-id becomes blocked rather than waiting forever. OMP itself controls its native subagent transcript storage; the project-local copy is the goalsec audit artifact, not a claim that OMP's internal session file was relocated.
 

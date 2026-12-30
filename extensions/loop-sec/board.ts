@@ -174,7 +174,7 @@ export function recordTask(projectRoot: string, runDir: string, task: AuditTask)
 }
 
 export function updateTask(projectRoot: string, runDir: string, taskId: string,
-  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "nativeToolCallId" | "asyncDir" | "expectedModel" | "requestedModel" | "actualModel" |
+  patch: Partial<Pick<AuditTask, "state" | "subagentRunId" | "nativeToolCallId" | "asyncDir" | "expectedModel" | "requestedModel" | "actualModel" | "actualThinkingLevel" |
     "childReportedState" | "modelAttribution" | "childTokens" | "childCostUsd" | "childToolCount" | "childTurnCount" |
     "stopRequestedAt" | "stopAcknowledgedAt" | "stopAttemptCount" | "terminalProof" | "note">>): BoardResult<AuditTask> {
   const prior = taskFor(projectRoot, runDir, taskId);
@@ -558,7 +558,8 @@ export function boardSummary(projectRoot: string, runDir: string, focusTaskId?: 
     return { ok: true, value: { version: 1, runDir, revision,
       task: { taskId: task.taskId, role: task.role, state: task.state, targetRef: task.targetRef,
         childReportedState: task.childReportedState, expectedModel: task.expectedModel,
-        actualModel: task.actualModel, modelAttribution: task.modelAttribution, note: task.note },
+        actualModel: task.actualModel, actualThinkingLevel: task.actualThinkingLevel,
+        modelAttribution: task.modelAttribution, note: task.note },
       proposal: { ...proposal, claim: proposal.claim ?? proposal.summary.slice(0, 200),
         claimScope: proposal.claimScope ?? "legacy-unspecified", stale,
         review: reviewed.get(proposal.proposalId) ?? null },

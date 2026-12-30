@@ -10,7 +10,6 @@ import type { AuditTask, AuditProposal, AuditAgentRole } from "./types.js";
 type ToolEvent = { toolName?: string; toolCallId?: string; input?: unknown; details?: unknown;
   structuredContent?: unknown; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
 type TaskContext = { cwd: string; agent?: { kind?: string }; sessionManager?: { getSessionId?: () => string } };
-const MODEL = "tg-newapi/qax-deepseek-v4.1-flash";
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -64,7 +63,9 @@ export class OmpNativeBridge {
     const native = { context: `Audited goalsec run ${task.runDir}. Use only the assigned original files and goal.`,
       tasks: [{ name, agent: task.role, task: prompt }] };
     const note = `Call OMP's native task tool once with these arguments: ${JSON.stringify(native)}. The configured agent is blocking; inspect sec_tasks after it returns.`;
-    updateTask(projectRoot, task.runDir, task.taskId, { expectedModel: MODEL, note });
+    // OMP resolves task.agentModelOverrides before agent frontmatter. Its native result
+    // is the authority for the actual model; this bridge must not pin a stale default.
+    updateTask(projectRoot, task.runDir, task.taskId, { note });
     return taskFor(projectRoot, task.runDir, task.taskId) ?? task;
   }
 
@@ -130,7 +131,10 @@ export class OmpNativeBridge {
         const childReportedState = event.isError || result.error || result.exitCode !== undefined && result.exitCode !== 0
           ? "failed" : "complete";
         const actualModel = modelName(result.resolvedModelIdentity) ?? modelName(result.resolvedModel);
-        const modelAttribution = !actualModel ? "unknown" : actualModel === task.expectedModel ? "matched" : "mismatched";
+        const modelAttribution = !actualModel ? "unknown"
+          : !task.expectedModel ? "reported" : actualModel === task.expectedModel ? "matched" : "mismatched";
+        const actualThinkingLevel = typeof result.resolvedThinkingLevel === "string"
+          ? result.resolvedThinkingLevel : undefined;
         let proposalNote = "";
         const proposal = proposalData(result);
         if (proposal && childReportedState === "complete" && taskTargetFresh(ctx.cwd, task)) {
@@ -149,12 +153,14 @@ export class OmpNativeBridge {
           });
           proposalNote = posted.ok ? `P-id ${posted.value.proposalId} awaits main review` : `proposal rejected: ${posted.error}`;
         } else proposalNote = "no structured proposal; inspect native task output and original evidence";
-        const state = childReportedState === "failed" ? "failed" : modelAttribution === "matched" ? "completed" : "blocked";
+        const state = childReportedState === "failed" ? "failed"
+          : modelAttribution === "matched" || modelAttribution === "reported" ? "completed" : "blocked";
         updateTask(ctx.cwd, run.dir, task.taskId, { state, childReportedState, modelAttribution,
           ...(actualModel ? { actualModel } : {}),
+          ...(actualThinkingLevel ? { actualThinkingLevel } : {}),
           ...(typeof result.requests === "number" ? { childTurnCount: result.requests } : {}),
           ...(typeof result.tokens === "number" ? { childTokens: result.tokens } : {}),
-          note: `OMP native task ${childReportedState}; ${proposalNote}${archivedOutput ? `; output copy ${archivedOutput}` : ""}${modelAttribution !== "matched" ? `; model attribution ${modelAttribution}` : ""}` });
+          note: `OMP native task ${childReportedState}; ${proposalNote}${archivedOutput ? `; output copy ${archivedOutput}` : ""}; model attribution ${modelAttribution}${actualThinkingLevel ? `; thinking ${actualThinkingLevel}` : ""}` });
       }
     }
   }

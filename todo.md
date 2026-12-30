@@ -480,3 +480,9 @@ A-007 的 1–6 项已经按顺序落地：可选单轮时间/token/工具调用
 **已完成验证与边界**：TypeScript `npm run check` 和仓库 39 个 Node 测试文件通过，包含 OMP D/P 正反、同角色批次归属、主轮次隔离、技能路由与 Pi 回归。OMP 原生子任务采用同步结构化交接，当前不提供 Pi 版异步 checkpoint/outbox 的实时增量能力；OMP 自己保存的子会话内部记录仍由 OMP 管理，项目目录保存 goalsec 的结果副本，不能宣称内部 session 文件被重定向。OMP 原生 task 的取消/进程终止证明也不能等同于 Pi RPC，报告保持 unknown。完整真实项目漏洞召回率仍须多项目评测；这次试跑只证明运行与审阅链路。
 
 **正式安装验收**：用户级 OMP 通过 `omp plugin link /home/ubuntu/ai/pi-audit-loopsec` 链接当前插件，`omp plugin list --json` 只列出一份该包；独立临时 OMP RPC 会话返回 `/goalsec` 和 `/loopsec` 各一份。`~/.omp/agent/skills` 中 25 个复制的技能可被 OMP 提示发现，三处 Pi 路径只在 OMP 副本替换。无需项目级 agent 文件的真实 OMP `task` 试跑最终发现并成功执行 `source-flow`（`agentSource=user`、exitCode=0）；首次无效 task 参数由模型自行修正，不能把第一次拒绝当成子 agent 不可用。原 Pi 包及五个 Pi agent 原件未删除；当前已打开的 OMP 会话仍需 `/reload` 或新开会话。
+
+#### 2026-12-30 / A-030 / OMP 子 agent 的模型与思考强度可配置
+
+**配置入口**：五角色包内 `agents/*.md` 的 `model:` 是默认值。OMP 的用户级 `~/.omp/agent/config.yml` 可设置 `task.agentModelOverrides.<角色名>: "provider/model:level"`，优先于角色文件；`thinkingLevel:` 可写在用户或项目级同名角色定义中。OMP 本机 `omp config get task.agentModelOverrides` 原为空，`task.capEffortAtParent=true`、`task.enableEffort=false`。当前本机 `tg-newapi/qax-deepseek-v4.1-flash` 支持 minimal/low/medium/high/xhigh，`free-gpt/gpt-6.2-sol` 支持 low/medium/high/xhigh/max；实际选择以前者 `omp models <provider> --json` 查询为准。README 已给出五角色配置示例；示例不是对用户全局配置的擅自更改。
+
+**修复旧误判**：OMP 桥接器原把期望子模型硬编码为默认 qax；用户只改 OMP 的 `agentModelOverrides` 会让合法子任务变成 blocked。新 OMP 任务不再预设固定 expectedModel，由 OMP 原生 `task` 负责选择并报告实际 `resolvedModelIdentity`、`resolvedThinkingLevel`；桥接器记录 `actualModel`、`actualThinkingLevel`，有实际模型时标注 `modelAttribution=reported`，缺失时保持 unknown。带历史 expectedModel 的任务继续按旧合同核对，Pi 的严格模型归属逻辑不变。不同模型和 xhigh 档位的 OMP 子任务回归通过；项目 OMP config overlay 的 YAML 用 `omp config get` 本机解析通过。正式用户 OMP 配置仍保持现有默认模型，等待操作者选择想要的各角色模型与强度。

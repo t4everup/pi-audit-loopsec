@@ -2735,9 +2735,10 @@ export interface AuditTask {
   expectedModel?: string;
   requestedModel?: string;
   actualModel?: string;
+  actualThinkingLevel?: string;
   /** Pi runner lifecycle and model attribution are independent of the audit task trust state. */
   childReportedState?: string;
-  modelAttribution?: "matched" | "mismatched" | "unknown";
+  modelAttribution?: "matched" | "mismatched" | "reported" | "unknown";
   childTokens?: number;
   childCostUsd?: number;
   childToolCount?: number;
