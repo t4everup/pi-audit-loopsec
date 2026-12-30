@@ -1,12 +1,13 @@
 {
 	"name": "pi-audit-loopsec",
 	"version": "0.1.0",
-	"description": "A pi extension that runs a code audit as /loopsec: it enumerates the attack surface, works one item at a time under anti-rabbit-hole limits (round cap, plateau, pause budget, one-item assignment), and writes a triage report where every finding carries an openable artifact. Append-only JSONL state in .pi-loopsec, crash-recoverable, exFAT-safe.",
+	"description": "Pi and OMP security audit extension with goal-driven /goalsec, structured evidence, optional native subagents and project-local reports.",
 	"license": "MIT",
 	"type": "module",
 	"keywords": [
 		"pi-package",
 		"pi-extension",
+		"omp-extension",
 		"code-audit",
 		"security-audit",
 		"loopsec",
@@ -19,7 +20,6 @@
 		"extensions",
 		"agents",
 		"scripts",
-		"benchmarks",
 		"README.md",
 		"LICENSE"
 	],
@@ -34,13 +34,7 @@
 		]
 	},
 	"scripts": {
-		"check": "tsc --noEmit",
-		"benchmark:real": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/run.ts",
-		"benchmark:real:check": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/run.ts --check",
-		"benchmark:handoff": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/evaluateGoalRun.ts",
-		"benchmark:goal-audit": "node --experimental-strip-types --import ./benchmarks/loader.mjs ./benchmarks/runGoalAudit.ts",
-		"test": "node --experimental-strip-types --import ./benchmarks/loader.mjs --test --test-concurrency=1 --test-timeout=60000 tests/*.test.ts",
-		"test:stage1": "node --experimental-strip-types --import ./benchmarks/loader.mjs --test --test-concurrency=1 --test-timeout=30000 tests/store.test.ts tests/tree.test.ts tests/render.test.ts"
+		"check": "tsc --noEmit"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",

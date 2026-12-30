@@ -48,8 +48,7 @@ Pi keeps this Git package under its agent directory's `git/github.com/t4everup/p
 Plateau: `plateau=8` (default) consecutive unproductive rounds stop the run.
 `maxRounds=0` (default) is unbounded. Never two surface-side rounds in a row.
 
-See **[STABILITY.md](STABILITY.md)** for the known-defect list, the remaining work, and the
-acceptance checklist for a version that is safe to run unattended.
+The status and report state open scope, evidence gaps and reasons for a pause or incomplete result.
 
 ## The tools
 
@@ -286,7 +285,6 @@ sec_research update={                         WRITE where you got to
 `open` and `model` **replace** their lists; `coverage` and `threads` **upsert** by axis or ID; `ruledOut` **appends**. Each assessed coverage axis needs its own recorded, locatable evidence ID. An active thread must be parked or closed with a reason before switching away from it.
 `handoff` is an optional judgement from an active work round, with located evidence IDs and one next task. `advanced` and `refuted` require at least one evidence record created in that round. The extension fingerprints cited source files and uses this handoff only in the immediately following round. If source changes, the next task is to recheck the evidence. A handoff never proves a goal or resets the progress plateau by itself; an open active thread still takes priority over a general next task.
 At the start of the next ordinary model round, the task card shows a recommendation plus at most two evidence-related alternatives. The model may confirm the direction or choose a different one, then records `direction`, `why`, and `next` with `sec_research`. Switching away from an open candidate chain requires parking or closing it with a reason. This uses the same model turn; no extra planning call is made.
-For a real run, `npm run benchmark:handoff -- /absolute/project/root` reports handoff submission, source freshness and the task card that would be sent on resume; see [`benchmarks/README.md`](benchmarks/README.md).
 Candidate threads can record directed `hops` as supported, missing or refuted. Supported and refuted hops cite the evidence that established their status; a thread with a missing hop remains open or parked and keeps the audit scope unresolved.
 The memory reaches the next round's brief, so a round can *disagree with an earlier judgement* instead of
 repeating it. Round 1 of a goal run still **declares** its goals, and the rules are ARTEX's (`agent/goals.go`),
@@ -387,7 +385,7 @@ For goal runs, a bounded source scan independently lists likely entry registrati
 
 These matches are review prompts, not vulnerability findings. The scan recognizes bounded http4k and Rails route registrations and flags common dynamic `app[method](...)` or `registerRoute(...)` forms for review; those forms are not automatically accepted as proven attacker input. It excludes tests, specs, fixtures, examples and shipped code-fix snippets, and counts the excluded paths in its scope report. It rebuilds the candidate inventory when source is checked so edits in the same session are visible. Browser request calls are not treated as server-side SSRF candidates; migration SQL calls are not considered RCE bridge obligations. Distant capability-graph ancestors and requests in likely browser code remain optional exploratory leads rather than mandatory per-line review. It can still miss unfamiliar frameworks, generated routes, other languages, configuration-driven entrypoints, indirect calls, and deployment differences. The report distinguishes a reached goal from the scope assessed and does not claim exhaustive coverage of all source code.
 
-For RCE and other goals, a bounded capability graph also proposes intermediate review candidates such as SSRF, file write, authentication bypass, deserialization and template interpretation. Each possible conversion states the condition that must be checked; it never proves an edge or satisfies a goal by itself. Pending bridge candidates carry their capability slug and appear in the goal brief with priority based on distance to the target and already recorded findings. A pinned, source-only comparison across eight repositories, including Kotlin, Ruby and Rust positive and negative controls, is in [`benchmarks/README.md`](benchmarks/README.md); it records labeled misses, candidate noise, unrelated-chain checks and scan time separately from full model audit time.
+For RCE and other goals, a bounded capability graph also proposes intermediate review candidates such as SSRF, file write, authentication bypass, deserialization and template interpretation. Each possible conversion states the condition that must be checked; it never proves an edge or satisfies a goal by itself. Pending bridge candidates carry their capability slug and appear in the goal brief with priority based on distance to the target and already recorded findings.
 
 ### Constraints — extracted first, injected above everything
 

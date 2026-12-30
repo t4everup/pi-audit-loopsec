@@ -2,3 +2,8 @@
 .pi-hypothesis/
 .tmp-*
 node_modules/
+/tests/
+/benchmarks/
+/todo.md
+/STABILITY.md
+/=
