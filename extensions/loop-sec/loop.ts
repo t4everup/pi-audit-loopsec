@@ -1929,11 +1929,13 @@ export function withBriefExtras(
       title: string;
       file?: string;
       line?: number;
+      artifactLocation?: { file: string; sha256: string; address: string };
       categories?: string[];
       run: string;
     }): string =>
       `- [${a.kind}] ${a.title}` +
-      (a.file ? ` — ${a.file}${a.line ? `:${a.line}` : ""}` : "") +
+      (a.artifactLocation ? ` — ${a.artifactLocation.file}@${a.artifactLocation.address} sha256=${a.artifactLocation.sha256}`
+        : a.file ? ` — ${a.file}${a.line ? `:${a.line}` : ""}` : "") +
       (a.categories && a.categories.length > 0 ? ` （类别: ${a.categories.join(", ")}）` : "") +
       (a.run ? ` · ${a.run}` : "");
     const out: string[] = [];
@@ -1948,7 +1950,7 @@ export function withBriefExtras(
         for (const a of fresh.slice(0, 40)) out.push(line(a));
         out.push("");
         out.push(
-          `**仍然适用就直接认领**（\`sec_surface\` 用同样的 title），不要去重读文件重新枚举一遍。` +
+          `**仍然适用就直接认领**（\`sec_surface\` 用同样的 title 和当前坐标；编译产物先核对哈希），不要去重读文件重新枚举一遍。` +
             `认领只是把它放进本次运行的工作清单 —— 它仍然是未检查的，守卫要你自己建立。`,
         );
       }
@@ -1961,9 +1963,9 @@ export function withBriefExtras(
         out.push(
           unknownState
             ? `另有 **${stale.length}** 个地方是**其它运行**枚举的，但本项目**没有版本信息**，` +
-                `无法判断代码有没有变过 —— **只当线索**。行号可能已经不对，任何要引用守卫位置的结论都必须自己重新读一遍：`
+                `无法判断代码有没有变过 —— **只当线索**。源码行号或二进制地址可能已经不对，引用前须重新核对：`
             : `另有 **${stale.length}** 个地方是**别的代码状态**下枚举的 —— **只当线索**。` +
-                `行号可能已经不对，任何要引用守卫位置的结论都必须自己重新读一遍：`,
+                `源码行号或二进制地址可能已经不对，引用前须重新核对：`,
         );
         out.push("");
         for (const a of stale.slice(0, 20)) out.push(line(a));
@@ -1980,7 +1982,7 @@ export function withBriefExtras(
         for (const a of fresh.slice(0, 40)) out.push(line(a));
         out.push("");
         out.push(
-          `**Adopt what still applies** (\`sec_surface\` with the same title) instead of re-reading and re-enumerating. ` +
+          `**Adopt what still applies** (\`sec_surface\` with the same title and current coordinate; recheck compiled-artifact hashes) instead of re-reading and re-enumerating. ` +
             `Adopting only puts it on THIS run's work list — it is still unchecked, and the guard is yours to establish.`,
         );
       }
@@ -1991,9 +1993,9 @@ export function withBriefExtras(
           unknownState
             ? `Another **${stale.length}** were enumerated by other runs, but this project has **no version info**, ` +
                 `so whether the code moved cannot be determined — **leads only**. ` +
-                `The line numbers may have moved, and any conclusion citing a guard location has to be re-read:`
+                `Source lines or binary addresses may have moved; verify them before citing a guard:`
             : `Another **${stale.length}** were enumerated against a DIFFERENT code state — **leads only**. ` +
-                `The line numbers may have moved, and any conclusion citing a guard location has to be re-read:`,
+                `Source lines or binary addresses may have moved; verify them before citing a guard:`,
         );
         out.push("");
         for (const a of stale.slice(0, 20)) out.push(line(a));
@@ -2371,7 +2373,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
         !pendingPursuit && !pendingCombine && audit.status !== "pending") {
       if (audit.status === "unreviewable") {
-        const pausedReason = `目标结果已记录（${goalTally(states)}），但以下源码范围当前工具无法核查：${audit.blindSpots.join("；")}。` +
+        const pausedReason = `目标结果已记录（${goalTally(states)}），但以下审计范围当前工具无法核查：${audit.blindSpots.join("；")}。` +
           "运行暂停等待人工核查或补充语言规则；这不是完整审计结论。";
         const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at, pausedReason };
         writeLoop(projectRoot, paused, at);

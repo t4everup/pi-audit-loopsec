@@ -108,6 +108,7 @@ import {
   type SecSurface,
   type SecClearedClass,
   type SecSurfaceKind,
+  normalizeSurfaceCategories,
   type SecSurfacePatch,
   type SecGoal,
   type SecConstraint,
@@ -420,19 +421,24 @@ function nextFindingId(snapshot: TreeSnapshot): string {
  */
 export function sameFileNeighbours(
   snapshot: TreeSnapshot,
-  finding: { id: string; location?: EvidenceLocation },
+  finding: { id: string; location?: EvidenceLocation; artifactLocation?: ArtifactAddress },
 ): { findings: SecFinding[]; cleared: SecSurface[] } {
-  const file = finding.location?.file;
+  const file = finding.artifactLocation?.file ?? finding.location?.file;
   if (!file) return { findings: [], cleared: [] };
   return {
-    findings: snapshot.findings.filter((f) => f.id !== finding.id && f.location?.file === file),
-    cleared: snapshot.surfaces.filter((s) => s.status === "cleared" && (s.location?.file === file || s.guardLocation?.file === file)),
+    findings: snapshot.findings.filter((f) => f.id !== finding.id &&
+      (f.artifactLocation?.file === file || f.location?.file === file)),
+    cleared: snapshot.surfaces.filter((s) => s.status === "cleared" &&
+      (s.artifactLocation?.file === file || s.location?.file === file || s.guardLocation?.file === file)),
   };
 }
 
 export function recordFinding(projectRoot: string, input: FindingInput, at = nowIso()): Result<SecFinding> {
   const check = validateFinding(input);
   if (!check.ok) return { ok: false, errors: check.errors };
+  if (input.file && readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === input.file)) {
+    return { ok: false, errors: ["compiled findings need artifactLocation={file,sha256,address}; file:line is a source coordinate"] };
+  }
   if (input.artifactLocation && !readTargetManifest(projectRoot)?.artifacts.some((item) =>
       item.file === input.artifactLocation!.file && item.sha256 === input.artifactLocation!.sha256)) {
     return { ok: false, errors: ["artifactLocation must match an original artifact in the current target manifest; run sec_target to refresh"] };
@@ -516,7 +522,7 @@ export function recordFinding(projectRoot: string, input: FindingInput, at = now
   });
   const candidateLinkError = input.surfaceId ? surfaceFindingLinkError(projectRoot, requestedSurface, {
     location: input.file ? { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } : undefined,
-    path: input.path, sourceFingerprints: findingSourceFingerprints,
+    artifactLocation: input.artifactLocation, path: input.path, sourceFingerprints: findingSourceFingerprints,
   }) : undefined;
   if (candidateLinkError) softWarnings.push(`surface ${input.surfaceId} stayed open: ${candidateLinkError}`);
   const finding: SecFinding = {
@@ -569,6 +575,9 @@ export function updateFinding(projectRoot: string, id: string, patch: SecFinding
   const snapshot = loadSec(projectRoot).snapshot;
   const existing = snapshot.findings.find((f) => f.id === id);
   if (!existing) return { ok: false, errors: [`${id} is not a finding in this run`] };
+  if (patch.location && readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === patch.location!.file)) {
+    return { ok: false, errors: ["compiled findings need artifactLocation={file,sha256,address}; file:line is a source coordinate"] };
+  }
   // Source stamps belong to the effective location and path. Updating a path without
   // rebuilding this set left newly cited files untracked, so otherwise valid coverage
   // could never close (and a removed path file could keep a stale stamp forever).
@@ -1734,6 +1743,12 @@ function goalRequiredVia(goal: SecGoal, snapshot?: TreeSnapshot): string[] {
   return requirements.via.filter((impact) => impact !== goal.impact);
 }
 
+function goalNeedsMechanism(goal: SecGoal, snapshot?: TreeSnapshot): boolean {
+  return goal.requireMechanism === true || goalRequiredVia(goal, snapshot).length > 0 ||
+    /完整链|攻击链|利用链|调用链|链子|exploit chain|complete chain|end.to.end path/i
+      .test(`${goal.text} ${snapshot?.loop?.objective ?? ""}`);
+}
+
 function needsDirectAnonymousEntry(goal: SecGoal, f: SecFinding): boolean {
   if (f.authPath === "bypass") return false;
   return goal.preAuth === true || goal.authPath === "direct" ||
@@ -1826,15 +1841,43 @@ export function runtimeIdentityGapForProof(projectRoot: string, snapshot: TreeSn
   return undefined;
 }
 
+function sameHexAddress(left: string, right: string): boolean {
+  try { return BigInt(left) === BigInt(right); } catch { return false; }
+}
+
+/** B-id proves ordered direct calls and rdi forwarding, not merely that two addresses appeared in disassembly. */
+function binaryHopMechanismChecked(projectRoot: string, hop: WitnessedGoalProof["hops"][number]): boolean {
+  if (hop.from.kind !== "binary" || hop.to.kind !== "binary" ||
+      hop.from.file !== hop.to.file || hop.from.sha256 !== hop.to.sha256) return false;
+  const from = hop.from;
+  const to = hop.to;
+  // A B-id may be recorded after the effect witness. Exact original hash and ordered
+  // coordinates attach the later independent check without rerunning a live exploit.
+  return readBinaryVerifications(projectRoot).some((candidate) => {
+    const proof = candidate.id ? binaryEvidence(projectRoot, candidate.id) : undefined;
+    if (!proof || proof.claim.file !== from.file || proof.claim.sha256 !== from.sha256) return false;
+    const ordered = [proof.claim.source.at, ...proof.claim.calls.flatMap((call) => [call.at, call.target])];
+    return ordered.some((address, index) => sameHexAddress(address, from.address) &&
+      ordered.slice(index + 1).some((next) => sameHexAddress(next, to.address)));
+  });
+}
+
+interface WitnessedGoalAssessment { gaps: string[]; mechanismGaps: string[]; effectWitnessed: boolean }
+
 /** One evidence route for source, binary and runtime work; no model-supplied verdict is trusted. */
 function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
-  projectRoot: string): string[] | undefined {
+  projectRoot: string): WitnessedGoalAssessment | undefined {
   const attempts = goalProofsForSnapshot(projectRoot, snapshot).filter((item) =>
     item.goalId === goal.id && item.findingId === f.id);
   // A later failed probe does not erase an earlier current, independently witnessed result.
   const proof = attempts.filter((item) => witnessedGoalProofCurrent(projectRoot, item)).at(-1) ?? attempts.at(-1);
   if (!proof) return undefined;
   const gaps: string[] = [];
+  const mechanismGaps: string[] = [];
+  const effectWitnessed = proof.impact === goal.impact && f.impact === goal.impact &&
+    witnessedGoalProofCurrent(projectRoot, proof) &&
+    (goal.impact.startsWith("rce") ? proof.challengeKind !== "callback" :
+      goal.impact === "ssrf" && proof.challengeKind === "callback");
   if (proof.version === 1) gaps.push(`历史 GP v1 ${proof.id} 保留为运行效果记录；需按当前逐跳标准重新核验后才能判目标达成`);
   if (f.impact !== goal.impact || proof.impact !== f.impact) gaps.push("效果类型与目标或记录时的发现不一致");
   const declaredTcpPort = /\b(\d{1,5})\s*\/\s*tcp\b/i.exec(goal.text)?.[1];
@@ -1899,6 +1942,15 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
     if (!currentIds || fromIds.length === 0 || toIds.length === 0) {
       gaps.push(`第 ${index + 1} 跳缺少绑定两端原件的当前 B/E 核验`);
     }
+    const from = hop.from;
+    const to = hop.to;
+    if (from.kind === "binary" && to.kind === "binary" &&
+        from.file === to.file && from.sha256 === to.sha256 &&
+        readTargetManifest(projectRoot)?.artifacts.some((artifact) => artifact.file === from.file &&
+          artifact.sha256 === from.sha256 && artifact.kind === "elf") &&
+        !binaryHopMechanismChecked(projectRoot, hop)) {
+      mechanismGaps.push(`第 ${index + 1} 跳 ${from.file}@${from.address}→${to.address} 缺少覆盖该边的当前 B-id 独立核验`);
+    }
     if (proof.version >= 2 && hop.from.kind === "source" && hop.to.kind === "source") {
       const verified = verifyGoalProofSourceHop(projectRoot, hop);
       if (verified.status !== "supported") gaps.push(`第 ${index + 1} 跳源码传递未独立核验：${verified.reason}`);
@@ -1946,7 +1998,7 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
       }
     }
   }
-  return gaps;
+  return { gaps, mechanismGaps, effectWitnessed };
 }
 
 function sourceGoalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean,
@@ -2023,17 +2075,26 @@ export interface GoalEvidenceEvaluation {
   met: boolean;
   route: "source" | "witnessed-runtime" | "unmet";
   runtimeGaps?: string[];
+  mechanismGaps?: string[];
+  effectWitnessed?: boolean;
+  mechanismVerified?: boolean;
 }
 
 /** One decision point for the existing source adapter and the witnessed compiled-target adapter. */
 export function evaluateGoalEvidence(goal: SecGoal, finding: SecFinding, requireReproduced: boolean,
   snapshot?: TreeSnapshot, projectRoot?: string): GoalEvidenceEvaluation {
-  const runtimeGaps = snapshot && projectRoot ? witnessedGoalGaps(goal, finding, snapshot, projectRoot) : undefined;
-  if (runtimeGaps?.length === 0) return { met: true, route: "witnessed-runtime", runtimeGaps: [] };
+  const assessment = snapshot && projectRoot ? witnessedGoalGaps(goal, finding, snapshot, projectRoot) : undefined;
+  const mechanismRequired = goalNeedsMechanism(goal, snapshot);
+  const runtimeGaps = assessment ? [...assessment.gaps,
+    ...(mechanismRequired ? assessment.mechanismGaps : [])] : undefined;
+  const detail = assessment ? { effectWitnessed: assessment.effectWitnessed,
+    mechanismVerified: assessment.mechanismGaps.length === 0 && assessment.gaps.length === 0,
+    mechanismGaps: assessment.mechanismGaps } : {};
+  if (runtimeGaps?.length === 0) return { met: true, route: "witnessed-runtime", runtimeGaps: [], ...detail };
   if (sourceGoalSatisfiedBy(goal, finding, requireReproduced, snapshot, projectRoot)) {
-    return { met: true, route: "source", ...(runtimeGaps ? { runtimeGaps } : {}) };
+    return { met: true, route: "source", ...(runtimeGaps ? { runtimeGaps } : {}), ...detail };
   }
-  return { met: false, route: "unmet", ...(runtimeGaps ? { runtimeGaps } : {}) };
+  return { met: false, route: "unmet", ...(runtimeGaps ? { runtimeGaps } : {}), ...detail };
 }
 
 export function goalSatisfiedBy(goal: SecGoal, f: SecFinding, requireReproduced: boolean,
@@ -2232,6 +2293,11 @@ function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id:
   const finding = snapshot.findings.find((item) => item.id === id);
   if (finding?.artifactLocation && locatedEvidenceExists(snapshot, projectRoot, id)) {
     return [{ file: finding.artifactLocation.file, sha256: finding.artifactLocation.sha256 }];
+  }
+  const surface = snapshot.surfaces.find((item) => item.id === id);
+  if (surface?.artifactLocation && artifactHashMatches(projectRoot,
+      surface.artifactLocation.file, surface.artifactLocation.sha256)) {
+    return [{ file: surface.artifactLocation.file, sha256: surface.artifactLocation.sha256 }];
   }
   return executionEvidence(projectRoot, id)?.artifacts ?? [];
 }
@@ -2959,6 +3025,9 @@ function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: 
             (location.symbol && evidence.record.output.includes(location.symbol))));
       });
   }
+  const surface = snapshot.surfaces.find((item) => item.id === id);
+  if (surface?.artifactLocation) return artifactHashMatches(projectRoot,
+    surface.artifactLocation.file, surface.artifactLocation.sha256);
   return sourceEvidenceExists(snapshot, projectRoot, id);
 }
 
@@ -3156,6 +3225,16 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       const executions = readExecutions(projectRoot, runDir);
       const binaryVerifications = readBinaryVerifications(projectRoot, runDir);
       const broad = broadAuditObjective(loop.objective);
+      const declaredGoals = loop.goals;
+      // Once a narrow goal has a current target-side witness, its declared original artifacts
+      // identify the service being assessed. Other installed services remain visible but do not
+      // block this objective merely because a manifest gave them a high generic priority.
+      const witnessedFiles = new Set(goalProofsForSnapshot(projectRoot, snapshot)
+        .filter((proof) => proof.status === "supported" && witnessedGoalProofCurrent(projectRoot, proof) &&
+          declaredGoals.some((goal) => goal.id === proof.goalId && goal.impact === proof.impact) &&
+          snapshot.findings.some((finding) => finding.id === proof.findingId && finding.impact === proof.impact))
+        .flatMap((proof) => proof.artifacts.map((artifact) => artifact.file)));
+      const outsideWitnessedScope = (file: string): boolean => !broad && witnessedFiles.size > 0 && !witnessedFiles.has(file);
       const dispositions = readArtifactDispositions(projectRoot, runDir).filter((item) => dispositionCurrent(projectRoot, manifest, item));
       const pendingArtifacts: typeof manifest.artifacts = [];
       const unavailableArtifacts: typeof manifest.artifacts = [];
@@ -3169,6 +3248,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         if (examined) continue;
         const disposition = dispositions.find((item) => item.role === artifact.role);
         if (disposition?.status === "excluded") { excludedArtifacts++; continue; }
+        if (outsideWitnessedScope(artifact.file)) { deferredArtifacts.push(artifact); continue; }
         if (!broad && artifact.priority >= 4 && (disposition?.status === "deferred" ||
             artifact.role === "library" || artifact.role === "runtime")) {
           deferredArtifacts.push(artifact);
@@ -3179,9 +3259,10 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       }
       if (pendingArtifacts.length > 0) gaps.push(`${pendingArtifacts.length} 个编译产物尚无带输入指纹的工具分析记录：${pendingArtifacts.slice(0, 4).map((item) => `${item.file} [${item.kind}]`).join("、")}${pendingArtifacts.length > 4 ? " 等" : ""}`);
       if (unavailableArtifacts.length > 0) blindSpots.push(`${unavailableArtifacts.length} 个编译产物缺少可用工具：${unavailableArtifacts.slice(0, 4).map((item) => `${item.file} → ${item.suggestedTool}`).join("、")}${unavailableArtifacts.length > 4 ? " 等" : ""}`);
-      if (deferredArtifacts.length > 0) deferred.push(`${deferredArtifacts.length} 个依赖/运行时交付物按本次目标延后：${deferredArtifacts.slice(0, 4).map((item) => item.file).join("、")}${deferredArtifacts.length > 4 ? " 等" : ""}`);
+      if (deferredArtifacts.length > 0) deferred.push(`${deferredArtifacts.length} 个依赖、其他服务或低优先级交付物按本次目标延后，未宣称已审计：${deferredArtifacts.slice(0, 4).map((item) => item.file).join("、")}${deferredArtifacts.length > 4 ? " 等" : ""}`);
       if (excludedArtifacts > 0) deferred.push(`${excludedArtifacts} 个编译产物依照已记录的成组排除依据不纳入本次目标`);
       const relevantBinary = manifest.artifacts.filter((artifact) => (broad || artifact.priority <= 3) &&
+        !outsideWitnessedScope(artifact.file) &&
         ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind));
       const uncheckedBinary = relevantBinary.filter((artifact) => !binaryVerifications.some((record) =>
         record.status === "supported" && record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
@@ -3403,6 +3484,7 @@ export interface GoalInput {
   text: string;
   impact: string;
   via?: string[];
+  requireMechanism?: boolean;
   preAuth?: boolean;
   publicReach?: boolean;
   exposureMode?: "assumed" | "verified";
@@ -3473,6 +3555,7 @@ export function validateGoalInput(input: GoalInput, id: string): Result<GoalInpu
     errors.push("via must contain at most 8 lowercase impact slugs");
   }
   if (input?.publicReach !== undefined && typeof input.publicReach !== "boolean") errors.push("publicReach must be boolean when supplied");
+  if (input?.requireMechanism !== undefined && typeof input.requireMechanism !== "boolean") errors.push("requireMechanism must be boolean when supplied");
   if (input?.exposureMode !== undefined && input.exposureMode !== "assumed" && input.exposureMode !== "verified") errors.push("exposureMode must be assumed or verified");
   if (input?.authPath !== undefined && input.authPath !== "direct" && input.authPath !== "bypass" && input.authPath !== "either") {
     errors.push("authPath must be direct, bypass or either");
@@ -3556,6 +3639,8 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
   const authPath = outcomeGoal ? requirements.authPath ?? input.authPath : input.authPath;
   const publicReach = outcomeGoal && (requirements.publicReach || input.publicReach === true);
   const via = [...new Set([...(validated.value.via ?? []), ...(outcomeGoal ? requirements.via : [])])];
+  const requireMechanism = input.requireMechanism === true || via.length > 0 ||
+    /完整链|攻击链|利用链|调用链|链子|exploit chain|complete chain|end.to.end path/i.test(`${text} ${loop.objective}`);
   // A goal that asks for proof says so in its own words; that is the only signal available, and requiring a
   // probe unconditionally would make a goal unreachable in a project that forbids them.
   const requireReproduced =
@@ -3572,6 +3657,7 @@ export function recordGoal(projectRoot: string, input: GoalInput, at = nowIso())
     ...(publicReach ? { exposureMode: input.exposureMode ?? requirements.exposureMode } : {}),
     ...(authPath ? { authPath } : {}),
     ...(via.length > 0 ? { via } : {}),
+    ...(requireMechanism ? { requireMechanism: true } : {}),
     count: typeof input.count === "number" && Number.isFinite(input.count) ? Math.max(1, Math.floor(input.count)) : 1,
     ...(requireReproduced ? { requireReproduced: true } : {}),
     state: "open",
@@ -4273,6 +4359,7 @@ export interface SurfaceInput {
   kind?: SecSurfaceKind;
   file?: string;
   line?: number;
+  artifactLocation?: ArtifactAddress;
   categories?: string[];
   /** Prerequisites. See SecSurface.requires. */
   requires?: string[];
@@ -4300,6 +4387,13 @@ export function validateSurface(input: SurfaceInput): Result<SurfaceInput> {
   // whole file") and `other` is the honest catch-all — both may carry a file without a line, and the
   // requirement below (in `recordSurface`) decides what they still have to say about it.
   const kind = input.kind ?? "other";
+  if (input.artifactLocation && (input.file || input.line !== undefined)) {
+    errors.push("use either a source file:line or a binary artifactLocation, not both");
+  }
+  if (input.artifactLocation && (!/^0x[0-9a-f]+$/i.test(input.artifactLocation.address) ||
+      !/^[a-f0-9]{64}$/.test(input.artifactLocation.sha256) || !input.artifactLocation.file)) {
+    errors.push("artifactLocation needs an original file, SHA-256 and exact hexadecimal address");
+  }
   const needsLine = kind === "entrypoint" || kind === "sink" || kind === "boundary" || kind === "file";
   if (typeof input.file === "string" && input.file.trim() !== "" && needsLine && typeof input.line !== "number") {
     errors.push(
@@ -4322,6 +4416,14 @@ function nextSurfaceId(snapshot: TreeSnapshot): string {
 export function recordSurface(projectRoot: string, input: SurfaceInput, at = nowIso()): Result<SecSurface> {
   const check = validateSurface(input);
   if (!check.ok) return { ok: false, errors: check.errors };
+  if (input.artifactLocation && (!readTargetManifest(projectRoot)?.artifacts.some((item) =>
+      item.file === input.artifactLocation!.file && item.sha256 === input.artifactLocation!.sha256) ||
+      !artifactHashMatches(projectRoot, input.artifactLocation.file, input.artifactLocation.sha256))) {
+    return { ok: false, errors: ["binary surface must cite a current original artifact from sec_target"] };
+  }
+  if (input.file && readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === input.file)) {
+    return { ok: false, errors: ["compiled artifacts need artifactLocation={file,sha256,address}; file:line is a source coordinate"] };
+  }
   const snapshot = loadSec(projectRoot).snapshot;
   const title = input.title.trim();
   const surfaceWarnings: string[] = [];
@@ -4343,7 +4445,7 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
   const isDeep = Boolean(snapshot.loop?.deep);
   if (!isDeep) {
     const kind = input.kind ?? "other";
-    const located = typeof input.file === "string" && input.file.trim() !== "";
+    const located = Boolean(input.artifactLocation || typeof input.file === "string" && input.file.trim() !== "");
     if (!located && (kind === "entrypoint" || kind === "sink" || kind === "boundary")) {
       return {
         ok: false,
@@ -4370,7 +4472,7 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
   // Only for the COORDINATE kinds: `file` ("this whole file looks load-bearing") and `other` ("something
   // here") are exactly the items whose class nobody can name yet, and warning on every one of them would
   // turn the warning into wallpaper — which is how the important warnings stop being read.
-  const entryCategories = (input.categories ?? []).map((c) => c.trim()).filter(Boolean);
+  const entryCategories = normalizeSurfaceCategories(input.categories);
   const coordinateKind =
     input.kind === "entrypoint" || input.kind === "sink" || input.kind === "boundary";
   if (entryCategories.length === 0 && !isDeep && coordinateKind) {
@@ -4430,10 +4532,11 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
     ...(typeof input.file === "string" && input.file
       ? { location: { file: input.file, line: typeof input.line === "number" ? Math.max(1, Math.floor(input.line)) : 1 } }
       : {}),
+    ...(input.artifactLocation ? { artifactLocation: input.artifactLocation } : {}),
     ...(typeof input.file === "string" && input.file && surfaceSourceFingerprint
       ? { sourceFingerprints: [{ file: input.file, fingerprint: surfaceSourceFingerprint }] }
       : {}),
-    ...(input.categories && input.categories.length > 0 ? { categories: [...input.categories] } : {}),
+    ...(entryCategories.length > 0 ? { categories: entryCategories } : {}),
     ...(requires.length > 0 ? { requires } : {}),
     ...(typeof input.priority === "number" && Number.isFinite(input.priority) && input.priority !== 0
       ? { priority: Math.floor(input.priority) }
@@ -4458,6 +4561,7 @@ export function recordSurface(projectRoot: string, input: SurfaceInput, at = now
         kind: surface.kind,
         title: surface.title,
         ...(surface.location ? { file: surface.location.file, line: surface.location.line } : {}),
+        ...(surface.artifactLocation ? { artifactLocation: surface.artifactLocation } : {}),
         ...(surface.categories && surface.categories.length > 0 ? { categories: [...surface.categories] } : {}),
       },
     ]);
@@ -4846,12 +4950,27 @@ export function updateSurface(
   const existing = snapshot.surfaces.find((s) => s.id === id);
   if (!existing) return { ok: false, errors: [`${id} is not on this run's attack surface`] };
 
-  if (patch.location) {
+  if (patch.artifactLocation) {
+    const artifact = patch.artifactLocation;
+    if (!artifact.file || !/^[a-f0-9]{64}$/.test(artifact.sha256) ||
+        !/^0x[0-9a-f]+$/i.test(artifact.address)) {
+      return { ok: false, errors: [`${id} binary reanchor needs file, SHA-256 and hexadecimal address`] };
+    }
+    if (!readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === artifact.file &&
+        item.sha256 === artifact.sha256) || !artifactHashMatches(projectRoot, artifact.file, artifact.sha256)) {
+      return { ok: false, errors: [`${id} binary reanchor needs a current original artifact from sec_target`] };
+    }
+    patch = { ...patch, location: null, sourceFingerprints: [], status: "open", findingId: null,
+      reopenReason: "binary address reanchored; review its finding link again" };
+  } else if (patch.location) {
+    if (readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === patch.location!.file)) {
+      return { ok: false, errors: [`${id} is a compiled artifact; reanchor with artifactLocation={file,sha256,address}`] };
+    }
     const fingerprint = sourceFileFingerprint(projectRoot, patch.location.file);
     if (!fingerprint || !sourceLineFingerprint(projectRoot, patch.location.file, patch.location.line)) {
       return { ok: false, errors: [`${id} reanchor needs a current project file and positive existing line`] };
     }
-    patch = { ...patch, sourceFingerprints: [{ file: patch.location.file, fingerprint }],
+    patch = { ...patch, artifactLocation: null, sourceFingerprints: [{ file: patch.location.file, fingerprint }],
       status: "open", findingId: null, reopenReason: "surface location reanchored; review its finding link again" };
   } else if (patch.sourceFingerprints !== undefined) {
     const current = existing.location && sourceFileFingerprint(projectRoot, existing.location.file);
@@ -4878,7 +4997,8 @@ export function updateSurface(
   // mistakenly-cleared one costs the audit.
   const classWarnings: string[] = [];
   if (patch.categories !== undefined) {
-    const declared = new Set(patch.categories.map((c) => c.trim().toLowerCase()).filter(Boolean));
+    patch = { ...patch, categories: normalizeSurfaceCategories(patch.categories) };
+    const declared = new Set(patch.categories);
     const kept = (existing.clearedClasses ?? []).filter((c) => declared.has(c.category));
     const droppedForGood = (existing.clearedClasses ?? []).length - kept.length;
     if (droppedForGood > 0) {
@@ -4928,9 +5048,24 @@ export function updateSurface(
 
 /** The same current-source and exact-coordinate check governs every finding-to-surface link. */
 function surfaceFindingLinkError(projectRoot: string, surface: SecSurface | undefined,
-  finding: Pick<SecFinding, "location" | "path" | "sourceFingerprints"> | undefined): string | undefined {
-  if (!surface?.location || !finding) return "surface and finding must exist with a located surface";
+  finding: Pick<SecFinding, "location" | "artifactLocation" | "path" | "sourceFingerprints"> | undefined): string | undefined {
+  if (!surface || !finding) return "surface and finding must exist with a located surface";
+  if (surface.artifactLocation) {
+    const anchor = surface.artifactLocation;
+    if (!readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === anchor.file &&
+        item.sha256 === anchor.sha256) || !artifactHashMatches(projectRoot, anchor.file, anchor.sha256)) {
+      return "binary surface artifact is missing or its SHA-256 changed; reanchor it";
+    }
+    return finding.artifactLocation?.file === anchor.file &&
+      finding.artifactLocation.sha256 === anchor.sha256 &&
+      sameHexAddress(finding.artifactLocation.address, anchor.address)
+      ? undefined : `finding does not cite this binary surface address: ${anchor.file}@${anchor.address}`;
+  }
+  if (!surface.location) return "surface has no current source or binary coordinate";
   const { file, line } = surface.location;
+  if (readTargetManifest(projectRoot)?.artifacts.some((item) => item.file === file)) {
+    return `legacy binary file:line ${file}:${line} is not an address; reanchor with artifactLocation`;
+  }
   const current = sourceFileFingerprint(projectRoot, file);
   if (!current || !sourceLineFingerprint(projectRoot, file, line)) return "surface source location is missing or unreadable";
   if (!surface.sourceFingerprints?.some((item) => item.file === file && item.fingerprint === current)) {
@@ -5025,7 +5160,8 @@ function applySurfacePatchForCheck(surface: SecSurface, patch: SecSurfacePatch):
     ...surface,
     ...(patch.status !== undefined ? { status: patch.status } : {}),
     ...(patch.sourceFingerprints !== undefined ? { sourceFingerprints: patch.sourceFingerprints } : {}),
-    ...(patch.location !== undefined ? { location: patch.location } : {}),
+    ...(patch.location !== undefined ? { location: patch.location ?? undefined } : {}),
+    ...(patch.artifactLocation !== undefined ? { artifactLocation: patch.artifactLocation ?? undefined } : {}),
     ...(patch.findingId !== undefined ? { findingId: patch.findingId ?? undefined } : {}),
     ...(patch.reopenReason !== undefined ? { reopenReason: patch.reopenReason } : {}),
     ...(patch.clearedReason !== undefined ? { clearedReason: patch.clearedReason } : {}),
@@ -5090,7 +5226,7 @@ export function nextOpenSurface(snapshot: TreeSnapshot, digBudget = SEC_DIG_BUDG
     // can be pointed at rises to plan level and no further, and the `located` tiebreak below orders it
     // behind every real coordinate. For a located item nothing changes: promotion still outranks the plan
     // and still outranks an exhausted one, which is what `priority=1` is for.
-    if ((s.priority ?? 0) > 0) return s.location ? 1 : 0;
+    if ((s.priority ?? 0) > 0) return s.location || s.artifactLocation ? 1 : 0;
     // EXHAUSTED, two ways, and BOTH count: the attempt cap (measured on an item the model
     // read five times and recorded nothing), and a dig budget that was SPENT without a
     // conclusion. The second one used to escape — the exhausted rule required
@@ -5112,7 +5248,7 @@ export function nextOpenSurface(snapshot: TreeSnapshot, digBudget = SEC_DIG_BUDG
   // at would spend the round it jumped the queue for on FINDING ITSELF, while the located one beside it had
   // nothing left to do but be analysed. Promotion is the model's judgement about importance; being locatable
   // is a precondition for the round producing anything at all, and the precondition comes first.
-  const located = (s: SecSurface): number => (s.location ? 1 : 0);
+  const located = (s: SecSurface): number => (s.location || s.artifactLocation ? 1 : 0);
   // Ties keep insertion order — `sort` is stable and every term returns 0 — so the plan
   // still governs everything nobody promoted and nothing in scope.
   return (
@@ -5175,6 +5311,11 @@ export interface SurfaceProgress {
   aheadOfPlan: number;
 }
 
+function surfaceCoordinate(surface: SecSurface): string {
+  return surface.artifactLocation ? `${surface.artifactLocation.file}@${surface.artifactLocation.address}` :
+    surface.location ? `${surface.location.file}:${surface.location.line}` : "";
+}
+
 export function surfaceProgress(snapshot: TreeSnapshot): SurfaceProgress {
   const total = snapshot.surfaces.length;
   const cleared = snapshot.surfaces.filter((s) => s.status === "cleared").length;
@@ -5218,7 +5359,8 @@ export function surfaceProgress(snapshot: TreeSnapshot): SurfaceProgress {
     // counting them as "unlocated" would report the design as a defect.
     unlocated: snapshot.loop?.deep
       ? 0
-      : snapshot.surfaces.filter((s) => (s.status === "open" || s.status === "digging") && !s.location).length,
+      : snapshot.surfaces.filter((s) => (s.status === "open" || s.status === "digging") &&
+        !s.location && !s.artifactLocation).length,
     attempted: snapshot.surfaces.filter((s) => (s.attempts ?? 0) > 0).length,
   };
 }
@@ -6222,7 +6364,7 @@ export function renderSecSurfaceBrief(
     lines.push(`这是枚举的第 ${section}/${total} 轮。前一轮列了 **${listed}** 条：`);
     lines.push("");
     for (const s of snapshot.surfaces.slice(0, 40)) {
-      const where = s.location ? ` — ${s.location.file}:${s.location.line}` : " — （无位置）";
+      const where = surfaceCoordinate(s) ? ` — ${surfaceCoordinate(s)}` : " — （无位置）";
       lines.push(`  - ${s.id} [${s.kind}] ${s.title}${where}`);
     }
     if (listed > 40) lines.push(`  - … 还有 ${listed - 40} 条`);
@@ -6750,7 +6892,7 @@ export function renderResearchBrief(
     const openSurfaces = snapshot.surfaces.filter((item) => item.status === "open" || item.status === "digging")
       .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.id.localeCompare(b.id));
     if (openSurfaces.length > 0) lines.push(`已登记但未结案 ${openSurfaces.length} 项；当前可优先核对：${openSurfaces.slice(0, 3)
-      .map((item) => `${item.id} ${clip(item.title, 65)}${item.location ? ` (${item.location.file}:${item.location.line})` : ""}`).join("；")}。已有证据时用 sec_update 或 sec_clear 记录处置；这些只是建议，不限制其它调查。`);
+      .map((item) => `${item.id} ${clip(item.title, 65)}${surfaceCoordinate(item) ? ` (${surfaceCoordinate(item)})` : ""}`).join("；")}。已有证据时用 sec_update 或 sec_clear 记录处置；这些只是建议，不限制其它调查。`);
     lines.push(compact
       ? "用 sec_surface、sec_observe、sec_research 记录本轮新证据；候选链的缺失跳保留在 threads。"
       : "用 `sec_surface` 登记并评估入口、边界和执行点；用 `sec_observe` 保留可定位事实，再通过 `sec_research coverage` 引用证据。静态公网前提核对源码路由，只有实际部署验证模式要求版本与部署证据。候选链用 `threads` 记录已证实跳、缺失跳和下一步；转向前关闭或暂停当前链。");
@@ -7140,7 +7282,7 @@ export function renderSecAnalyzeBrief(
   if (opts.lastRound || stall) lines.push("");
   lines.push("--- THIS ROUND IS THIS ITEM ---");
   lines.push(`  ${item.id}  [${item.kind}]  ${item.title}`);
-  if (item.location) lines.push(`  at ${item.location.file}:${item.location.line}`);
+  if (surfaceCoordinate(item)) lines.push(`  at ${surfaceCoordinate(item)}`);
   if (item.categories && item.categories.length > 0) lines.push(`  classes to check: ${item.categories.join(", ")}`);
   // THE DEPENDENCY IS PART OF WHAT THIS ITEM IS. An item handed a round while its prerequisite is
   // still open would be worked on a premise nobody checked — and the model cannot see the prerequisite
@@ -7208,7 +7350,7 @@ export function renderSecAnalyzeBrief(
   // AN ITEM NOBODY CAN BE POINTED AT. It used to be analysed in silence — the brief said nothing about the
   // missing location and the round simply spent its first half looking for the thing. Said out loud it is
   // still workable, and it is the honest cost of having recorded a hunch.
-  if (!item.location) {
+  if (!surfaceCoordinate(item)) {
     lines.push("--- THIS ITEM HAS NO LOCATION ---");
     lines.push("**这一条入库时没有 \`file:line\`，所以这一轮的第一件事是把它定位出来。**");
     lines.push("定位本身就是产出：找到后立刻 \`sec_update <id> file=... line=...\` 补上，剩下的时间再分析。");
@@ -7470,9 +7612,9 @@ export function renderSecReport(
   const lines: string[] = [];
   const findings = snapshot.findings;
   const runtimeProofs = projectRoot ? goalProofsForSnapshot(projectRoot, snapshot) : [];
-  const runtimeMetFindingIds = new Set(projectRoot ? (snapshot.loop?.goals ?? []).flatMap((goal) =>
+  const runtimeEffectFindingIds = new Set(projectRoot ? (snapshot.loop?.goals ?? []).flatMap((goal) =>
     findings.filter((finding) => evaluateGoalEvidence(goal, finding, goal.requireReproduced === true,
-      snapshot, projectRoot).route === "witnessed-runtime").map((finding) => finding.id)) : []);
+      snapshot, projectRoot).effectWitnessed).map((finding) => finding.id)) : []);
   const { rated, unrated } = secFindingsBySeverity(snapshot);
   const preAuth = findings.filter((f) => f.preAuth === true).length;
 
@@ -7568,7 +7710,7 @@ export function renderSecReport(
       .join(" / ");
     const unverified = findings.filter(
       (f) => !!f.severity && severityRank(f.severity) <= severityRank(PURSUIT_MIN_SEVERITY) &&
-        !f.verification && !runtimeMetFindingIds.has(f.id),
+        !f.verification && !runtimeEffectFindingIds.has(f.id),
     ).length;
     // A CLOSED PURSUIT IS A CONCLUSION THE OPERATOR SHOULD NOT HAVE TO REDISCOVER. The reason is the run's own
     // account of why that door does not open, and it is the most reusable thing a failed run produces.
@@ -7669,7 +7811,8 @@ export function renderSecReport(
       lines.push("");
       for (const st of states) {
         const g = st.goal;
-        const dynamicMet = st.matched.some((id) => runtimeMetFindingIds.has(id));
+        const dynamicMet = findings.some((finding) => runtimeEffectFindingIds.has(finding.id) &&
+          runtimeProofs.some((proof) => proof.goalId === g.id && proof.findingId === finding.id));
         if (g.publicReach) lines.push(lang === "zh"
           ? `  公网前提：${goalExposureMode(g, snapshot) === "verified" ? "要求真实部署与版本证据" :
             dynamicMet ? "动态见证仅证明本次目标端点可达，不代表公网暴露" : "静态假设；结论仅针对源码中的路由与认证路径，不代表线上可利用"}`
@@ -7681,20 +7824,34 @@ export function renderSecReport(
             ? `  历史动态记录 ${legacy.id} 使用 GP v1 验收标准；记录保留，当前目标需重新核验逐跳路径。`
             : `  Historical witness ${legacy.id} uses GP v1 criteria; the record is retained and the current goal needs path re-verification.`);
         }
+        const witnessed = projectRoot ? runtimeProofs.filter((proof) => proof.goalId === g.id &&
+          witnessedGoalProofCurrent(projectRoot, proof)).reverse().flatMap((proof) => {
+            const finding = findings.find((item) => item.id === proof.findingId);
+            if (!finding) return [];
+            const assessment = evaluateGoalEvidence(g, finding, g.requireReproduced === true, snapshot, projectRoot);
+            return assessment.effectWitnessed ? [{ proof, assessment }] : [];
+          })[0] : undefined;
+        if (witnessed) {
+          lines.push(lang === "zh"
+            ? `  目标侧效果已见证：${witnessed.proof.id}；逐跳机制${witnessed.assessment.mechanismVerified ? "已通过当前证据核验" : "尚未完整核验"}。效果见证不能替代攻击路径证明。`
+            : `  Target-side effect witnessed: ${witnessed.proof.id}; hop-by-hop mechanism ${witnessed.assessment.mechanismVerified ? "verified against current evidence" : "not fully verified"}. The effect witness does not prove the claimed path.`);
+          for (const gap of (witnessed.assessment.mechanismGaps ?? []).slice(0, 5)) lines.push(`    - ${gap}`);
+        }
         if (st.met) {
           lines.push(t.goalMetLine(g.id, g.text, st.matched.join(", ")));
           const witness = runtimeProofs.filter((proof) => proof.version >= 2 && proof.goalId === g.id &&
             st.matched.includes(proof.findingId) && projectRoot && witnessedGoalProofCurrent(projectRoot, proof)).at(-1);
           if (witness) {
-            lines.push(`  动态见证 ${witness.id}：${witness.challengeKind}；` +
-              `${witness.target.host}:${witness.target.port}；原件 ${witness.artifacts.length} 个；` +
-              `认证证据 ${witness.authEvidenceIds.join(", ")}；路径 ${witness.hops.length} 跳。` +
-              `用 sec_show ${witness.id} 查看完整记录。`);
-            if (witness.runtimeIdentity?.verifiedAtWitness) lines.push(
-              `  运行时 ELF 身份：${witness.runtimeIdentity.id}，PID ${witness.runtimeIdentity.pid}；监听 socket 与映射原件在见证前后匹配。`);
+            lines.push(lang === "zh"
+              ? `  动态见证 ${witness.id}：${witness.challengeKind}；${witness.target.host}:${witness.target.port}；原件 ${witness.artifacts.length} 个；认证证据 ${witness.authEvidenceIds.join(", ")}；路径 ${witness.hops.length} 跳。用 sec_show ${witness.id} 查看完整记录。`
+              : `  Dynamic witness ${witness.id}: ${witness.challengeKind}; ${witness.target.host}:${witness.target.port}; ${witness.artifacts.length} original artifact(s); authentication evidence ${witness.authEvidenceIds.join(", ")}; ${witness.hops.length} hops. Use sec_show ${witness.id} for the full record.`);
+            if (witness.runtimeIdentity?.verifiedAtWitness) lines.push(lang === "zh"
+              ? `  运行时 ELF 身份：${witness.runtimeIdentity.id}，PID ${witness.runtimeIdentity.pid}；监听 socket 与映射原件在见证前后匹配。`
+              : `  Runtime ELF identity: ${witness.runtimeIdentity.id}, PID ${witness.runtimeIdentity.pid}; listener socket and mapped originals matched around the witness.`);
             else if (witness.hops.some((hop) => hop.from.kind !== "runtime" && hop.to.kind !== "runtime" &&
-                hop.from.file !== hop.to.file)) lines.push(
-              "  跨产物的运行时加载身份未独立核验；静态 L-id 与目标侧效果不等于已证明具体模块被加载。");
+                hop.from.file !== hop.to.file)) lines.push(lang === "zh"
+              ? "  跨产物的运行时加载身份未独立核验；静态 L-id 与目标侧效果不等于已证明具体模块被加载。"
+              : "  Cross-artifact runtime loading identity remains unverified; a static L-id plus target-side effect does not prove which module was loaded.");
           }
         } else if (g.state === "abandoned") {
           lines.push(t.goalAbandonedLine(g.id, g.text, g.abandonedReason ?? t.goalNoReason));
@@ -7716,6 +7873,8 @@ export function renderSecReport(
               `impact=${g.impact}` +
                 (g.preAuth !== undefined ? `, preAuth=${g.preAuth}` : "") +
                 (goalRequiredVia(g, snapshot).length ? `, via=${goalRequiredVia(g, snapshot).join(",")}` : "") +
+                (goalNeedsMechanism(g, snapshot) ?
+                  (lang === "zh" ? ", 独立逐跳机制证据" : ", independent hop evidence") : "") +
                 (lang === "zh" ? ", 无 assumptions, 无 blockers" : ", no assumptions or blockers") +
                 (g.requireReproduced ? (lang === "zh" ? ", 已复现" : ", reproduced") : ""),
             ),
@@ -7871,13 +8030,15 @@ export function renderSecReport(
   // `confirmed` is exact (the stored verdict) and "run at all" is a different, weaker fact
   // — a DISCONFIRMED run is still a run, and it belongs in the second bucket's denominator,
   // not hidden inside "static claims".
-  const verified = findings.filter((f) => f.verification?.confirmed === true).length;
-  const ranUnconfirmed = findings.filter((f) => f.verification && !f.verification.confirmed).length;
+  const currentVerified = (finding: SecFinding): boolean => runtimeEffectFindingIds.has(finding.id) ||
+    finding.verification?.confirmed === true && (!projectRoot ||
+      reproducedWithCurrentProvenance(finding, projectRoot, snapshot));
+  const verified = findings.filter(currentVerified).length;
+  const ranUnconfirmed = findings.filter((f) => f.verification && !currentVerified(f)).length;
+  const staticCount = Math.max(0, findings.length - verified - ranUnconfirmed);
   if (findings.length > 0) {
     lines.push(`| ${t.rowVerified} | **${verified}/${findings.length}** |`);
-    if (ranUnconfirmed > 0) {
-      lines.push(`| ${t.rowUnverified} | ${findings.length - verified} |`);
-    }
+    if (staticCount > 0) lines.push(`| ${t.rowUnverified} | ${staticCount} |`);
     lines.push("");
     if (verified > 0 || ranUnconfirmed > 0) {
       lines.push(t.probesOnNote(verified, findings.length));
@@ -8037,11 +8198,13 @@ export function renderSecReport(
     lines.push("");
   } else {
     [...rated, ...unrated].forEach((f, i) => {
-      lines.push(...renderSecFinding(f, i + 1, t, lang, fenceLanguage, depthCtx));
+      lines.push(...renderSecFinding(f, i + 1, t, lang, fenceLanguage, depthCtx,
+        runtimeEffectFindingIds.has(f.id)));
       for (const proof of runtimeProofs.filter((item) => item.findingId === f.id).slice(-2)) {
-        lines.push(`  动态见证 ${proof.id}：${proof.status}；${proof.reason}。` +
-          `目标侧效果与原件哈希另见 sec_show ${proof.id}；E-id 仅锚定工具输出，` +
-          `不能单独证明内部调用语义。`);
+        const current = Boolean(projectRoot && witnessedGoalProofCurrent(projectRoot, proof));
+        lines.push(lang === "zh"
+          ? `  动态见证 ${proof.id}：${proof.status}${current ? "（当前原件）" : "（当前有效性未确认）"}；${proof.reason}。用 sec_show ${proof.id} 查看目标侧效果与原件；E-id 不能单独证明内部调用语义。`
+          : `  Dynamic witness ${proof.id}: ${proof.status}${current ? " (current original)" : " (current validity unconfirmed)"}; ${proof.reason}. Use sec_show ${proof.id} for the target-side effect and original artifacts. An E-id alone does not prove internal call semantics.`);
       }
     });
   }
@@ -8070,7 +8233,7 @@ export function renderSecReport(
     lines.push(t.surfaceOpenNote);
     lines.push("");
     for (const s of openItems) {
-      lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, s.location ? `${s.location.file}:${s.location.line}` : ""));
+      lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, surfaceCoordinate(s)));
       if (s.reopenReason) lines.push(`  ${lang === "zh" ? "重新打开" : "Reopened"}: ${clip(s.reopenReason, 280)}`);
       // A half-checked item says what it still owes. Without this the line reads like any other open item,
       // and the reader cannot tell "nobody looked" from "the sqli angle is done, the auth-bypass one is not".
@@ -8090,7 +8253,7 @@ export function renderSecReport(
     lines.push(t.surfaceTouchedNote);
     lines.push("");
     for (const s of touchedItems) {
-      lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, s.location ? `${s.location.file}:${s.location.line}` : ""));
+      lines.push(t.surfaceOpenLine(s.id, s.kind, s.title, surfaceCoordinate(s)));
       if (s.reopenReason) lines.push(`  ${lang === "zh" ? "重新打开" : "Reopened"}: ${clip(s.reopenReason, 280)}`);
       const cc = s.clearedClasses ?? [];
       if (cc.length > 0) {
@@ -8181,6 +8344,7 @@ function renderSecFinding(
   lang: ReportLanguage,
   fenceLanguage: string,
   depthCtx: DepthCtx,
+  effectWitnessed = false,
 ): string[] {
   const lines: string[] = [];
   const sev = f.severity ? severityLabel(f.severity, lang) : t.rowUnrated.replace(/\*/g, "");
@@ -8193,7 +8357,7 @@ function renderSecFinding(
   // the round and the surface item are for tracing it back, and none of them deserves
   // a label of its own.
   const meta: string[] = [];
-  if (f.location) meta.push(`\`${f.location.file}:${f.location.line}\``);
+  if (f.location && f.location.file !== f.artifactLocation?.file) meta.push(`\`${f.location.file}:${f.location.line}\``);
   if (f.artifactLocation) meta.push(`\`${f.artifactLocation.file}@${f.artifactLocation.address}\` (${f.artifactLocation.sha256.slice(0, 12)})${f.artifactLocation.symbol ? ` ${f.artifactLocation.symbol}` : ""}`);
   if (f.binaryVerificationId) meta.push(`二进制逐跳核验 \`${f.binaryVerificationId}\``);
   meta.push(
@@ -8329,7 +8493,10 @@ function renderSecFinding(
   // The remaining gaps, stated per finding. A finding that WAS run is not thereby verified —
   // nobody tried to refute it — and saying only "VERIFIED" would overclaim in exactly the way
   // this report exists to avoid.
-  lines.push(f.verification ? t.notFalsifiedShort : t.notVerifiedShort);
+  lines.push(effectWitnessed
+    ? lang === "zh" ? "_目标侧效果已见证；攻击路径、认证前提与严重性按对应证据分别核查。_"
+      : "_Target-side effect witnessed; review path, authentication premises and severity against their own evidence._"
+    : f.verification ? t.notFalsifiedShort : t.notVerifiedShort);
   lines.push("");
   return lines;
 }
@@ -8368,7 +8535,7 @@ export function renderSecFindings(snapshot: TreeSnapshot): string[] {
       `Attack surface: ${p.examined}/${p.total} examined · ${p.cleared} cleared · ${p.productive} produced a finding · ${p.open} open`,
     );
     for (const s of snapshot.surfaces.filter((x) => x.status === "open").slice(0, 8)) {
-      const where = s.location ? `  ${s.location.file}:${s.location.line}` : "";
+      const where = surfaceCoordinate(s) ? `  ${surfaceCoordinate(s)}` : "";
       lines.push(`  ${s.id} [${s.kind}] ${clip(s.title, 80)}${where}`);
     }
     const open = p.open;

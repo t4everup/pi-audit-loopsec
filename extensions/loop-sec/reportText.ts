@@ -304,38 +304,38 @@ export interface SecStrings {
 }
 
 const SEC_ZH: SecStrings = {
-  title: "# /loopSEC — 发现",
-  generatedFrom: "_由 `/loopSEC` 运行的持久化状态生成。这里没有任何摘要由模型生成。_",
+  title: "# /goalsec — 安全研究报告",
+  generatedFrom: "_由 `/goalsec` 的持久化记录生成；目标状态与证据关联在生成时重新计算。_",
   modelLine: (model, level) =>
     `- **模型**: \`${model}\`${level ? `（思考 ${level}）` : ""} —— 一份不说明由哪个模型产出的审计报告，无法被评判。`,
   objective: "目标",
   generatedAt: "生成于",
   run: "运行",
   duration: "时长",
-  stoppedBecause: "停止原因",
+  stoppedBecause: "停止原因（当时记录）",
   yes: "是",
   no: "**没有**",
   stillRunning: "（仍在运行）",
 
-  caveatTitle: "## 先读这一段 —— 这份报告**不是**什么",
+  caveatTitle: "## 证据和范围说明",
   caveatIntro:
-    "**这是一份三角测量清单，不是已验证的审计。** `/loopSEC` 不跑假设树，因此移除了所有让另一份报告的发现可被核查的机制：",
-  caveatColMissing: "没有的东西",
-  caveatColMeans: "在这里意味着什么",
-  caveatNoTier: "**只有跑过的条目才有「已复现」标记**",
-  caveatNoTierWhy: "其余是静态声明——没跑就是没跑。概览里给了两者的数量。",
-  caveatNoFalsification: "**没有证伪尝试**",
-  caveatNoFalsificationWhy: "没有任何一条被尝试推翻过。误报率是**未知**，不是低。",
-  caveatNoChallenge: "**没有对抗复核**",
-  caveatNoChallengeWhy: "每一条都是审计员在附和自己。",
-  caveatNoSeverity: "**没有等级核查**",
-  caveatNoSeverityWhy: "等级是审计员一次性的判断，未经复核。",
-  caveatNoGate: "**没有断言门禁**",
-  caveatNoGateWhy: "一条发现可能是对某个区域的模糊描述，而不是关于行为的断言。",
+    "**按每条记录分别判断。** 目标侧效果、源码/二进制路径、部署身份和审计范围有不同证据条件；任何一项成立都不自动证明其余项。",
+  caveatColMissing: "核查项",
+  caveatColMeans: "阅读方式",
+  caveatNoTier: "**效果复现**",
+  caveatNoTierWhy: "有当前 GP/验证记录才标记效果；模型文字和 PoC 自报成功不计入。",
+  caveatNoFalsification: "**反证记录**",
+  caveatNoFalsificationWhy: "只以实际记录的证伪或排除理由为准；缺失时不能推定已排除误报。",
+  caveatNoChallenge: "**逐跳机制**",
+  caveatNoChallengeWhy: "ELF 内边需当前 B-id，跨产物边需当前 L-id；E-id 两端地址出现只证明读到了位置。",
+  caveatNoSeverity: "**严重性**",
+  caveatNoSeverityWhy: "等级是研究判断，需结合可达性、前提和效果审阅。",
+  caveatNoGate: "**范围结案**",
+  caveatNoGateWhy: "延后的产物和未定位的攻击面保持可见，不代表已经审计。",
   caveatEnforced:
-    "**强制执行的是：每条发现都带物证。** `file:line` 或一段物证摘录是必需的，所以下面每一行都可以被人工打开核查。这是本模式唯一的保证，也是那条规则存在的原因。",
+    "**可核查位置**：源码使用 `file:line` 与当前指纹；编译产物使用原件哈希和地址。证据等级见各条发现与目标状态。",
   caveatRerun:
-    "打算上报的发现，用 `/loop` 重跑同一个目标 —— 那里它才会拿到验证等级、一次证伪尝试和一次对抗复核。",
+    "上报前复核尚未解决的路径跳、认证前提与部署身份；用 `/goalsec resume` 继续现有运行。",
 
   summaryTitle: "## 概览",
   // THE RUN'S OWN SUMMARY. A run that stopped without reaching its goal used to end with one line — why it
@@ -351,7 +351,7 @@ const SEC_ZH: SecStrings = {
   runSummaryExcludedTitle: "**已经排除的路**（不必重跑）：",
   runSummaryExcludedLine: (id, sev, why) => `- **${id}** [${sev}] ${why}`,
   runSummaryExcludedMore: (n) => `- … 还有 ${n} 条`,
-  runSummaryLeft: (items, ids) => `**还没做的**：攻击面还有 ${items} 条没分析（${ids}）。`,
+  runSummaryLeft: (items, ids) => `**还没做的**：攻击面还有 ${items} 条没有当前可核查结论（${ids}）。`,
   runSummaryNothingLeft: "**还没做的**：攻击面已经全部走过一遍。",
   runSummaryLeftDeep: (items, ids) => `**还没回答的**：还有 ${items} 个子问题没答（${ids}）。`,
   runSummaryNothingLeftDeep: "**还没回答的**：列出的子问题都答过了。",
@@ -372,12 +372,11 @@ const SEC_ZH: SecStrings = {
     "\n>\n> 上下文来自 `" +
     (parentDir === "." ? "主运行" : parentDir) +
     "` 记录的该发现，没有侦察阶段；工作清单是子问题。",
-  rowVerified: "**已复现（跑过命令，结果符合跑前声明的预期）**",
-  rowUnverified: "静态声明（没有跑过任何东西）",
+  rowVerified: "**效果已见证或验证断言已命中**",
+  rowUnverified: "仅静态记录（无当前效果见证）",
   probesOffNote: (v, t) =>
-    `\`allowCommandProbes\` 是关的，所以本次**没有任何验证运行**：下面 ${t} 条全是**静态声明**。` +
-    `打开该设置（\`/loopsec config allowCommandProbes=true\`）可以让审计真的把 PoC 跑一遍。`,
-  probesOnNote: (v, t) => `其中 **${v}/${t}** 条跑过命令，且结果符合跑之前声明的预期。`,
+    `下面 ${t} 条发现没有当前效果见证；可用 sec_verify 或 sec_dynamic_verify 记录可检查的目标侧效果。`,
+  probesOnNote: (v, t) => `其中 **${v}/${t}** 条有当前效果见证或命中了验证断言；路径机制仍需单独核查。`,
   verifyHeading: "**验证**",
   verifyRedacted: "_输出里识别到口令 / token / JWT 的形态，已替换为 \`***\` —— **尽力而为**，原值未保存，也不保证全部识别。_",
   verifyPrecondition: "前提",
@@ -399,7 +398,7 @@ const SEC_ZH: SecStrings = {
           : "**无法判定** —— 这次运行无法判定。",
   contractTitle: "## 验收标准（本次运行按这个算结果）",
   contractNote:
-    "起点是**未持有任何有效会话/口令/token**；路径不限跳数；**每一跳必须由上一跳的产物驱动**（并列不算链）；终点是**任意服务账户执行攻击者指定的命令** —— 仅文件读 / 仅盲注 / 仅固定命令 / 仅 DB 超级用户 **不算**。全文在 `.pi-loopsec/contract.md`，可改。",
+    "以本次目标声明的 impact、认证位置、经由能力与效果/机制要求验收；链路中的每一跳须由前一跳驱动。运行契约见 `.pi-loopsec/contract.md`。",
   goalsTitle: (tally) => `## 目标（${tally}）`,
   goalsNote:
     "这次运行开始时就声明了要拿到什么，**达成与否由记录的字段算出来**，不是由模型宣称。一个没达成的目标仍然是结果：它说明这条路走到了哪里。",
@@ -426,7 +425,7 @@ const SEC_ZH: SecStrings = {
 
   coverageTitle: "## 覆盖",
   coverageMeasuredAt: (round) =>
-    `> 这个数字测于第 ${round} 轮，不是本轮（全项目扫描按 \`coverageEveryRounds\` 隔几轮做一次，\`/loopsec report\` 会重测）。`,
+    `> 这个数字测于第 ${round} 轮，不是本轮（全项目扫描按 \`coverageEveryRounds\` 隔几轮做一次，\`/goalsec report\` 会重测）。`,
   rowCited: "**被某条发现引用过的文件**",
   rowGapDirs: "**ZERO 发现的目录**",
   coverageNotMeasured: (why) => `_未测量 —— ${why}。**未测量不等于已覆盖。**_`,
@@ -458,8 +457,8 @@ const SEC_ZH: SecStrings = {
     "这些项被读过、**主动要求了更多轮**，但还没得出结论。它们既不是「已确认有防护」，也不是「没看过」—— 是一段没走完的追踪。",
   diggingLine: (id, title, used, budget) => `- **${id}** ${title} — 已用 ${used}/${budget} 个深挖轮，仍未定论`,
   rowSurfaceRounds: "**花在枚举上的轮次**",
-  rowClasses: "**类别已检查**",
-  rowClassesUnchecked: "**类别未检查**",
+  rowClasses: "**类别已记录独立守卫**",
+  rowClassesUnchecked: "**类别未记录独立守卫**",
   classesByAssertion: (n) =>
     `_其中 ${n} 项里多个类别共用同一条理由 —— 它们的守卫没有被分别记录，所以未测的角度不在这条账上。_`,
   classesRemaining: (id, left) => `- **${id}** 还差：${left}`,
@@ -472,13 +471,13 @@ const SEC_ZH: SecStrings = {
   chainLine: (id, sev, title, parts) => `- **${id}** [${sev}] ${title}
   - 组合自：${parts}`,
   surfaceNone: "_这次运行没有枚举攻击面。_",
-  surfaceAllExamined: "列表上的每一项都已经分析过了。",
-  surfaceOpenTitle: "## 尚未分析",
+  surfaceAllExamined: "列表上的每一项已有条目级结论；类别守卫覆盖率仍以上表为准。",
+  surfaceOpenTitle: "## 尚无可核查结论",
   surfaceTouchedTitle: "## 看过但未定论",
   surfaceTouchedNote:
     "这些项被分配过轮次，但**既没确认有防护、也没得出结论**。它们不是「没看过」—— 是看过了、没查完。别把这一节和上一节混起来。",
   surfaceOpenNote:
-    "这些项从没被分配过轮次。**它们不是干净的，是没看过。**",
+    "这些项尚无当前可核查结论；可能尚未分配轮次，也可能因旧证据失效而重新打开。",
   surfaceClearedTitle: "## 已分析并确认有防护",
   surfaceClearedNote:
     "这些项被读过并追踪过，结论是**不可利用**，理由如下。这一节和上面的发现一样重要 —— 它是一份分析报告而非一份 bug 列表的原因。",
@@ -512,8 +511,8 @@ const SEC_ZH: SecStrings = {
   depthReasonDeepen: "记录时被标为突破点",
   depthReasonUnproven: "高危但一次都没跑过——静态结论还没被证伪",
   pursuitClosed: (spent, reason) => `追索已结束（${spent} 轮）：${reason}`,
-  notVerifiedShort: "_未经验证：无等级 · 无证伪 · 无对抗复核_",
-  notFalsifiedShort: "_未经证伪：没有任何人尝试推翻它，也没有对抗复核。跑过不等于对。_",
+  notVerifiedShort: "_无当前效果见证；具体路径与严重性仍需按物证复核。_",
+  notFalsifiedShort: "_有命令验证记录；其效果、反证与路径机制仍需分别核查。_",
   verifyCommand: "命令",
   verifyExit: "退出码",
   verifyExpect: "跑前预期",
@@ -521,42 +520,42 @@ const SEC_ZH: SecStrings = {
   verifyTimeout: "被超时杀掉，没有跑完",
 
   footer:
-    "_由 pi-audit-loopsec 从 `.pi-loopsec/` 生成 —— 仅追加的日志、发现台账和侦察笔记。重跑 `/loopSEC report` 可从状态重新生成。_",
+    "_由 pi-audit-loopsec 从 `.pi-loopsec/` 生成。重跑 `/goalsec report` 可从状态重新生成。_",
 };
 
 const SEC_EN: SecStrings = {
-  title: "# /loopSEC — findings",
-  generatedFrom: "_Generated from the recorded state of a `/loopSEC` run. Nothing here is summarised by a model._",
+  title: "# /goalsec — security research report",
+  generatedFrom: "_Generated from the persistent `/goalsec` record; goal status and evidence links are recomputed._",
   modelLine: (model, level) =>
     `- **Model**: \`${model}\`${level ? ` (thinking ${level})` : ""} — an audit report that does not say what produced it cannot be judged.`,
   objective: "Objective",
   generatedAt: "Generated",
   run: "Run",
   duration: "Duration",
-  stoppedBecause: "Stopped because",
+  stoppedBecause: "Recorded stop reason",
   yes: "yes",
   no: "**no**",
   stillRunning: "(still running)",
 
-  caveatTitle: "## READ THIS FIRST — what this report is not",
+  caveatTitle: "## Evidence and scope",
   caveatIntro:
-    "**This is a triage list, not a verified audit.** `/loopSEC` runs without the hypothesis tree, and that removes every mechanism that made the other report's findings checkable:",
-  caveatColMissing: "Not present",
-  caveatColMeans: "What that means here",
-  caveatNoTier: "**Only the findings that were RUN carry the REPRODUCED mark**",
-  caveatNoTierWhy: "The rest are static claims. The summary gives both counts.",
-  caveatNoFalsification: "**No falsification attempt**",
-  caveatNoFalsificationWhy: "Nobody tried to prove any of these wrong. The false-positive rate is UNKNOWN, not low.",
-  caveatNoChallenge: "**No challenge round**",
-  caveatNoChallengeWhy: "Each finding is the auditor agreeing with itself.",
-  caveatNoSeverity: "**No severity check**",
-  caveatNoSeverityWhy: "Severity is the auditor's own judgement, made once, unreviewed.",
-  caveatNoGate: "**No assertion gate**",
-  caveatNoGateWhy: "A finding may be a vague statement of an area rather than a claim about behaviour.",
+    "**Assess each claim separately.** Target-side effect, source or binary path, deployment identity and audit scope have distinct evidence requirements.",
+  caveatColMissing: "Check",
+  caveatColMeans: "How to read it",
+  caveatNoTier: "**Effect reproduction**",
+  caveatNoTierWhy: "Only a current GP or verification record establishes an effect; prose or a PoC's own success message does not.",
+  caveatNoFalsification: "**Refutation**",
+  caveatNoFalsificationWhy: "Only recorded refutation or exclusion reasons count; absence does not imply a low false-positive rate.",
+  caveatNoChallenge: "**Hop-by-hop mechanism**",
+  caveatNoChallengeWhy: "Same-ELF edges need current B evidence and cross-artifact edges need current L evidence. An E record locating endpoints alone proves no edge.",
+  caveatNoSeverity: "**Severity**",
+  caveatNoSeverityWhy: "Severity is a research judgement that needs review alongside reachability, prerequisites and effect.",
+  caveatNoGate: "**Scope closure**",
+  caveatNoGateWhy: "Deferred artifacts and unlocated surface items remain visible and are not treated as reviewed.",
   caveatEnforced:
-    "**What IS enforced: every finding carries an artifact.** A `file:line` or an evidence excerpt is required, so every line below can be opened and checked by hand. That is the only guarantee this mode makes, and it is why the requirement exists.",
+    "**Checkable coordinates:** source uses `file:line` with a current fingerprint; compiled artifacts use the original hash and address. Read each finding's evidence grade and goal status.",
   caveatRerun:
-    "For findings you intend to act on, re-run the same objective under `/loop` — there the finding gets a tier, an attempt to refute it, and a challenge round.",
+    "Before reporting, review unresolved path hops, authentication premises and deployment identity. Use `/goalsec resume` to continue the run.",
 
   summaryTitle: "## Summary",
   runSummaryTitle: "## What this run actually did",
@@ -568,7 +567,7 @@ const SEC_EN: SecStrings = {
   runSummaryExcludedTitle: "**Paths already ruled out** (do not re-run):",
   runSummaryExcludedLine: (id, sev, why) => `- **${id}** [${sev}] ${why}`,
   runSummaryExcludedMore: (n) => `- … ${n} more`,
-  runSummaryLeft: (items, ids) => `**Not done**: ${items} attack-surface item(s) were never analysed (${ids}).`,
+  runSummaryLeft: (items, ids) => `**Not done**: ${items} attack-surface item(s) lack a current checkable conclusion (${ids}).`,
   runSummaryNothingLeft: "**Not done**: every attack-surface item was visited at least once.",
   runSummaryLeftDeep: (items, ids) => `**Unanswered**: ${items} sub-question(s) are still open (${ids}).`,
   runSummaryNothingLeftDeep: "**Unanswered**: every listed sub-question was answered.",
@@ -589,12 +588,11 @@ const SEC_EN: SecStrings = {
     "\n>\n> The context is the record `" +
     (parentDir === "." ? "the main run" : parentDir) +
     "` kept for it; there is no recon phase, and the work list is sub-questions.",
-  rowVerified: "**Reproduced (ran, matched the pre-stated expectation)**",
-  rowUnverified: "Static claims (nothing was run)",
+  rowVerified: "**Effect witnessed or verification assertion matched**",
+  rowUnverified: "Static record without a current effect witness",
   probesOffNote: (v, t) =>
-    `\`allowCommandProbes\` is OFF, so **nothing was run** for this report: all ${t} finding(s) below are **static claims**. ` +
-    `Turn it on (\`/loopsec config allowCommandProbes=true\`) to have the audit actually run its PoCs.`,
-  probesOnNote: (v, t) => `**${v}/${t}** were run and matched the expectation stated before the run.`,
+    `These ${t} findings have no current effect witness. sec_verify or sec_dynamic_verify can record a checkable target-side effect.`,
+  probesOnNote: (v, t) => `**${v}/${t}** have a current effect witness or matched a verification assertion; the claimed mechanism needs separate review.`,
   verifyHeading: "**Verification**",
   verifyRedacted: "_Credentials (password / token / JWT shapes) were replaced with \`***\` — **best-effort**, the original was not kept, and it is not guaranteed to catch everything._",
   verifyPrecondition: "Precondition",
@@ -616,7 +614,7 @@ const SEC_EN: SecStrings = {
           : "**Inconclusive** — this run could not settle it.",
   contractTitle: "## Acceptance bar (what counted as a result)",
   contractNote:
-    "The start point is **no valid session / password / token**; the path is unbounded in hops; **each hop must be driven by the previous hop's product** (parallel bugs are not a chain); the end point is **arbitrary command execution under any service account** — file read only, blind injection only, a fixed command only, or DB superuser only **do not count**. Full text, editable: `.pi-loopsec/contract.md`.",
+    "Acceptance follows this run's declared impact, authentication position, intermediate capabilities, and effect or mechanism requirements. Each claimed chain hop must be driven by the previous one. See `.pi-loopsec/contract.md`.",
   goalsTitle: (tally) => `## Goals (${tally})`,
   goalsNote:
     "The run declared what it was after before it started, and whether each one was reached is COMPUTED from the recorded fields — not claimed. A goal that was not reached is still a result: it says how far the road went.",
@@ -644,7 +642,7 @@ const SEC_EN: SecStrings = {
 
   coverageTitle: "## Coverage",
   coverageMeasuredAt: (round) =>
-    `> Measured at round ${round}, not this one (the project walk runs every \`coverageEveryRounds\` rounds; \`/loopsec report\` remeasures).`,
+    `> Measured at round ${round}, not this one (the project walk runs every \`coverageEveryRounds\` rounds; \`/goalsec report\` remeasures).`,
   rowCited: "**Files cited by a finding**",
   rowGapDirs: "**Directories with ZERO findings**",
   coverageNotMeasured: (why) => `_Not measured — ${why}. **Not measured is not fully covered.**_`,
@@ -674,8 +672,8 @@ const SEC_EN: SecStrings = {
     "These were read, and more rounds were **deliberately asked for**, but no conclusion was reached. They are neither \"examined and guarded\" nor \"never looked at\" — they are an unfinished trace.",
   diggingLine: (id, title, used, budget) => `- **${id}** ${title} — ${used}/${budget} depth round(s) used, still unsettled`,
   rowSurfaceRounds: "**Rounds spent enumerating**",
-  rowClasses: "**Classes checked**",
-  rowClassesUnchecked: "**Classes NOT checked**",
+  rowClasses: "**Classes with independent guards recorded**",
+  rowClassesUnchecked: "**Classes without independent guard records**",
   classesByAssertion: (n) =>
     `_In ${n} of them, several classes share ONE reason — their guards were not recorded separately, so the untraced angles are not on this ledger._`,
   classesRemaining: (id, left) => `- **${id}** still owes: ${left}`,
@@ -688,13 +686,13 @@ const SEC_EN: SecStrings = {
   chainLine: (id, sev, title, parts) => `- **${id}** [${sev}] ${title}
   - combines: ${parts}`,
   surfaceNone: "_This run never enumerated an attack surface._",
-  surfaceAllExamined: "Every item on the list has been examined.",
-  surfaceOpenTitle: "## Not analysed",
+  surfaceAllExamined: "Every listed item has an item-level conclusion; guard coverage by class is shown above.",
+  surfaceOpenTitle: "## No current checkable conclusion",
   surfaceTouchedTitle: "## Examined but unsettled",
   surfaceTouchedNote:
     "These items were handed rounds and reached **no conclusion** — neither a named guard nor a finding. They are not \"never looked at\"; they are looked at and unfinished. Do not read this section as the one above it.",
   surfaceOpenNote:
-    "These items were NEVER handed a round. **They are not clean, they are unread.**",
+    "These items lack a current checkable conclusion. They may be unassigned or reopened after old evidence became invalid.",
   surfaceClearedTitle: "## Examined and found guarded",
   surfaceClearedNote:
     "These items were read and traced, and the conclusion was NOT exploitable, for the reason given. This section matters as much as the findings above — it is what makes this an analysis rather than a list of bugs.",
@@ -728,8 +726,8 @@ const SEC_EN: SecStrings = {
   depthReasonDeepen: "it was marked a breakthrough when recorded",
   depthReasonUnproven: "high-or-worse and never once run — a static claim nobody tried to falsify",
   pursuitClosed: (spent, reason) => `Pursuit ended (${spent} round(s)): ${reason}`,
-  notVerifiedShort: "_NOT VERIFIED: no tier · no refutation attempt · no challenge round_",
-  notFalsifiedShort: "_Not falsified: nobody tried to refute it and there was no challenge round. RUNNING is not the same as CORRECT._",
+  notVerifiedShort: "_No current effect witness; review the claimed path and severity against evidence._",
+  notFalsifiedShort: "_A command verification is recorded; review its effect, refutation and path mechanism separately._",
   verifyCommand: "command",
   verifyExit: "exit",
   verifyExpect: "predicted before the run",
@@ -737,7 +735,7 @@ const SEC_EN: SecStrings = {
   verifyTimeout: "KILLED on timeout, did not finish",
 
   footer:
-    "_Written by pi-audit-loopsec from `.pi-loopsec/` — the append-only log, the findings journal and the recon note. Re-run `/loopSEC report` to regenerate it from state._",
+    "_Written by pi-audit-loopsec from `.pi-loopsec/`. Re-run `/goalsec report` to regenerate it from state._",
 };
 
 export const SEC_STRINGS: Record<ReportLanguage, SecStrings> = { zh: SEC_ZH, en: SEC_EN };

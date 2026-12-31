@@ -1234,6 +1234,8 @@ export interface SecGoal {
   authPath?: "direct" | "bypass" | "either";
   /** Required intermediate finding impacts in a connected chain, e.g. SSRF before RCE. */
   via?: string[];
+  /** A claimed exploit chain must have independently checked edges, beyond a witnessed effect. */
+  requireMechanism?: boolean;
   /** How many findings must match. Default 1. */
   count: number;
   /**
@@ -2394,6 +2396,13 @@ export type SecSurfaceKind = "entrypoint" | "sink" | "boundary" | "file" | "othe
 
 export const SEC_SURFACE_KINDS: readonly SecSurfaceKind[] = ["entrypoint", "sink", "boundary", "file", "other"];
 
+/** Accept comma-delimited legacy category entries without treating them as one vulnerability class. */
+export function normalizeSurfaceCategories(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.flatMap((item) => typeof item === "string" ? item.split(/[,，]/) : [])
+    .map((item) => item.trim().toLowerCase()).filter(Boolean))];
+}
+
 /**
  * How far the run has got with one item.
  *
@@ -2423,6 +2432,8 @@ export interface SecSurface {
   /** What it is: a route, a function, a boundary. Free-form, like a finding title. */
   title: string;
   location?: EvidenceLocation;
+  /** Exact original compiled artifact/address; never represented as a fake source line. */
+  artifactLocation?: ArtifactAddress;
   /** Source file as it was when this surface was recorded. */
   sourceFingerprints?: { file: string; fingerprint: string }[];
   /**
@@ -2587,6 +2598,8 @@ export interface SecClearedClass {
 /** The fields a surface update may change. */
 export interface SecSurfacePatch {
   status?: SecSurfaceStatus;
+  /** null clears a legacy source coordinate when reanchoring a binary surface. */
+  artifactLocation?: ArtifactAddress | null;
   /** Refreshed only after the current original location is checked. */
   sourceFingerprints?: { file: string; fingerprint: string }[];
   /** Replace the dependency list. See SecSurface.requires. */
@@ -2609,7 +2622,7 @@ export interface SecSurfacePatch {
   reopenReason?: string;
   categories?: string[];
   title?: string;
-  location?: EvidenceLocation;
+  location?: EvidenceLocation | null;
   /** See SecSurface.digBonus. */
   digBonus?: number;
 }

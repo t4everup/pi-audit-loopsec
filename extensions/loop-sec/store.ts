@@ -97,6 +97,7 @@ import {
   NODE_KINDS,
   ROUND_KINDS,
   SEC_SURFACE_KINDS,
+  normalizeSurfaceCategories,
   SEVERITIES,
   isVerdict,
   verdictOf,
@@ -1556,7 +1557,8 @@ function normalizeSurface(value: unknown): SecSurface | null {
     ? (o.kind as SecSurfaceKind)
     : "other";
   const location = normalizeLocation(o.location);
-  const categories = Array.isArray(o.categories) ? o.categories.filter((c): c is string => typeof c === "string" && !!c) : [];
+  const categories = normalizeSurfaceCategories(o.categories);
+  const artifactLocation = normalizeArtifactLocation(o.artifactLocation);
   const sourceFingerprints = normalizeSourceFingerprints(o.sourceFingerprints);
   return {
     id: o.id,
@@ -1565,6 +1567,7 @@ function normalizeSurface(value: unknown): SecSurface | null {
     kind,
     title: o.title,
     ...(location ? { location } : {}),
+    ...(artifactLocation ? { artifactLocation } : {}),
     ...(sourceFingerprints.length > 0 ? { sourceFingerprints } : {}),
     ...(categories.length > 0 ? { categories } : {}),
     ...(typeof o.digBonus === "number" && Number.isFinite(o.digBonus) && o.digBonus > 0
@@ -1632,7 +1635,7 @@ function normalizeSurfacePatch(value: unknown): SecSurfacePatch | null {
   if (typeof o.reopenReason === "string" && o.reopenReason) patch.reopenReason = o.reopenReason;
   if (Array.isArray(o.sourceFingerprints)) patch.sourceFingerprints = normalizeSourceFingerprints(o.sourceFingerprints);
   if (Array.isArray(o.categories)) {
-    const categories = o.categories.filter((c): c is string => typeof c === "string" && !!c);
+    const categories = normalizeSurfaceCategories(o.categories);
     if (categories.length > 0) patch.categories = categories;
   }
   // An EMPTY array here means "clear the dependencies", which is why it is not filtered away like
@@ -1643,6 +1646,10 @@ function normalizeSurfacePatch(value: unknown): SecSurfacePatch | null {
   if (typeof o.title === "string" && o.title.trim()) patch.title = o.title;
   const location = normalizeLocation(o.location);
   if (location) patch.location = location;
+  else if (o.location === null) patch.location = null;
+  const artifactLocation = normalizeArtifactLocation(o.artifactLocation);
+  if (artifactLocation) patch.artifactLocation = artifactLocation;
+  else if (o.artifactLocation === null) patch.artifactLocation = null;
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
@@ -1665,7 +1672,8 @@ function applySurfacePatch(surface: SecSurface, patch: SecSurfacePatch): SecSurf
     ...(patch.requires !== undefined ? { requires: patch.requires } : {}),
     ...(patch.digBonus !== undefined ? { digBonus: patch.digBonus } : {}),
     ...(patch.title !== undefined ? { title: patch.title } : {}),
-    ...(patch.location !== undefined ? { location: patch.location } : {}),
+    ...(patch.location !== undefined ? { location: patch.location ?? undefined } : {}),
+    ...(patch.artifactLocation !== undefined ? { artifactLocation: patch.artifactLocation ?? undefined } : {}),
   };
 }
 
@@ -2006,6 +2014,7 @@ function normalizeSecGoal(value: unknown): SecGoal | null {
     ...(o.authPath === "direct" || o.authPath === "bypass" || o.authPath === "either" ? { authPath: o.authPath } : {}),
     ...(Array.isArray(o.via) ? { via: o.via.filter((x): x is string =>
       typeof x === "string" && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(x)).slice(0, 8) } : {}),
+    ...(o.requireMechanism === true ? { requireMechanism: true } : {}),
     count,
     ...(o.requireReproduced === true ? { requireReproduced: true } : {}),
     state,

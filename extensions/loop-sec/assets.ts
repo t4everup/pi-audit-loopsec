@@ -40,6 +40,7 @@ export interface ProjectAsset {
   title: string;
   file?: string;
   line?: number;
+  artifactLocation?: { file: string; sha256: string; address: string; symbol?: string };
   categories?: string[];
 }
 
@@ -129,7 +130,7 @@ export function appendProjectAssets(
   }
 }
 
-/** Everything any run has enumerated here, newest first, deduped by (title, file, line). */
+/** Everything any run has enumerated here, newest first, deduped by its actual coordinate. */
 export function loadProjectAssets(projectRoot: string): ProjectAsset[] {
   let raw = "";
   try {
@@ -154,7 +155,16 @@ export function loadProjectAssets(projectRoot: string): ProjectAsset[] {
     if (!title) continue;
     const file = typeof o.file === "string" ? o.file : undefined;
     const lineNo = typeof o.line === "number" ? o.line : undefined;
-    const key = `${title.toLowerCase()}|${file ?? ""}|${lineNo ?? 0}`;
+    const rawArtifact = o.artifactLocation && typeof o.artifactLocation === "object" && !Array.isArray(o.artifactLocation)
+      ? o.artifactLocation as Record<string, unknown> : undefined;
+    const artifactLocation = rawArtifact && typeof rawArtifact.file === "string" &&
+      typeof rawArtifact.sha256 === "string" && /^[a-f0-9]{64}$/.test(rawArtifact.sha256) &&
+      typeof rawArtifact.address === "string" && /^0x[0-9a-f]+$/i.test(rawArtifact.address)
+      ? { file: rawArtifact.file, sha256: rawArtifact.sha256, address: rawArtifact.address,
+        ...(typeof rawArtifact.symbol === "string" ? { symbol: rawArtifact.symbol } : {}) } : undefined;
+    const key = `${title.toLowerCase()}|${artifactLocation
+      ? `${artifactLocation.file}|${artifactLocation.sha256}|${artifactLocation.address.toLowerCase()}`
+      : `${file ?? ""}|${lineNo ?? 0}`}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const categories = Array.isArray(o.categories)
@@ -168,6 +178,7 @@ export function loadProjectAssets(projectRoot: string): ProjectAsset[] {
       title,
       ...(file ? { file } : {}),
       ...(lineNo && lineNo > 0 ? { line: lineNo } : {}),
+      ...(artifactLocation ? { artifactLocation } : {}),
       ...(categories.length > 0 ? { categories } : {}),
     });
   }

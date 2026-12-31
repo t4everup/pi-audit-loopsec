@@ -235,15 +235,34 @@ export async function verifyBinaryPath(projectRoot: string, claim: BinaryPathCla
     imports = importsResult.value as { name?: string; plt?: number }[];
   }
   const hops: BinaryHopCheck[] = [];
+  let deepAnalysis = false;
+  const functionAt = async (address: string): Promise<{ ok: true; func: R2Function } | { ok: false; reason: string }> => {
+    const inspect = async (mode: "aa" | "aaa") => {
+      const result = await r2Json(program, binary, `${mode}; pdfj @ ${address}`, work, signal);
+      const func = result.ok ? result.value as R2Function : undefined;
+      return { result, func: func && Number.isSafeInteger(func.addr) && Array.isArray(func.ops) ? func : undefined };
+    };
+    const first = await inspect(deepAnalysis ? "aaa" : "aa");
+    if (first.func) return { ok: true, func: first.func };
+    if (deepAnalysis || !first.result.ok && !/^radare2 returned 0:/.test(first.result.reason)) {
+      return { ok: false, reason: first.result.ok ? `radare2 returned no function at ${address}` : first.result.reason };
+    }
+    // Fast analysis may omit a function even when the original ELF contains it. Retry once with
+    // deeper bounded analysis, then reuse that mode for later call and terminal checks.
+    deepAnalysis = true;
+    const second = await inspect("aaa");
+    return second.func ? { ok: true, func: second.func } :
+      { ok: false, reason: second.result.ok ? `radare2 returned no function at ${address} after aaa` :
+        `radare2 could not resolve ${address} after aaa: ${second.result.reason}` };
+  };
   let expectedFunction: number | undefined;
   for (let index = 0; index < claim.calls.length; index++) {
     const step = claim.calls[index]!;
     const callAt = hexAddress(step.at)!;
     const target = hexAddress(step.target)!;
-    const result = await r2Json(program, binary, `aa; pdfj @ ${step.at}`, work, signal);
+    const result = await functionAt(step.at);
     if (!result.ok) return { ...unknown(result.reason, hops), ...identity };
-    const func = result.value as R2Function;
-    if (!Number.isSafeInteger(func.addr) || !Array.isArray(func.ops)) return { ...unknown("radare2 returned no function at the call address", hops), ...identity };
+    const func = result.func;
     const op = func.ops.find((item) => item.addr === callAt);
     const check: BinaryHopCheck = { from: step.at, to: step.target, status: "unknown", reason: "unverified",
       ...(func.name ? { functionName: func.name } : {}), ...(op?.opcode ? { instruction: op.opcode } : {}) };
@@ -295,9 +314,9 @@ export async function verifyBinaryPath(projectRoot: string, claim: BinaryPathCla
     if (!imported) return { ...unknown(`${last.target} is not the claimed ${importedFunction} import`, hops), ...identity };
   } else {
     if (target !== hexAddress(functionAddress!)) return { ...unknown("the final direct target differs from the claimed function address", hops), ...identity };
-    const endpoint = await r2Json(program, binary, `aa; pdfj @ ${functionAddress}`, work, signal);
-    if (!endpoint.ok || (endpoint.value as R2Function)?.addr !== target) {
-      return { ...unknown("the final target is not a recognized function entry", hops), ...identity };
+    const endpoint = await functionAt(functionAddress!);
+    if (!endpoint.ok || endpoint.func.addr !== target) {
+      return { ...unknown(`the final target is not a recognized function entry: ${endpoint.ok ? "address mismatch" : endpoint.reason}`, hops), ...identity };
     }
   }
   if (!artifactHashMatches(projectRoot, claim.file, claim.sha256)) {

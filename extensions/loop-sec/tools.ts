@@ -63,7 +63,8 @@ function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["
     ...snapshot.observations.filter((item) => item.round === round).map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : (item.files ?? []).join(", ")}`),
     ...snapshot.findings.filter((item) => item.round === round).map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : item.artifactLocation ? `${item.artifactLocation.file}@${item.artifactLocation.address}` : "evidence excerpt"}`),
     ...snapshot.surfaces.filter((item) => item.round === round && (item.status === "examined" || item.status === "cleared"))
-      .map((item) => `${item.id} ${item.location ? `${item.location.file}:${item.location.line}` : "unlocated"}`),
+      .map((item) => `${item.id} ${item.artifactLocation ? `${item.artifactLocation.file}@${item.artifactLocation.address}` :
+        item.location ? `${item.location.file}:${item.location.line}` : "unlocated"}`),
     ...readExecutions(root).filter((item) => item.round === round && item.exitCode === 0 && item.inputHashes.length > 0)
       .map((item) => `${item.id} ${item.inputHashes.map((file) => file.file).join(", ")}`),
     ...readBinaryVerifications(root).filter((item) => item.round === round && item.status !== "unknown")
@@ -851,6 +852,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       promptSnippet: "sec_surface — record one goal-relevant place worth examining",
       promptGuidelines: [
         "These are places, not assertions. Record the exact location and what remains to be checked.",
+        "Compiled targets use artifactLocation={file,sha256,address} from sec_target; file:line is only for real source text. Never use line=1 as a placeholder for a binary address.",
         "Prioritize goal-relevant locations as the investigation develops; there is no fixed enumeration phase.",
         "Include the entrypoints, the sinks, the trust boundaries, and any file you cannot yet explain but that looks load-bearing.",
         "An item you end up clearing is not wasted: it is a part of the project somebody looked at and found sound.",
@@ -869,6 +871,9 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         line: Type.Optional(
           Type.Number({ description: "1-based line, with `file`. Required for entrypoint / sink / boundary / file." }),
         ),
+        artifactLocation: Type.Optional(Type.Object({ file: Type.String(), sha256: Type.String(),
+          address: Type.String(), symbol: Type.Optional(Type.String()) },
+        { description: "Original compiled artifact and exact binary address; use instead of file+line." })),
         categories: Type.Optional(
           Type.Array(Type.String(), {
             description:
@@ -896,6 +901,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
           ...(params.kind ? { kind: params.kind as SecSurfaceKind } : {}),
           ...(params.file ? { file: params.file } : {}),
           ...(typeof params.line === "number" ? { line: params.line } : {}),
+          ...(params.artifactLocation ? { artifactLocation: params.artifactLocation } : {}),
           ...(params.categories && params.categories.length > 0 ? { categories: params.categories } : {}),
           ...(params.requires && params.requires.length > 0 ? { requires: params.requires } : {}),
           ...(typeof params.priority === "number" ? { priority: params.priority } : {}),
@@ -905,7 +911,8 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         }
         const s = result.value;
         const p = surfaceProgress(loadSec(root).snapshot);
-        const where = s.location ? ` ${s.location.file}:${s.location.line}` : "";
+        const where = s.artifactLocation ? ` ${s.artifactLocation.file}@${s.artifactLocation.address}` :
+          s.location ? ` ${s.location.file}:${s.location.line}` : "";
         return text(
           [
             `Added ${s.id} [${s.kind}] ${s.title}${where}`,
@@ -1081,12 +1088,12 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       name: "sec_update",
       label: "Correct a /goalsec finding",
       description:
-          "Change a field of a finding you already recorded. For a surface, reanchor=true with file+line refreshes its current original-source fingerprint and reopens it; a later findingId closes it only when the finding cites that exact current location. A field omitted is kept. Also supports ending a pursuit with blockers=[] or pursuitClosed. A finding retains a source location, manifest-checked binary coordinate, evidence excerpt, or a chain.",
+          "Change a finding or surface. A surface reanchor=true accepts either real source file+line or original binary artifactLocation={file,sha256,address}; it reopens the item. A later findingId closes it only when the finding cites that exact current coordinate. A field omitted is kept.",
       promptSnippet: "sec_update — correct a finding, or close the pursuit of its gate",
       parameters: Type.Object({
         id: Type.String({ description: "Finding or surface id, e.g. F-0003 or S-0002." }),
-        findingId: Type.Optional(Type.String({ description: "With id=S-xxxx, link an existing F-xxxx finding at the surface's source location and mark that surface examined." })),
-        reanchor: Type.Optional(Type.Boolean({ description: "With id=S-xxxx and file+line, refresh the original surface location and its current hash, leaving it open for review." })),
+        findingId: Type.Optional(Type.String({ description: "With id=S-xxxx, link an existing F-xxxx finding at the surface's exact source or binary coordinate." })),
+        reanchor: Type.Optional(Type.Boolean({ description: "With id=S-xxxx, replace the coordinate using source file+line or compiled artifactLocation; reopens for review." })),
         title: Type.Optional(Type.String()),
         category: Type.Optional(Type.String()),
         severity: Type.Optional(Type.Union(SEVERITIES.map((s) => Type.Literal(s)))),
@@ -1166,15 +1173,16 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
           if (typeof params.priority === "number") surfacePatch.priority = params.priority;
           if (typeof params.title === "string" && params.title.trim()) surfacePatch.title = params.title;
           if (params.reanchor) {
-            if (!params.file || !Number.isInteger(params.line) || params.line! < 1) {
-              return toolError("Surface reanchor needs file=<original path> and a positive line=<n>");
-            }
-            surfacePatch.location = { file: params.file, line: params.line };
-          } else if (params.file || params.line !== undefined) {
-            return toolError("Surface file/line changes need reanchor=true; otherwise they are ignored");
+            if (params.artifactLocation && !params.file && params.line === undefined) {
+              surfacePatch.artifactLocation = params.artifactLocation;
+            } else if (!params.artifactLocation && params.file && Number.isInteger(params.line) && params.line! >= 1) {
+              surfacePatch.location = { file: params.file, line: params.line };
+            } else return toolError("Surface reanchor needs either source file+line or binary artifactLocation={file,sha256,address}");
+          } else if (params.file || params.line !== undefined || params.artifactLocation) {
+            return toolError("Surface coordinate changes need reanchor=true; otherwise they are ignored");
           }
           if (Object.keys(surfacePatch).length === 0 && !params.findingId) {
-            return toolError(`REJECTED: nothing to change on ${params.id}. Surface items accept: requires, priority, title, reanchor with file+line, findingId.`);
+            return toolError(`REJECTED: nothing to change on ${params.id}. Surface items accept: requires, priority, title, reanchor with source file+line or binary artifactLocation, findingId.`);
           }
           const updated = params.findingId
             ? examineSurfaceWithFinding(root, params.id, params.findingId, surfacePatch as never)
@@ -1750,6 +1758,7 @@ pi.registerTool(
           exposureMode: Type.Optional(Type.Union([Type.Literal("assumed"), Type.Literal("verified")], { description: "assumed: audit a public-exposure premise from source without requiring a live host; verified: require deployment and version evidence. Defaults to assumed unless the objective explicitly asks for a real deployment." })),
           authPath: Type.Optional(Type.Union([Type.Literal("direct"), Type.Literal("bypass"), Type.Literal("either")], { description: "Direct unauthenticated path, bypass chain, or either. Inferred from the operator objective when stated." })),
           via: Type.Optional(Type.Array(Type.String(), { description: "Intermediate finding impact slugs that must be linked in the same combined finding via chainOf and a located path, e.g. [\"ssrf\"] for SSRF to RCE." })),
+          requireMechanism: Type.Optional(Type.Boolean({ description: "Require independently checked exploit-chain edges in addition to a witnessed effect. Automatically required when the operator asks for a chain or names an intermediate capability." })),
           count: Type.Optional(Type.Number({ description: "How many findings must match. Default 1." })),
           requireReproduced: Type.Optional(
             Type.Boolean({
@@ -1822,6 +1831,7 @@ pi.registerTool(
             ...(params.exposureMode ? { exposureMode: params.exposureMode } : {}),
             ...(params.authPath ? { authPath: params.authPath } : {}),
             ...(params.via ? { via: params.via } : {}),
+            ...(typeof params.requireMechanism === "boolean" ? { requireMechanism: params.requireMechanism } : {}),
             ...(typeof params.count === "number" ? { count: params.count } : {}),
             ...(typeof params.requireReproduced === "boolean" ? { requireReproduced: params.requireReproduced } : {}),
           });
@@ -1839,6 +1849,7 @@ pi.registerTool(
                 (g.publicReach ? (g.exposureMode === "verified" ? "、公网入口逐跳路径及部署/版本证据" : "、静态公网前提下的入口逐跳路径") : "") +
                 (g.authPath ? `、认证路径=${g.authPath}` : "") +
                 (g.via?.length ? `、经由=${g.via.join(",")}` : "") +
+                (g.requireMechanism ? "、逐跳机制已独立核验" : "") +
                 "、无 assumptions、无 blockers" +
                 (g.requireReproduced ? "、且已复现" : ""),
               `  现在：${goalTally(states)}`,
