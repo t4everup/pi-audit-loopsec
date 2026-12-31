@@ -24,12 +24,14 @@ import {
 import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, evidenceGrade, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
 import { loadSec, secStateDir } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
-import { readExecutions, runExecution, uniqueExecution } from "./execution.js";
+import { executionArtifactManifestCurrent, readExecutions, runExecution, uniqueExecution } from "./execution.js";
+import { archiveCoverageCurrent, listArchiveCoverage, mappedArchiveSourcesCurrent } from "./archiveCoverage.js";
+import { jvmVerificationCurrent, readJvmVerifications, recordJvmVerification } from "./jvmVerifier.js";
 import { discoverTarget, readTargetManifest, saveTargetManifest } from "./targetManifest.js";
 import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from "./skillRouter.js";
 import { planSourceScans, recordSourceScan } from "./sourceScan.js";
-import { artifactIndexPath, indexExecutionArtifacts, queryArtifactGraph, queryArtifactIndex,
-  syncVerifiedArtifactEdges } from "./artifactIndex.js";
+import { artifactIndexPath, artifactIndexStatus, indexExecutionArtifacts, maintainArtifactIndex,
+  queryArtifactGraph, queryArtifactIndex, syncVerifiedArtifactEdges } from "./artifactIndex.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
@@ -652,6 +654,8 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         `input fingerprints: ${record.inputHashes.map((item) => `${item.file} sha256=${item.sha256}`).join(", ") || "none (cannot support original-artifact analysis scope)"}\n` +
         `generated files: ${record.artifactFileCount ?? record.artifacts.length}; source-like files: ${record.artifactSourceCount ?? 0}; compact sample: ${record.artifacts.map((item) => item.file).join(", ") || "none"}\n` +
         `${record.artifactManifestPath ? `complete generated-file manifest: ${record.artifactManifestPath}${record.artifactManifestSha256 ? ` sha256=${record.artifactManifestSha256}` : " (incomplete)"}\n` : ""}` +
+        `${record.archiveCoverage ? `archive classes mapped: ${record.archiveCoverage.mapped}/${record.archiveCoverage.classCount}; unmapped ${record.archiveCoverage.unmapped}; nested archives ${record.archiveCoverage.nestedArchives}; ledger ${record.archiveCoverage.ledgerPath}\n` : ""}` +
+        `${record.archiveCoverageError ? `archive coverage unavailable: ${record.archiveCoverageError}\n` : ""}` +
         `${record.artifactManifestSha256 && record.artifactSourceCount ? `index searchable classes and text with sec_artifact_index id=${record.id}\n` : ""}` +
         `${record.artifactsTruncated ? "generated-file inventory incomplete; it cannot close archive analysis scope\n" : ""}` +
         `${record.error ? `error: ${record.error}\n` : ""}output:\n${record.output}`, { executionId: record.id });
@@ -660,26 +664,50 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_artifact_index",
     label: "Index or search original-bound decompiler output",
-    description: "With id=E-xxxx, build a regenerable SQLite index from a complete generated-file manifest and exactly one current original JAR/WAR/APK. With query, search text, symbols or lexical call candidates. mode=verified shows independently supported B/L edges separately. Search hits are leads, not independently verified calls. The full files and evidence log remain in the project directory.",
-    promptSnippet: "sec_artifact_index — index E-id output; query text, symbols, candidate calls or verified B/L edges",
+    description: "With id=E-xxxx, build or resume a regenerable SQLite index from a complete generated-file manifest and exactly one current original JAR/WAR/APK. Writes progress in batches; cancellation retains a restart checkpoint. With query, search text, symbols or lexical call candidates. mode=verified shows independently supported B/L/J edges separately. Search hits are leads, not independently verified calls.",
+    promptSnippet: "sec_artifact_index — index E-id output; query text, symbols, candidate calls or verified B/L/J edges",
     parameters: Type.Object({
       id: Type.Optional(Type.String({ description: "A successful full archive decompilation E-id to index." })),
       query: Type.Optional(Type.String({ description: "Search class, method, string or generated file path." })),
       mode: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("symbol"),
         Type.Literal("candidate"), Type.Literal("verified")],
-      { description: "text (default), declared class/method symbol, heuristic call candidate, or current independently supported B/L edge." })),
+      { description: "text (default), declared class/method symbol, heuristic call candidate, or current independently supported B/L/J edge." })),
       limit: Type.Optional(Type.Number({ description: "Maximum current hits, 1–100; default 20." })),
+      batchFiles: Type.Optional(Type.Number({ description: "Optional maximum generated files to index in this call; omit to continue until complete or cancelled." })),
+      maintenance: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("prune"), Type.Literal("compact")],
+      { description: "Show cache size; remove stale cache rows; or also VACUUM the SQLite cache. Formal logs are untouched." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       noteSecToolCall();
       const root = projectRootOf(ctx);
+      if (params.maintenance) {
+        if (params.id || params.query) return toolError("maintenance cannot be combined with id or query");
+        if (params.maintenance === "status") {
+          const status = artifactIndexStatus(root);
+          return text(`SQLite cache: ${status.bytes} bytes; ${status.analyses} analyses, ` +
+            `${status.generatedFiles} generated files, ${status.textChunks} text chunks, ` +
+            `${status.symbols} symbols, ${status.candidateEdges} candidate edges, ` +
+            `${status.verifiedEdges} verified edges, ${status.incompleteJobs} resumable jobs.`);
+        }
+        const result = maintainArtifactIndex(root, params.maintenance === "compact");
+        return result.ok ? text(`Cache maintenance: removed ${result.removedAnalyses} stale analyses and ` +
+          `${result.removedEdges} stale verified edges; ${result.before} → ${result.after} bytes. Formal logs untouched.`)
+          : toolError(result.error);
+      }
       if (params.id && params.query) return toolError("Use either id to build the index or query to search it.");
       if (params.id) {
-        const built = await indexExecutionArtifacts(root, params.id, loadSec(root).snapshot.loop?.round ?? 0);
+        if (params.batchFiles !== undefined && (!Number.isSafeInteger(params.batchFiles) ||
+            params.batchFiles < 1 || params.batchFiles > 100_000)) {
+          return toolError("batchFiles must be an integer from 1 to 100000");
+        }
+        const built = await indexExecutionArtifacts(root, params.id, loadSec(root).snapshot.loop?.round ?? 0,
+          { signal: _signal, ...(params.batchFiles ? { maxFilesPerCall: params.batchFiles } : {}) });
         return built.ok ? text(`Indexed ${built.evidenceId} from ${built.original}: ${built.files} generated files, ` +
           `${built.sourceFiles} source-like files, ${built.chunks} text chunks${built.rebuilt ? " (rebuilt)" : ""}. ` +
-          `SQLite cache: ${artifactIndexPath(root)}. Search with sec_artifact_index query=<term>.`,
-          { evidenceId: built.evidenceId, files: built.files, sourceFiles: built.sourceFiles, rebuilt: built.rebuilt })
+          `${built.complete ? "Complete." : `Paused at ${built.files}/${built.totalFiles}; call sec_artifact_index id=${built.evidenceId} to resume.`} ` +
+          `SQLite cache: ${artifactIndexPath(root)}. Search with sec_artifact_index query=<term> after completion.`,
+          { evidenceId: built.evidenceId, files: built.files, sourceFiles: built.sourceFiles,
+            rebuilt: built.rebuilt, complete: built.complete })
           : toolError(built.error);
       }
       if (params.mode === "verified") syncVerifiedArtifactEdges(root);
@@ -698,6 +726,57 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         `  original ${hit.originalFile} sha256=${hit.originalSha256}\n` +
         `  ${hit.excerpt.replaceAll("\n", " ").slice(0, 300)}`).join("\n") : "No current indexed hits. Index a full archive decompilation E-id first, or search with native tools.",
       { hits: hits.length });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_archive_coverage",
+    label: "Inspect original archive class coverage",
+    description: "For a full JAR/WAR decompilation E-id, list class entries mapped to generated source and unresolved entries. A missing mapping is an explicit coverage gap; it is not assumed to be a decompiler failure or a vulnerability.",
+    promptSnippet: "sec_archive_coverage — inspect mapped and unmapped original classes",
+    parameters: Type.Object({ id: Type.String({ description: "Full archive decompilation E-id." }),
+      status: Type.Optional(Type.Union([Type.Literal("mapped"), Type.Literal("unmapped"),
+        Type.Literal("nested"), Type.Literal("all")])),
+      limit: Type.Optional(Type.Number({ description: "Maximum class entries to show, 1–200." })) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      const run = uniqueExecution(root, params.id);
+      if (!run?.archiveCoverage || !archiveCoverageCurrent(root, run.archiveCoverage) ||
+          !executionArtifactManifestCurrent(root, run)) return toolError(`${params.id} has no current class coverage ledger`);
+      const coverage = run.archiveCoverage;
+      if (!mappedArchiveSourcesCurrent(root, coverage, run.cwd)) {
+        return toolError(`${params.id} mapped decompiler files changed; regenerate the archive analysis`);
+      }
+      const rows = await listArchiveCoverage(root, coverage, params.status ?? "unmapped", params.limit ?? 30);
+      return text(`${params.id}: ${coverage.mapped}/${coverage.classCount} original class entries mapped; ` +
+        `${coverage.unmapped} unresolved; ${coverage.nestedArchives} nested archives need separate review. ` +
+        `Ledger: ${coverage.ledgerPath}\n` +
+        (rows.length ? rows.map((row) => `${row.status} ${row.classEntry}` +
+          (row.derivedFile ? ` → ${row.derivedFile} sha256=${row.derivedSha256}` : "")).join("\n") : "No matching class entries."),
+      { classCount: coverage.classCount, mapped: coverage.mapped, unmapped: coverage.unmapped });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_jvm_verify",
+    label: "Check one direct JVM invoke in the original archive",
+    description: "Extract one exact class from a current original JAR/WAR and use javap to check a source method descriptor, invoke offset, symbolic owner, method and descriptor. Supports direct invoke instructions only; virtual dispatch, authentication and exploit effect require separate evidence. A supported result gains a J-id.",
+    promptSnippet: "sec_jvm_verify — independently check one JAR/WAR invoke edge",
+    parameters: Type.Object({
+      file: Type.String({ description: "Original project-relative JAR/WAR path." }),
+      sha256: Type.String({ description: "Exact original SHA-256 from sec_target." }),
+      from: Type.Object({ className: Type.String(), method: Type.String(), descriptor: Type.String() }),
+      to: Type.Object({ className: Type.String(), method: Type.String(), descriptor: Type.String() }),
+      at: Type.Optional(Type.Number({ description: "Exact bytecode invoke offset when known." })),
+      opcode: Type.Optional(Type.Union([Type.Literal("invokevirtual"), Type.Literal("invokespecial"),
+        Type.Literal("invokestatic"), Type.Literal("invokeinterface")])),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const result = recordJvmVerification(projectRootOf(ctx), params);
+      return result.ok ? text(`${result.value.id} ${result.value.status}: ${result.value.reason}` +
+        (result.value.observed ? `; ${result.value.observed.opcode} @${result.value.observed.at} ` +
+          `${result.value.observed.owner}.${result.value.observed.method}:${result.value.observed.descriptor}` : ""),
+      { jvmVerificationId: result.value.id, status: result.value.status }) : toolError(result.error);
     },
   }));
   pi.registerTool(defineTool({
@@ -1550,14 +1629,14 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         name: "sec_show",
         label: "Open one record in full",
         description:
-          "Return a full O/F/S/E/B/L/R/GP record, including link and runtime identity status. Use it to inspect evidence and state behind a brief.",
+          "Return a full O/F/S/E/B/L/J/R/GP record, including link and runtime identity status. Use it to inspect evidence and state behind a brief.",
         promptSnippet: "sec_show — the full record, not the brief's summary",
         promptGuidelines: [
           "Use it when the brief says '…and N more' or when you need a finding's full reasoning/path/PoC rather than the one-line entry.",
           "Use it on an observation id from `sec_recall` when you need the detail the recall line clipped.",
         ],
         parameters: Type.Object({
-          id: Type.String({ description: "O/F/S/E/B/L/R-0001 or GP-<16hex>." }),
+          id: Type.String({ description: "O/F/S/E/B/L/J/R-0001 or GP-<16hex>." }),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
@@ -1582,6 +1661,12 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
             return record ? text(JSON.stringify({ ...record, current: linkVerificationCurrent(root, record),
               grade: evidenceGrade(loadSec(root).snapshot, root, record.id) }, null, 2),
               { kind: "artifact-link" }) : text(`${params.id} not found in this run`, { found: false });
+          }
+          if (/^J-\d+$/.test(params.id)) {
+            const matches = readJvmVerifications(root).filter((item) => item.id === params.id);
+            return matches.length === 1 ? text(JSON.stringify({ ...matches[0],
+              current: jvmVerificationCurrent(root, matches[0]!) }, null, 2),
+            { kind: "jvm-verification" }) : text(`${params.id} not found or ambiguous in this run`, { found: false });
           }
           if (/^R-\d+$/.test(params.id)) {
             const record = readRuntimeIdentities(root).find((item) => item.id === params.id);
@@ -2004,6 +2089,8 @@ export const SEC_TOOL_NAMES = [
   "sec_scope",
   "sec_source_scan",
   "sec_artifact_index",
+  "sec_archive_coverage",
+  "sec_jvm_verify",
   "sec_metrics",
   "sec_skill",
   "sec_target",

@@ -67,22 +67,28 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 | 用途 | 工具 |
 |---|---|
-| 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_artifact_index`、`sec_source_scan` |
+| 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_artifact_index`、`sec_archive_coverage`、`sec_source_scan` |
 | 目标与研究状态 | `sec_goal`、`sec_constraint`、`sec_research` |
 | 攻击面与事实 | `sec_surface`、`sec_observe`、`sec_clear`、`sec_reopen`、`sec_dig` |
-| 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_link_verify`、`sec_runtime_identity_verify`、`sec_dynamic_verify` |
+| 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_jvm_verify`、`sec_link_verify`、`sec_runtime_identity_verify`、`sec_dynamic_verify` |
 | 子任务 | `sec_delegate_suggest`、`sec_delegate`、`sec_tasks` |
 | 范围、回读与耗时 | `sec_scope`、`sec_artifact_scope`、`sec_recall`、`sec_show`、`sec_escalate`、`sec_metrics` |
 
-主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`B-id` 为二进制内部路径核验，`L-id` 为跨文件/跨产物静态连接核验，`R-id` 为本地监听进程及映射 ELF 的运行时身份，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
+主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`B-id` 为 ELF 内部路径核验，`J-id` 为 JVM 字节码调用点核验，`L-id` 为跨文件/跨产物静态连接核验，`R-id` 为本地监听进程及映射 ELF 的运行时身份，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
 
 `sec_exec` 以 argv 运行本地程序，保存命令、原始输入文件哈希、输出和生成产物。原生 bash 与 MCP 工具仍可使用；插件不替宿主增加工具白名单。配置了 MCP 描述文件的分析工具结果也会获得运行目录内的 E-id。例如 IDA MCP 的 `ida_open_database` 必须匹配当前目标清单中的原件，随后同一 OMP 会话的 `ida_execute_python` 才可继承其哈希与实例绑定。关闭实例、换会话或原件变化会使后续结果失去该绑定。记录保存已安装 IDA MCP 的版本与实现文件摘要；缺少实现身份时不会升级为正式的原件绑定证据。完整输出按保留预算复制到运行目录；`sec_show <E-id>` 可查看记录与证据等级。MCP 的任意 Python 输出属于原件绑定的分析材料，打印一个地址不能独立证明 GP 路径。E-id 在执行前原子预留；历史同号记录仍可回读排查，但不能作为唯一正式证据。`allowCommandProbes` 只控制插件专用的命令/动态探测工具，不控制 OMP/Pi 的其他工具。`allowDestructiveProbes` 是这些专用探测工具的独立设置。
 
 `sec_exec inputFiles` 对大型原件分块计算 SHA-256，不再有 50 MB 输入上限；声明的文件缺失、越出项目或无法计算指纹时会在执行前明确拒绝。反编译在独立产物目录运行时，argv 中与 `inputFiles` 完全匹配的相对路径自动解析到项目原件。原件哈希只证明工具输入身份：`file`/`strings` 等元数据输出不会把整个产物标成已分析；JAR/WAR/APK 至少需要绑定原件的完整反编译调用和运行目录内的可哈希源码产物，单类反编译仍是线索。E-id 只展示前 200 个输出文件，完整路径、大小与哈希保存在 `artifact-manifests/E-id.jsonl`；完整清单失败时不会关闭归档分析范围。
 
-对完整归档反编译的 E-id 调用 `sec_artifact_index id=E-xxxx`，可把原件哈希、工具身份、全部派生文件和源码文本片段写入项目内的 SQLite 检索缓存。`query=<词>` 默认检索文本；`mode=symbol` 查类/方法与近似行范围，`mode=candidate` 查反编译文本中的词法调用线索，`mode=verified` 单独列出当前 B/L 独立核验的边。索引可从 E-id 和输出清单重建，**文本命中与词法调用边只是线索**；正式证据仍按原件、位置和逐跳核验规则判断。旧版 E-id 未保存完整派生清单时需重新执行分析才能建立该映射。
+完整 JAR/WAR 反编译会把原件中央目录中的类逐一登记到 `archive-coverage/E-id.jsonl`，并尝试映射到生成的源码；`sec_archive_coverage id=E-xxxx status=unmapped|nested|mapped` 可查未解类、嵌套归档及映射结果。未映射类和嵌套归档会留在审计盲区；类名映射不能证明反编译内容正确。最终验收会重新哈希映射到的源码文件。旧 E-id 没有类级台账时需重新执行完整反编译。APK 保留现有完整输出清单规则，没有这份 JAR/WAR 类级台账。
 
-SQLite 另存项目文件状态（路径、哈希、大小、mtime/ctime、来源原件），以及每个运行当前 G/S/O/F/E、源码分片、候选点处置、范围状态与轮次耗时的可重建投影。根扫描在已扫文件和目录状态未变时复用结果；较大的 tree/E-id/分片 JSONL 增长时只折叠新增尾部。小日志继续使用内存折叠，避免 SQLite 开销；约 128 KB 后启用持久投影，显式分片或指标查询可提前创建数据库。`sec_metrics` 展示轮次 p95、工具活动计数和各阶段耗时。JSONL 仍是正式账本；数据库丢失或不可写时回退到原有读取路径，关键证据验收仍校验当前原件。
+对完整归档反编译的 E-id 调用 `sec_artifact_index id=E-xxxx`，可把原件哈希、工具身份和全部派生文件写入项目内的 SQLite 检索缓存。大归档索引按批提交，可用 `batchFiles=<正整数>` 分次索引；取消后再次传相同 E-id 会从已提交的文件继续。完成前的索引不会返回搜索命中。`query=<词>` 默认检索文本；`mode=symbol` 查类/方法与近似行范围，`mode=candidate` 查反编译文本中的词法调用线索，`mode=verified` 单独列出当前 B/L/J 独立核验的边。索引可从 E-id 和输出清单重建，**文本命中与词法调用边只是线索**；正式证据仍按原件、位置和逐跳核验规则判断。旧版 E-id 未保存完整派生清单时需重新执行分析才能建立该映射。
+
+`sec_jvm_verify` 可从当前原始 JAR/WAR 中只取一个类，调用已安装的 `javap` 检查源方法描述符、`invoke*` 偏移、目标符号所属类、方法和描述符，生成 `J-id`。它核对的是字节码符号调用点；`invokevirtual` 和 `invokeinterface` 的实际实现可能由继承和动态分派决定。入口可达、认证状态与效果还需另行核验；J-id 不能单独证明漏洞。`sec_show J-id` 可以回读记录，`sec_artifact_index mode=verified` 可查看当前有效的 J 边。
+
+SQLite 另存项目文件状态（路径、哈希、大小、mtime/ctime、来源原件），以及每个运行当前 G/S/O/F/E、源码分片、候选点处置、范围状态与轮次耗时的可重建投影。根扫描在已扫文件和目录状态未变时复用结果；较大的 tree/E-id/分片 JSONL 增长时只折叠新增尾部。小日志继续使用内存折叠，避免 SQLite 开销；约 128 KB 后启用持久投影，显式分片或指标查询可提前创建数据库。`sec_metrics` 展示轮次 p95、工具活动计数和各阶段耗时。JSONL 仍是正式账本；新进程首次使用投影前会从 JSONL 重建可信内容，正式结案再直接重放 JSONL 并校验当前文件，SQLite 缓存不能单独决定结论。
+
+全文检索采用不保存源码正文的 FTS5 索引；旧版全文缓存首次打开时会清空并需要重新调用 `sec_artifact_index id=E-xxxx` 建立。`sec_artifact_index maintenance=status|prune|compact` 可查看缓存体积、清理原件/清单已变化的搜索条目，并按需执行 SQLite 压缩；正式 E/J/B/L 记录和类级台账不受清理影响。`maxArtifactBytes` 预算现在计入项目 SQLite、运行 SQLite、WAL/SHM、反编译输出和类级台账。
 
 ### 目标验收边界
 
@@ -127,12 +133,15 @@ OMP 版提供五个按问题分工的角色：`source-flow`（源码入口与数
     target-manifest.json         源码、编译产物与工具清单
     executions.jsonl             E-id 执行记录
     artifact-manifests/          E-id 的完整生成文件清单（使用时）
+    archive-coverage/            JAR/WAR 的 E-id 类级覆盖台账（使用时）
     source-scans.jsonl           源码分片与文件指纹（使用时）
     source-scan-plan.json        当前分片进度快照（使用时）
     binary-verifications.jsonl   B-id 内部路径记录（使用时）
+    jvm-verifications.jsonl      J-id 字节码调用点记录（使用时）
     artifact-links.jsonl          L-id 跨文件/跨产物连接记录（使用时）
     runtime-identities.jsonl      R-id 本地进程/ELF 映射记录（使用时）
     execution-id-reservations.jsonl  E-id 原子预留日志
+    jvm-verification-id-reservations.jsonl  J-id 原子预留日志（使用时）
     goal-proofs.jsonl            GP-id 动态见证（使用时）
     tool-events.jsonl            被动工具结果摘要
     SEC-REPORT.md                当前报告

@@ -4,7 +4,7 @@ import * as path from "node:path";
 
 import { languageForFile } from "./languageRegistry.js";
 import { loadSettings, PROBE_SKIP_DIRS } from "./settings.js";
-import { sourceCandidateInventory, type SourceInventory } from "./sourceInventory.js";
+import { sourceCandidateInventory, sourceFileFingerprint, type SourceInventory } from "./sourceInventory.js";
 import { currentProjectHashes } from "./fileState.js";
 import { readRootScanProjection, readScanProjection, recordRoundMetric, upsertScanProjection,
   writeRootScanProjection, writeScanPlanProjection } from "./runProjection.js";
@@ -141,19 +141,20 @@ function readScans(projectRoot: string, signature: string, runDir?: string): Sca
 
 /** Merge only fresh shard files; root truncation clears only when every eligible source file was seen. */
 export function mergeSourceScans(projectRoot: string, base: SourceInventory, impacts: readonly string[], observed: readonly string[],
-  runDir?: string): SourceInventory {
+  runDir?: string, verifyBytes = false): SourceInventory {
   if (!base.truncated) return base;
   const scans = readScans(projectRoot, sourceScanSignature(impacts, observed), runDir);
   if (scans.length === 0) return base;
   const fingerprints = new Map<string, string>();
   const lineCounts = new Map<string, number>();
   const candidates = new Map<string, SourceInventory["candidates"][number]>();
-  const currentHashes = currentProjectHashes(projectRoot, [base, ...scans.map((item) => item.inventory)]
-    .flatMap((inventory) => inventory.fileFingerprints.map((file) => file.file))).hashes;
+  const currentHashes = verifyBytes ? undefined : currentProjectHashes(projectRoot,
+    [base, ...scans.map((item) => item.inventory)]
+      .flatMap((inventory) => inventory.fileFingerprints.map((file) => file.file))).hashes;
   for (const inventory of [base, ...scans.map((item) => item.inventory)]) {
     const freshFiles = new Set<string>();
     for (const file of inventory.fileFingerprints) {
-      if (currentHashes.get(file.file) === file.sha256) {
+      if ((verifyBytes ? sourceFileFingerprint(projectRoot, file.file) : currentHashes?.get(file.file)) === file.sha256) {
         fingerprints.set(file.file, file.sha256);
         freshFiles.add(file.file);
       }

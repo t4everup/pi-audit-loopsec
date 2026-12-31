@@ -10,6 +10,7 @@ import { redactSecrets } from "./redaction.js";
 import { reserveExecutionId } from "./executionIds.js";
 import { sha256File } from "./fileHash.js";
 import { readExecutionProjection } from "./runProjection.js";
+import { recordArchiveCoverage, type ArchiveCoverage } from "./archiveCoverage.js";
 
 export type ExecutionPurpose = "inspect" | "build" | "decompile" | "test" | "verify";
 export interface ExecutionInput {
@@ -56,6 +57,8 @@ export interface ExecutionRecord {
   artifactFileCount?: number;
   artifactSourceCount?: number;
   artifactSummaryTruncated?: boolean;
+  archiveCoverage?: ArchiveCoverage;
+  archiveCoverageError?: string;
   /** True only when the complete generated-file inventory could not be written. */
   artifactsTruncated: boolean;
   output: string;
@@ -82,6 +85,10 @@ export function readExecutions(projectRoot: string, runDir?: string): ExecutionR
   const projected = readExecutionProjection(executionLogPath(projectRoot, runDir));
   if (projected !== undefined) return (projected as ExecutionRecord[]).map((record) =>
     record.source === "pi-bash" ? { ...record, inputHashes: [] } : record);
+  return readExecutionsCanonical(projectRoot, runDir);
+}
+
+export function readExecutionsCanonical(projectRoot: string, runDir?: string): ExecutionRecord[] {
   try {
     return fs.readFileSync(executionLogPath(projectRoot, runDir), "utf8").split("\n").flatMap((line) => {
       if (!line.trim()) return [];
@@ -136,8 +143,14 @@ export function repeatedFailedExecution(projectRoot: string): string | undefined
 
 export function artifactDiskUsage(projectRoot: string): number {
   const runRoot = secStateDir(projectRoot);
-  const stack = [path.join(runRoot, "artifacts"), path.join(runRoot, "artifact-manifests")];
+  const stack = [path.join(runRoot, "artifacts"), path.join(runRoot, "artifact-manifests"),
+    path.join(runRoot, "archive-coverage")];
+  const databases = [path.join(runRoot, "state-index.sqlite"),
+    path.join(projectRoot, ".pi-loopsec", "project", "artifact-index.sqlite")];
   let total = 0;
+  for (const file of databases) for (const candidate of [file, `${file}-wal`, `${file}-shm`]) {
+    try { total += fs.statSync(candidate).size; } catch { /* An absent cache costs no space. */ }
+  }
   while (stack.length > 0) {
     const dir = stack.pop()!;
     let entries: fs.Dirent[];
@@ -355,6 +368,14 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
   const artifactManifestPath = path.join(runRoot, "artifact-manifests", `${id}.jsonl`);
   const artifacts = workspace === "artifact" ? artifactFiles(cwd, artifactManifestPath)
     : { files: [], truncated: false, summaryTruncated: false, fileCount: 0, sourceCount: 0 };
+  const archiveInputs = inputs.filter((item) => /\.(?:jar|war)$/i.test(item.file));
+  const archiveCoverage = workspace === "artifact" && input.purpose === "decompile" &&
+    exitCode === 0 && !timedOut &&
+    archiveInputs.length === 1 && artifacts.manifestSha256 && !artifacts.truncated
+    ? await recordArchiveCoverage({ runRoot, id,
+      originalFile: path.resolve(projectRoot, archiveInputs[0]!.file),
+      originalSha256: archiveInputs[0]!.sha256, outputManifestPath: artifactManifestPath,
+      outputManifestSha256: artifacts.manifestSha256 }) : undefined;
   const activeRound = loadSecIn(projectRoot, runDir)?.snapshot.loop?.round;
   const executionError = spawnError && !(exitCode === 0 && (output.trim() || artifacts.files.length > 0))
     ? spawnError : writeError;
@@ -368,6 +389,8 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
     ...(workspace === "artifact" ? { artifactManifestPath, artifactFileCount: artifacts.fileCount,
       artifactSourceCount: artifacts.sourceCount, artifactSummaryTruncated: artifacts.summaryTruncated } : {}),
     ...(artifacts.manifestSha256 ? { artifactManifestSha256: artifacts.manifestSha256 } : {}),
+    ...(archiveCoverage?.ok ? { archiveCoverage: archiveCoverage.value } :
+      archiveCoverage && !archiveCoverage.ok ? { archiveCoverageError: archiveCoverage.error } : {}),
     output, outputFile, outputBytes, retainedOutputBytes, outputTruncated, redacted: redactedAny,
     exitCode,
     timedOut,

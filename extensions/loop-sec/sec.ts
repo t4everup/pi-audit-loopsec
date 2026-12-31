@@ -51,10 +51,11 @@ import { adoptableAssets, appendProjectAssets, projectStamp } from "./assets.js"
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { SEC_STATE_DIR_NAME, appendSecEvent, appendSecEventIn, listRuns, loadSec, loadSecIn, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
+import { SEC_STATE_DIR_NAME, appendSecEvent, appendSecEventIn, listRuns, loadSec, loadSecCanonical, loadSecIn, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
-import { sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
+import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint,
+  type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry,
   verifyPhpSessionValueHop, verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
 import { markReportFresh } from "./reportFreshness.js";
@@ -63,7 +64,9 @@ import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import { redactSecrets } from "./redaction.js";
 export { redactSecrets } from "./redaction.js";
-import { executionArtifactManifestCurrent, readExecutions, repeatedFailedExecution, uniqueExecution, type ExecutionRecord } from "./execution.js";
+import { executionArtifactManifestCurrent, readExecutions, readExecutionsCanonical, repeatedFailedExecution, uniqueExecution, type ExecutionRecord } from "./execution.js";
+import { archiveCoverageCurrent, mappedArchiveSourcesCurrent } from "./archiveCoverage.js";
+import { jvmVerificationCurrent, readJvmVerifications } from "./jvmVerifier.js";
 import { loadMcpCatalog } from "./mcpCatalog.js";
 import { readMcpEvidenceOutput } from "./mcpEvidence.js";
 import { linkMatchesAnchors, linkVerificationCurrent, linksForSnapshot } from "./artifactLinks.js";
@@ -3067,13 +3070,15 @@ export function goalScanTerms(snapshot: TreeSnapshot): { impacts: string[]; obse
 }
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
-export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string, runDir?: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
+export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string, runDir?: string,
+  verifyBytes = false): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
   const started = performance.now();
   const { impacts, observed } = goalScanTerms(snapshot);
   // Source files may change while a snapshot remains in memory. Rebuild the inventory so a new sink
   // cannot disappear behind a snapshot-keyed cache (and a removed sink cannot remain as a candidate).
-  const inventory = mergeSourceScans(projectRoot, cachedRootSourceScan(projectRoot, impacts, observed, runDir),
-    impacts, observed, runDir);
+  const base = verifyBytes ? sourceCandidateInventory(projectRoot, impacts, observed)
+    : cachedRootSourceScan(projectRoot, impacts, observed, runDir);
+  const inventory = mergeSourceScans(projectRoot, base, impacts, observed, runDir, verifyBytes);
   const dispositions = new Map<string, SecObservation>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {
@@ -3124,7 +3129,8 @@ export interface GoalAuditReadiness {
 }
 
 function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
-  artifact: { file: string; sha256?: string }, catalog = loadToolCatalog(), targetKind?: string): boolean {
+  artifact: { file: string; sha256?: string }, catalog = loadToolCatalog(), targetKind?: string,
+  verifyBytes = false): boolean {
   const kind = targetKind ?? readTargetManifest(projectRoot)?.artifacts.find((item) => item.file === artifact.file)?.kind;
   const archive = kind === "jar" || kind === "war" || kind === "apk";
   const usefulCapability = (capabilities: readonly string[]): boolean => archive
@@ -3161,6 +3167,11 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
       arg === "--single-class" || arg.startsWith("--single-class=") ||
       arg === "--single-class-output" || arg.startsWith("--single-class-output=")) ||
       !executionArtifactManifestCurrent(projectRoot, run) || (run.artifactSourceCount ?? 0) === 0)) return false;
+  if ((kind === "jar" || kind === "war") && (!archiveCoverageCurrent(projectRoot, run.archiveCoverage) ||
+      run.archiveCoverage?.outputManifestSha256 !== run.artifactManifestSha256 ||
+      run.archiveCoverage?.originalSha256 !== artifact.sha256)) return false;
+  if (verifyBytes && (kind === "jar" || kind === "war") &&
+      !mappedArchiveSourcesCurrent(projectRoot, run.archiveCoverage!, run.cwd)) return false;
   const registered = catalog.tools.some((tool) => tool.available && tool.resolvedPath &&
     tool.mode === "static" && tool.analysisRole === "primary" && usefulCapability(tool.capabilities) &&
     (!archive || run.artifactSourceCount! > 0) &&
@@ -3223,7 +3234,8 @@ export function scopeCategoryEvidenceMatches(snapshot: TreeSnapshot, id: string,
 }
 
 /** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
-export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string, runDir?: string): GoalAuditReadiness {
+export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string, runDir?: string,
+  verifyBytes = false): GoalAuditReadiness {
   const started = performance.now();
   if (projectRoot) snapshot = surfaceSnapshotForEvidence(projectRoot, snapshot).snapshot;
   const loop = snapshot.loop;
@@ -3231,7 +3243,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
   if (loop.goals.some((goal) => goal.publicReach && goalExposureMode(goal, snapshot) === "verified")) required.push("deployment", "baseline");
   const coverage = loop.research?.coverage ?? [];
-  const inventory = projectRoot && loop.goals.length > 0 ? goalSourceInventory(snapshot, projectRoot, runDir) : undefined;
+  const inventory = projectRoot && loop.goals.length > 0 ? goalSourceInventory(snapshot, projectRoot, runDir, verifyBytes) : undefined;
   const gaps: string[] = [];
   const blindSpots: string[] = [];
   const deferred: string[] = [];
@@ -3249,7 +3261,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         ? targetManifestFresh(projectRoot, manifest) : { fresh: true };
       if (!freshness.fresh) gaps.push(`目标清单已过期：${freshness.reason}；重新调用 sec_target`);
       if (manifest.truncated) blindSpots.push(`交付物清单未扫完：${manifest.reason ?? "达到扫描预算"}`);
-      const executions = readExecutions(projectRoot, runDir);
+      const executions = verifyBytes ? readExecutionsCanonical(projectRoot, runDir) : readExecutions(projectRoot, runDir);
       const binaryVerifications = readBinaryVerifications(projectRoot, runDir);
       const broad = broadAuditObjective(loop.objective);
       const declaredGoals = loop.goals;
@@ -3268,7 +3280,14 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       const deferredArtifacts: typeof manifest.artifacts = [];
       let excludedArtifacts = 0;
       for (const artifact of manifest.artifacts) {
-        const analyzedBy = executions.find((record) => executionAnalyzedArtifact(projectRoot, record, artifact, toolCatalog, artifact.kind));
+        const analyzedBy = executions.find((record) =>
+          executionAnalyzedArtifact(projectRoot, record, artifact, toolCatalog, artifact.kind, verifyBytes));
+        if (analyzedBy?.archiveCoverage?.unmapped && ["jar", "war"].includes(artifact.kind)) {
+          blindSpots.push(`${artifact.file} 的原件类级覆盖仍有 ${analyzedBy.archiveCoverage.unmapped}/${analyzedBy.archiveCoverage.classCount} 个类无法映射到反编译输出；查 archive-coverage/${analyzedBy.id}.jsonl`);
+        }
+        if (analyzedBy?.archiveCoverage?.nestedArchives && ["jar", "war"].includes(artifact.kind)) {
+          blindSpots.push(`${artifact.file} 含 ${analyzedBy.archiveCoverage.nestedArchives} 个嵌套归档，尚未逐个核对其中类；查 archive-coverage/${analyzedBy.id}.jsonl`);
+        }
         const examined = binaryVerifications.some((record) => record.status === "supported" &&
           record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
           artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
@@ -3746,14 +3765,17 @@ export function abandonGoal(projectRoot: string, id: string, reason: string, at 
 export function concludeGoalInconclusive(projectRoot: string, id: string, reason: string, at = nowIso()): Result<SecGoal> {
   const key = asText(id).trim().toUpperCase();
   const explanation = asText(reason).trim();
-  const snapshot = loadSec(projectRoot).snapshot;
+  const canonical = loadSecCanonical(projectRoot);
+  if (canonical.readError || canonical.torn || canonical.malformed) return { ok: false,
+    errors: ["the current audit journal is unreadable or incomplete; repair it before settling a goal"] };
+  const snapshot = canonical.snapshot;
   const goal = (snapshot.loop?.goals ?? []).find((item) => item.id === key);
   if (!goal) return { ok: false, errors: [`${key || "(no id)"} is not a goal of this run`] };
   if (explanation.length < 20) return { ok: false, errors: ["reason must explain the unresolved evidence or scope in at least 20 characters"] };
   if (goal.state === "abandoned" || goal.state === "inconclusive") return { ok: false, errors: [`${key} is already settled`] };
   const state = goalStates(snapshot, [goal], projectRoot)[0];
   if (state?.met) return { ok: false, errors: [`${key} is already proven by ${state.matched.join(", ")}; correct the finding first if its evidence is wrong`] };
-  const audit = goalAuditReadiness(snapshot, projectRoot);
+  const audit = goalAuditReadiness(snapshot, projectRoot, undefined, true);
   if (audit.pending.length > 0) return { ok: false, errors: [
     `cannot conclude ${key} inconclusive while the audit scope is still open: ${audit.pending.slice(0, 6).join("; ")}. ` +
     "Continue source review, or pause the run when evidence cannot advance; unreviewed scope is not an inconclusive security result.",
@@ -6951,7 +6973,7 @@ export function renderResearchBrief(
   }
 
   if (snapshot.roundRecords.length < 2) {
-    lines.push("先用 `sec_target` 识别源码、编译交付物、CLI 和当前 OMP MCP 分析器；按需调用原生工具或 `sec_exec` 留存 E-id。IDA MCP 同会话查询可得到原件绑定 E-id，但任意 Python 输出不独立证明地址。跨文件/产物跳用 `sec_link_verify` 核对 L-id；x86-64 ELF 内部直连用 `sec_binary_verify` 核对 B-id；本地 Linux 活目标可用 `sec_runtime_identity_verify` 将监听 PID 与映射 ELF 绑定为 R-id。E/L/B/R 均不能单独证明完整漏洞效果。");
+    lines.push("先用 `sec_target` 识别源码、编译交付物、CLI 和当前 OMP MCP 分析器；按需调用原生工具或 `sec_exec` 留存 E-id。大 JAR/WAR 的完整反编译可用 `sec_artifact_index` 分批索引，再用 `sec_archive_coverage` 看未映射类和嵌套归档；具体 JVM 调用点可用 `sec_jvm_verify` 核对 J-id。IDA MCP 同会话查询可得到原件绑定 E-id，但任意 Python 输出不独立证明地址。跨文件/产物跳用 `sec_link_verify` 核对 L-id；x86-64 ELF 内部直连用 `sec_binary_verify` 核对 B-id；本地 Linux 活目标可用 `sec_runtime_identity_verify` 将监听 PID 与映射 ELF 绑定为 R-id。E/J/L/B/R 均不能单独证明完整漏洞效果。");
     lines.push("");
   }
   if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") {
@@ -7008,7 +7030,7 @@ export function renderResearchBrief(
   lines.push("");
 
   if (compact) {
-    lines.push("工具：读源码；sec_target 识别目标及 CLI/MCP 分析器；sec_skill 按需加载方法；sec_exec 和已配置 MCP 查询留存 E-id；sec_link_verify 核对 L-id；sec_binary_verify 核对 ELF 内部 B-id；本地活 ELF 可用 sec_runtime_identity_verify 核对 R-id；sec_observe、sec_finding、sec_research 留存事实、发现和下一步。记录按需用 sec_recall、sec_show 取回。");
+    lines.push("工具：读源码；sec_target 识别目标及 CLI/MCP 分析器；sec_skill 按需加载方法；sec_exec 和已配置 MCP 查询留存 E-id；sec_artifact_index / sec_archive_coverage 处理大型反编译与类级缺口；sec_jvm_verify 核对原始类字节码调用 J-id；sec_link_verify 核对 L-id；sec_binary_verify 核对 ELF 内部 B-id；本地活 ELF 可用 sec_runtime_identity_verify 核对 R-id；sec_observe、sec_finding、sec_research 留存事实、发现和下一步。记录按需用 sec_recall、sec_show 取回。");
     lines.push("研究状态以 sec_research 持久保存；Pi todo 可用但不是每轮必需，不必把同一计划反复写两处。");
     if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("独立缺口可先用 sec_delegate_suggest 取可选任务卡，再用 sec_delegate 按需委派；用 sec_tasks 查看提议并在主会话核对正式证据后采纳。委派本身不算漏洞进展。");
   } else {
@@ -7019,6 +7041,8 @@ export function renderResearchBrief(
       `| 读文件 / 搜索 / 跑命令 | 永远可用，不产生记录。**读完的结论要用工具写下来，否则下一轮它就没了。** |`,
     );
     lines.push("| `sec_target` / `sec_exec` | 识别源码与交付物；在没有 finding 时也可运行工具并保留 E-id、输出与产物。 | ");
+    lines.push("| `sec_artifact_index` / `sec_archive_coverage` | 分批索引完整反编译输出，查类级映射、未解类和嵌套归档；文本命中仅是线索。 | ");
+    lines.push("| `sec_jvm_verify` | 从当前 JAR/WAR 原件提取单个类，独立核对 invoke 符号调用点；J-id 不证明虚方法实际分派或漏洞效果。 | ");
     lines.push("| `sec_binary_verify` | 对 x86-64 ELF 直接调用和 rdi 参数逐跳机器核验；间接跳/守卫未知不算证明。 | ");
     lines.push("| `sec_link_verify` | 对当前原件的特定源码配置/字节码/ELF 跨文件连接独立核对；L-id 只证明静态连接。 | ");
     lines.push("| `sec_runtime_identity_verify` | Linux 本地进程、IPv4 监听 socket 与实际映射 ELF 的同一进程身份；R-id 不替代认证或效果证明。 | ");
@@ -7663,6 +7687,7 @@ export function renderSecReport(
   const lines: string[] = [];
   const findings = snapshot.findings;
   const runtimeProofs = projectRoot ? goalProofsForSnapshot(projectRoot, snapshot) : [];
+  const jvmProofs = projectRoot ? readJvmVerifications(projectRoot, opts.runDir) : [];
   const runtimeEffectFindingIds = new Set(projectRoot ? (snapshot.loop?.goals ?? []).flatMap((goal) =>
     findings.filter((finding) => evaluateGoalEvidence(goal, finding, goal.requireReproduced === true,
       snapshot, projectRoot).effectWitnessed).map((finding) => finding.id)) : []);
@@ -8279,6 +8304,25 @@ export function renderSecReport(
           : `  Dynamic witness ${proof.id}: ${proof.status}${current ? " (current original)" : " (current validity unconfirmed)"}; ${proof.reason}. Use sec_show ${proof.id} for the target-side effect and original artifacts. An E-id alone does not prove internal call semantics.`);
       }
     });
+  }
+
+  if (jvmProofs.length > 0) {
+    lines.push("", lang === "zh" ? "### JVM 字节码调用核验" : "### JVM bytecode invoke checks", "");
+    lines.push(lang === "zh"
+      ? "J-id 仅核对原始类字节码中的符号调用点；虚方法的实际实现、认证边界与漏洞效果需要另行验证。"
+      : "A J-id checks a symbolic invoke in original class bytes. Virtual dispatch, authentication and exploit effects need separate checks.");
+    lines.push("");
+    for (const proof of jvmProofs.slice(-10)) {
+      const current = Boolean(projectRoot && jvmVerificationCurrent(projectRoot, proof));
+      const from = `${proof.claim.from.className}.${proof.claim.from.method}${proof.claim.from.descriptor}`;
+      const to = `${proof.claim.to.className}.${proof.claim.to.method}${proof.claim.to.descriptor}`;
+      lines.push(`- ${proof.id} ${proof.status}${proof.status === "supported" && !current ? " (stale)" : ""}: ` +
+        `${proof.claim.file} ${from} → ${to}${proof.observed ? ` @${proof.observed.at}` : ""}`);
+    }
+    if (jvmProofs.length > 10) lines.push(lang === "zh"
+      ? `- 另有 ${jvmProofs.length - 10} 条旧记录；用 sec_show J-id 回读。`
+      : `- ${jvmProofs.length - 10} older records; use sec_show J-id to inspect them.`);
+    lines.push("");
   }
 
   // ---- what was not read --------------------------------------------------

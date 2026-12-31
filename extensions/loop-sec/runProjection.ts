@@ -24,6 +24,12 @@ export function runProjectionEnabled(logFile: string): boolean {
 }
 
 const schemaReady = new Set<string>();
+const trustedCheckpoints = new Map<string, { offset: number; payloadSha: string }>();
+const trustedExecutions = new Map<string, { offset: number; payloads: Map<number, string>;
+  counts: Map<string, number> }>();
+const trustedScans = new Map<string, { offset: number; inventories: Map<string, string> }>();
+const trustedRootScans = new Map<string, string>();
+const digest = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 function openRunDb(logFile: string): DatabaseSync {
   const file = runProjectionPath(logFile);
@@ -122,15 +128,21 @@ export function readLogTail(logFile: string, offset: number, length: number): st
 
 export function readRunCheckpoint(logFile: string, stat: fs.Stats): RunCheckpoint | undefined {
   if (!runProjectionEnabled(logFile) || !fs.existsSync(runProjectionPath(logFile))) return undefined;
+  const trusted = trustedCheckpoints.get(logFile);
+  if (!trusted) return undefined;
   let db: DatabaseSync | undefined;
   try {
     db = openRunDb(logFile);
     const row = db.prepare("SELECT * FROM checkpoint WHERE id=1").get() as {
       log_size: number; log_mtime: number; device: string; inode: string;
       tail_sha: string; at: string; payload: string; malformed: number; unknown_count: number } | undefined;
-    if (!row || row.log_size > stat.size || row.device !== String(stat.dev) ||
+    if (!row || row.log_size !== trusted.offset || digest(row.payload) !== trusted.payloadSha ||
+        row.log_size > stat.size || row.device !== String(stat.dev) ||
         row.inode !== String(stat.ino) || row.tail_sha !== tailSha(logFile, row.log_size) ||
-        row.log_size === stat.size && row.log_mtime !== stat.mtimeMs) return undefined;
+        row.log_size === stat.size && row.log_mtime !== stat.mtimeMs) {
+      trustedCheckpoints.delete(logFile);
+      return undefined;
+    }
     const payload = JSON.parse(row.payload) as SnapshotPayload;
     if (!payload || !Array.isArray(payload.nodes) || !Array.isArray(payload.roundRecords) ||
         !Array.isArray(payload.observations)) return undefined;
@@ -226,6 +238,7 @@ export function writeRunProjection(logFile: string, stat: fs.Stats, at: string,
       VALUES(1,?,?,?,?,?,?,?,?,?)`).run(stat.size, stat.mtimeMs, String(stat.dev), String(stat.ino),
       checksum, at, JSON.stringify(payload), malformed, unknown);
     db.exec("COMMIT");
+    trustedCheckpoints.set(logFile, { offset: stat.size, payloadSha: digest(JSON.stringify(payload)) });
   } catch { try { db?.exec("ROLLBACK"); } catch { /* Cache only. */ } }
   finally { db?.close(); }
 }
@@ -366,7 +379,9 @@ export function readScanProjection(runDir: string, signature: string): Array<{ s
     const stat = fs.statSync(logFile);
     const checkpoint = db.prepare("SELECT * FROM scan_checkpoint WHERE id=1").get() as {
       log_size: number; log_mtime: number; device: string; inode: string; tail_sha: string } | undefined;
-    const current = Boolean(checkpoint && checkpoint.log_size <= stat.size &&
+    const trusted = trustedScans.get(logFile);
+    const current = Boolean(trusted && checkpoint && checkpoint.log_size === trusted.offset &&
+      checkpoint.log_size <= stat.size &&
       checkpoint.device === String(stat.dev) && checkpoint.inode === String(stat.ino) &&
       checkpoint.tail_sha === tailSha(logFile, checkpoint.log_size) &&
       (checkpoint.log_size !== stat.size || checkpoint.log_mtime === stat.mtimeMs));
@@ -389,6 +404,7 @@ export function readScanProjection(runDir: string, signature: string): Array<{ s
       }
       db.exec("BEGIN IMMEDIATE");
       if (!current) db.exec("DELETE FROM scan_shards; DELETE FROM candidates;");
+      const inventories = current ? new Map(trusted!.inventories) : new Map<string, string>();
       const put = db.prepare(`INSERT INTO scan_shards(signature,sub_path,status,files,covered,bytes,inventory_json,updated_at)
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(signature,sub_path) DO UPDATE SET status=excluded.status,
         files=excluded.files,covered=excluded.covered,bytes=excluded.bytes,
@@ -401,6 +417,7 @@ export function readScanProjection(runDir: string, signature: string): Array<{ s
         const count = inventory.fileFingerprints?.length ?? 0;
         put.run(record.signature, record.subPath, inventory.truncated ? "pending" : "current", inventory.scannedFiles ?? count,
           count, 0, JSON.stringify(inventory), record.at ?? new Date().toISOString());
+        inventories.set(`${record.signature}\0${record.subPath}`, digest(JSON.stringify(inventory)));
         db.prepare(`DELETE FROM candidates WHERE signature=? AND
           (file=? OR substr(file,1,length(?)+1)=?||'/')`)
           .run(record.signature, record.subPath, record.subPath, record.subPath);
@@ -420,9 +437,16 @@ export function readScanProjection(runDir: string, signature: string): Array<{ s
       db.prepare(`INSERT OR REPLACE INTO scan_checkpoint(id,log_size,log_mtime,device,inode,tail_sha)
         VALUES(1,?,?,?,?,?)`).run(stat.size, stat.mtimeMs, String(stat.dev), String(stat.ino), checksum);
       db.exec("COMMIT");
+      trustedScans.set(logFile, { offset: stat.size, inventories });
     }
     const rows = db.prepare("SELECT sub_path,inventory_json FROM scan_shards WHERE signature=? AND inventory_json IS NOT NULL")
       .all(signature) as Array<{ sub_path: string; inventory_json: string }>;
+    const expected = trustedScans.get(logFile)?.inventories;
+    if (!expected || rows.length !== [...expected.keys()].filter((key) => key.startsWith(`${signature}\0`)).length ||
+        rows.some((row) => expected.get(`${signature}\0${row.sub_path}`) !== digest(row.inventory_json))) {
+      trustedScans.delete(logFile);
+      return undefined;
+    }
     return rows.map((row) => ({ subPath: row.sub_path, inventory: JSON.parse(row.inventory_json) }));
   } catch { return undefined; }
   finally { db?.close(); }
@@ -446,6 +470,9 @@ export function writeScanPlanProjection(runDir: string, signature: string,
 }
 
 export function readRootScanProjection(runDir: string, signature: string): unknown | undefined {
+  const key = `${runDir}\0${signature}`;
+  const expected = trustedRootScans.get(key);
+  if (!expected) return undefined;
   const file = runProjectionPath(path.join(runDir, "tree.jsonl"));
   if (!fs.existsSync(file)) return undefined;
   let db: DatabaseSync | undefined;
@@ -453,7 +480,9 @@ export function readRootScanProjection(runDir: string, signature: string): unkno
     db = openRunDb(path.join(runDir, "tree.jsonl"));
     const row = db.prepare("SELECT inventory_json FROM root_scan_cache WHERE signature=?")
       .get(signature) as { inventory_json: string } | undefined;
-    return row ? JSON.parse(row.inventory_json) : undefined;
+    if (row && digest(row.inventory_json) === expected) return JSON.parse(row.inventory_json);
+    trustedRootScans.delete(key);
+    return undefined;
   } catch { return undefined; }
   finally { db?.close(); }
 }
@@ -462,8 +491,10 @@ export function writeRootScanProjection(runDir: string, signature: string, inven
   let db: DatabaseSync | undefined;
   try {
     db = openRunDb(path.join(runDir, "tree.jsonl"));
+    const body = JSON.stringify(inventory);
     db.prepare(`INSERT OR REPLACE INTO root_scan_cache(signature,inventory_json,validated_at)
-      VALUES(?,?,?)`).run(signature, JSON.stringify(inventory), new Date().toISOString());
+      VALUES(?,?,?)`).run(signature, body, new Date().toISOString());
+    trustedRootScans.set(`${runDir}\0${signature}`, digest(body));
   } catch { /* The scan can always be repeated from the source tree. */ }
   finally { db?.close(); }
 }
@@ -478,7 +509,9 @@ export function readExecutionProjection(logFile: string, id?: string): unknown[]
     db = openRunDb(path.join(path.dirname(logFile), "tree.jsonl"));
     const checkpoint = db.prepare("SELECT * FROM execution_checkpoint WHERE id=1").get() as {
       log_size: number; log_mtime: number; device: string; inode: string; tail_sha: string } | undefined;
-    const current = Boolean(checkpoint && checkpoint.log_size <= stat.size &&
+    const trusted = trustedExecutions.get(logFile);
+    const current = Boolean(trusted && checkpoint && checkpoint.log_size === trusted.offset &&
+      checkpoint.log_size <= stat.size &&
       checkpoint.device === String(stat.dev) && checkpoint.inode === String(stat.ino) &&
       checkpoint.tail_sha === tailSha(logFile, checkpoint.log_size) &&
       (checkpoint.log_size !== stat.size || checkpoint.log_mtime === stat.mtimeMs));
@@ -503,20 +536,33 @@ export function readExecutionProjection(logFile: string, id?: string): unknown[]
       db.exec("BEGIN IMMEDIATE");
       if (!current) db.exec("DELETE FROM execution_rows");
       let seq = current ? (db.prepare("SELECT coalesce(max(seq),0) AS n FROM execution_rows").get() as { n: number }).n : 0;
+      const payloads = current ? new Map(trusted!.payloads) : new Map<number, string>();
+      const counts = current ? new Map(trusted!.counts) : new Map<string, number>();
       const insert = db.prepare("INSERT INTO execution_rows(seq,evidence_id,source,round,purpose,program,payload) VALUES(?,?,?,?,?,?,?)");
-      for (const row of records) insert.run(++seq, row.evidence_id, row.source, row.round,
-        row.purpose, row.program, row.payload);
+      for (const row of records) {
+        insert.run(++seq, row.evidence_id, row.source, row.round, row.purpose, row.program, row.payload);
+        payloads.set(seq, digest(row.payload));
+        counts.set(row.evidence_id, (counts.get(row.evidence_id) ?? 0) + 1);
+      }
       const checksum = tailSha(logFile, stat.size);
       if (!checksum) throw new Error("execution log changed during projection");
       db.prepare(`INSERT OR REPLACE INTO execution_checkpoint
         (id,log_size,log_mtime,device,inode,tail_sha) VALUES(1,?,?,?,?,?)`)
         .run(stat.size, stat.mtimeMs, String(stat.dev), String(stat.ino), checksum);
       db.exec("COMMIT");
+      trustedExecutions.set(logFile, { offset: stat.size, payloads, counts });
     }
     const rows = id
-      ? db.prepare("SELECT payload FROM execution_rows WHERE evidence_id=? ORDER BY seq").all(id)
-      : db.prepare("SELECT payload FROM execution_rows ORDER BY seq").all();
-    return (rows as Array<{ payload: string }>).map((row) => JSON.parse(row.payload));
+      ? db.prepare("SELECT seq,payload FROM execution_rows WHERE evidence_id=? ORDER BY seq").all(id)
+      : db.prepare("SELECT seq,payload FROM execution_rows ORDER BY seq").all();
+    const expected = trustedExecutions.get(logFile);
+    const projected = rows as Array<{ seq: number; payload: string }>;
+    if (!expected || projected.length !== (id ? expected.counts.get(id) ?? 0 : expected.payloads.size) ||
+        projected.some((row) => expected.payloads.get(row.seq) !== digest(row.payload))) {
+      trustedExecutions.delete(logFile);
+      return undefined;
+    }
+    return projected.map((row) => JSON.parse(row.payload));
   } catch {
     try { db?.exec("ROLLBACK"); } catch { /* Cache only. */ }
     return undefined;

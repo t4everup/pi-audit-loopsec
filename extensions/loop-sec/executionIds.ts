@@ -8,13 +8,14 @@ const JOURNAL = "execution-id-reservations.jsonl";
 const MAX_WAIT_MS = 10_000;
 const UNKNOWN_OWNER_TTL_MS = 30_000;
 
-function maxId(body: string): number {
+function maxId(body: string, prefix: "E" | "J"): number {
   let largest = 0;
   for (const line of body.split("\n")) {
     if (!line.trim()) continue;
     try {
       const id = (JSON.parse(line) as { id?: unknown }).id;
-      const number = typeof id === "string" && /^E-\d+$/.test(id) ? Number(id.slice(2)) : NaN;
+      const number = typeof id === "string" && new RegExp(`^${prefix}-\\d+$`).test(id)
+        ? Number(id.slice(2)) : NaN;
       if (Number.isSafeInteger(number)) largest = Math.max(largest, number);
     } catch { /* A non-reservation legacy line does not allocate an id. */ }
   }
@@ -43,10 +44,11 @@ function staleLock(lock: string): boolean {
   } catch { return false; }
 }
 
-export function reserveExecutionId(runRoot: string): string {
+function reserveId(runRoot: string, prefix: "E" | "J", lockName: string,
+  recoveryName: string, journalName: string, sourceName: string): string {
   fs.mkdirSync(runRoot, { recursive: true });
-  const lock = path.join(runRoot, LOCK);
-  const recovery = path.join(runRoot, RECOVERY_LOCK);
+  const lock = path.join(runRoot, lockName);
+  const recovery = path.join(runRoot, recoveryName);
   const began = Date.now();
   const wait = new Int32Array(new SharedArrayBuffer(4));
   for (;;) {
@@ -62,25 +64,34 @@ export function reserveExecutionId(runRoot: string): string {
           if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
         }
       }
-      if (Date.now() - began > MAX_WAIT_MS) throw new Error(`E-id reservation lock is busy: ${lock}`);
+      if (Date.now() - began > MAX_WAIT_MS) throw new Error(`${prefix}-id reservation lock is busy: ${lock}`);
       Atomics.wait(wait, 0, 0, 10);
     }
   }
   try {
     fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, at: Date.now() }) + "\n");
-    const reservations = path.join(runRoot, JOURNAL);
+    const reservations = path.join(runRoot, journalName);
     let reserved = body(reservations);
     if (reserved && !reserved.endsWith("\n")) {
       const complete = reserved.lastIndexOf("\n") + 1;
       fs.truncateSync(reservations, complete);
       reserved = reserved.slice(0, complete);
     }
-    const largest = Math.max(maxId(reserved), maxId(body(path.join(runRoot, "executions.jsonl"))));
-    if (largest >= Number.MAX_SAFE_INTEGER) throw new Error("E-id sequence exhausted");
-    const id = `E-${String(largest + 1).padStart(4, "0")}`;
+    const largest = Math.max(maxId(reserved, prefix), maxId(body(path.join(runRoot, sourceName)), prefix));
+    if (largest >= Number.MAX_SAFE_INTEGER) throw new Error(`${prefix}-id sequence exhausted`);
+    const id = `${prefix}-${String(largest + 1).padStart(4, "0")}`;
     fs.appendFileSync(reservations, JSON.stringify({ id, at: new Date().toISOString(), pid: process.pid }) + "\n");
     return id;
   } finally {
     try { fs.rmSync(lock, { recursive: true, force: true }); } catch { /* The stale-lock rule recovers it. */ }
   }
+}
+
+export function reserveExecutionId(runRoot: string): string {
+  return reserveId(runRoot, "E", LOCK, RECOVERY_LOCK, JOURNAL, "executions.jsonl");
+}
+
+export function reserveJvmVerificationId(runRoot: string): string {
+  return reserveId(runRoot, "J", "jvm-verification-id.lock", "jvm-verification-id-recovery.lock",
+    "jvm-verification-id-reservations.jsonl", "jvm-verifications.jsonl");
 }

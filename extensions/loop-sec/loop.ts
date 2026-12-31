@@ -98,6 +98,7 @@ import {
   nextRunName,
   slugifyRunName,
   loadSec,
+  loadSecCanonical,
   loadSecIn,
   readTurnClaim,
   releaseTurnClaim,
@@ -2393,15 +2394,35 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
     // located coverage, candidates and queued chain work have all been accounted for.
     if (allGoalsSettled(states) && !goalDeclarationNeeded(snapshot) &&
         !pendingPursuit && !pendingCombine && audit.status !== "pending") {
-      if (audit.status === "unreviewable") {
-        const pausedReason = `目标结果已记录（${goalTally(states)}），但以下审计范围当前工具无法核查：${audit.blindSpots.join("；")}。` +
+      const canonical = loadSecCanonical(projectRoot);
+      if (canonical.readError || canonical.torn || canonical.malformed) {
+        const reason = "正式审计日志不完整或不可读；SQLite 缓存不能代替 JSONL 验收。运行暂停等待日志修复。";
+        const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at,
+          pausedReason: reason };
+        writeLoop(projectRoot, paused, at);
+        return { action: "paused", reason, round: current.round, previous };
+      }
+      const formal = canonical.snapshot;
+      const formalStates = goalStates(formal, formal.loop?.goals ?? [], projectRoot);
+      const formalAudit = goalAuditReadiness(formal, projectRoot, undefined, true);
+      if (!allGoalsSettled(formalStates) || formalAudit.status === "pending" ||
+          nextPursuit(formal, (finding) => pursuitBudget + (finding.pursuitBonus ?? 0), probesAllowed) ||
+          shouldCombine(formal)) {
+        const reason = "正式 JSONL 与当前可验收范围不一致，或源码/产物已变化；运行暂停以重新核对证据。";
+        const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at,
+          pausedReason: reason };
+        writeLoop(projectRoot, paused, at);
+        return { action: "paused", reason, round: current.round, previous };
+      }
+      if (formalAudit.status === "unreviewable") {
+        const pausedReason = `目标结果已记录（${goalTally(formalStates)}），但以下审计范围当前工具无法核查：${formalAudit.blindSpots.join("；")}。` +
           "运行暂停等待人工核查或补充语言规则；这不是完整审计结论。";
         const paused: AuditLoopState = { ...current, status: "paused", awaitingRound: null, pausedAt: at, pausedReason };
         writeLoop(projectRoot, paused, at);
         return { action: "paused", reason: pausedReason, round: current.round, previous };
       }
-      const met = states.filter((st) => st.met);
-      const abandoned = states.filter((st) => !st.met);
+      const met = formalStates.filter((st) => st.met);
+      const abandoned = formalStates.filter((st) => !st.met);
       const inconclusive = abandoned.filter((st) => st.goal.state === "inconclusive");
       const givenUp = abandoned.filter((st) => st.goal.state === "abandoned");
       const done: AuditLoopState = {
@@ -2410,7 +2431,7 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
         endedAt: at,
         awaitingRound: null,
         stopReason:
-          `${abandoned.length > 0 ? "goals settled" : "goal reached"} — ${goalTally(states)}` +
+          `${abandoned.length > 0 ? "goals settled" : "goal reached"} — ${goalTally(formalStates)}` +
           (met.length > 0 ? `: ${met.map((st) => `${st.goal.id} ← ${st.matched.join(", ")}`).join("; ")}` : "") +
           (givenUp.length > 0 ? `; abandoned: ${givenUp.map((st) => st.goal.id).join(", ")}` : "") +
           (inconclusive.length > 0 ? `; inconclusive: ${inconclusive.map((st) => st.goal.id).join(", ")}` : ""),

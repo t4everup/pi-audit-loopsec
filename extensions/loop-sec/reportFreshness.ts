@@ -36,6 +36,12 @@ function reportInputs(dir: string): Record<string, Stamp> {
       if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path.join("artifact-manifests", entry.name));
     }
   }
+  const coverage = path.join(dir, "archive-coverage");
+  if (fs.existsSync(coverage) && fs.lstatSync(coverage).isDirectory()) {
+    for (const entry of fs.readdirSync(coverage, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path.join("archive-coverage", entry.name));
+    }
+  }
   return Object.fromEntries(files.sort().map((file) => [file, stamp(path.join(dir, file))]));
 }
 

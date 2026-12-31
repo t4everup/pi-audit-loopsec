@@ -2752,6 +2752,23 @@ export function loadSec(projectRoot: string): LoadResult {
   return loadFrom(secTreeLogPath(projectRoot));
 }
 
+/** Final verdicts replay the canonical JSONL once, independent of SQLite projections. */
+export function loadSecCanonical(projectRoot: string, runDir?: string): LoadResult {
+  const file = runDir === undefined ? secTreeLogPath(projectRoot)
+    : (() => { const dir = resolveRunDir(projectRoot, runDir); return dir ? path.join(dir, TREE_LOG_NAME) : ""; })();
+  if (!file) return { snapshot: emptySnapshot(), torn: 0, malformed: 0, unknown: 0,
+    readError: "invalid run directory" };
+  try {
+    const parsed = parseEvents(fs.readFileSync(file, "utf8"));
+    const snapshot = foldEvents(parsed.events);
+    snapshot.tornLines = parsed.torn;
+    return { snapshot, torn: parsed.torn, malformed: parsed.malformed, unknown: parsed.unknown };
+  } catch (error) {
+    return { snapshot: emptySnapshot(), torn: 0, malformed: 0, unknown: 0,
+      readError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * Load a SPECIFIC run by its directory, relative to `.pi-loopsec`.
  *
