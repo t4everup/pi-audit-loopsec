@@ -1551,6 +1551,8 @@ export interface AuditLoopState {
   lastModelFailure?: { round: number; at: string; summary: string; model?: string };
   /** Consecutive research rounds that added no auditable result. */
   researchIdleRounds?: number;
+  /** Same blocked next step and same auditable scope across consecutive rounds. */
+  blockerLoop?: { signature: string; rounds: number };
   /**
    * Paused time already banked, in milliseconds.
    *

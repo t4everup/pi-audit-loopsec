@@ -50,6 +50,10 @@ export function recordArtifactDisposition(projectRoot: string, manifest: TargetM
   const group = manifest.artifacts.filter((artifact) => artifact.role === input.role);
   if (group.length === 0) return { ok: false, error: `no ${input.role} artifacts in this manifest` };
   if (input.reason?.trim().length < 20) return { ok: false, error: "state why this entire artifact group is deferred or excluded (at least 20 characters)" };
+  if (input.status === "deferred" && (input.role !== "library" && input.role !== "runtime" ||
+      group.some((artifact) => artifact.priority < 4))) {
+    return { ok: false, error: "only non-target library/runtime groups can be deferred; applications, plugins and named artifacts remain individually reviewable" };
+  }
   if (input.status === "excluded" && input.role !== "library" && input.role !== "runtime") {
     return { ok: false, error: "only library and runtime groups can be excluded together; review services and applications individually" };
   }

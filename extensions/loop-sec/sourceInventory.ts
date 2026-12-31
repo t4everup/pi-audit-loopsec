@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { sha256File } from "./fileHash.js";
 
 import { walkProject, splitLines } from "./executor.js";
 import { loadSettings } from "./settings.js";
@@ -139,17 +140,7 @@ export function sourceFileFingerprint(projectRoot: string, file: string): string
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
     const stat = fs.statSync(absolute);
     if (!stat.isFile()) return undefined;
-    const fd = fs.openSync(absolute, "r");
-    const chunk = Buffer.allocUnsafe(65_536);
-    const hash = createHash("sha256");
-    try {
-      for (;;) {
-        const length = fs.readSync(fd, chunk, 0, chunk.length, null);
-        if (length === 0) break;
-        hash.update(chunk.subarray(0, length));
-      }
-      return hash.digest("hex");
-    } finally { fs.closeSync(fd); }
+    return sha256File(absolute);
   } catch { return undefined; }
 }
 

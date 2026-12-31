@@ -27,7 +27,8 @@ import { noteSecToolCall } from "./activity.js";
 import { readExecutions, runExecution, uniqueExecution } from "./execution.js";
 import { discoverTarget, readTargetManifest, saveTargetManifest } from "./targetManifest.js";
 import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from "./skillRouter.js";
-import { recordSourceScan } from "./sourceScan.js";
+import { planSourceScans, recordSourceScan } from "./sourceScan.js";
+import { artifactIndexPath, indexExecutionArtifacts, queryArtifactIndex } from "./artifactIndex.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
@@ -446,7 +447,8 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         }
         const result = recordArtifactDisposition(root, manifest, { role: params.role, status: params.status,
           reason: params.reason ?? "", evidenceIds: params.evidenceIds });
-        return result.ok ? text(`${result.value.role}: ${result.value.status} ${result.value.artifacts.length} original artifacts; full hashes retained.`) : text(result.error);
+        return result.ok ? text(`${result.value.role}: ${result.value.status} ${result.value.artifacts.length} original artifacts; full hashes retained.`)
+          : toolError(result.error);
       }
       const reviews = readArtifactDispositions(root);
       const roles = [...new Set(manifest.artifacts.map((item) => item.role))];
@@ -500,22 +502,40 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   }));
   pi.registerTool(defineTool({
     name: "sec_source_scan",
-    label: "Resume source candidate scanning in one directory",
-    description: "Scan a project-relative directory as a bounded shard, record file hashes and candidate sites, and merge fresh shards into /goalsec scope. Use this when the root scan hits its file or line budget. A candidate is a review prompt, not a finding.",
-    promptSnippet: "sec_source_scan — continue a truncated source scan by subdirectory",
-    parameters: Type.Object({ subPath: Type.String({ description: "Project-relative directory to scan, such as src/auth or app/modules." }) }),
+    label: "Scan the next source shard or an explicit path",
+    description: "With no arguments, derive the current queue and scan its next pending source shard. An optional subPath selects one file or directory. Fresh shard fingerprints and progress are saved under this run; generated .class resources do not consume source coverage. A candidate is a review prompt, not a finding.",
+    promptSnippet: "sec_source_scan — automatically scan the next missing source shard",
+    parameters: Type.Object({ subPath: Type.Optional(Type.String({ description: "Optional project-relative file or directory; omit to take the next pending shard." })),
+      planOnly: Type.Optional(Type.Boolean({ description: "Show and save the current shard queue without scanning." })) }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       noteSecToolCall();
       const root = projectRootOf(ctx);
-      const terms = goalScanTerms(loadSec(root).snapshot);
-      const result = recordSourceScan(root, params.subPath, terms.impacts, terms.observed);
+      const snapshot = loadSec(root).snapshot;
+      const terms = goalScanTerms(snapshot);
+      const plan = planSourceScans(root, terms.impacts, terms.observed, snapshot.loop?.objective ?? "",
+        goalSourceInventory(snapshot, root));
+      const pending = plan.shards.filter((item) => item.status === "pending");
+      const blocked = plan.shards.filter((item) => item.status === "blocked");
+      if (params.planOnly) return text(`Source shards: ${plan.covered}/${plan.eligible} current files; ` +
+        `${pending.length} pending shard(s), ${blocked.length} blocked. Next: ${pending[0]?.subPath ?? "none"}.` +
+        `${plan.reason ? ` Inventory gap: ${plan.reason}.` : ""}`, { pending: pending.length, covered: plan.covered });
+      const selected = params.subPath ?? pending[0]?.subPath;
+      if (!selected) return text(`No scannable source shard remains: ${plan.covered}/${plan.eligible} current files; ` +
+        `${blocked.length} blocked shard(s)${plan.reason ? `; ${plan.reason}` : ""}.`,
+        { pending: 0, covered: plan.covered });
+      const result = recordSourceScan(root, selected, terms.impacts, terms.observed);
       if (!result.ok) return text(`Source scan not recorded: ${result.error}`);
       const inventory = result.inventory;
-      return text(`Scanned ${params.subPath}: ${inventory.scannedFiles} source files, ${inventory.scannedLines} lines, ` +
+      const refreshed = planSourceScans(root, terms.impacts, terms.observed, snapshot.loop?.objective ?? "",
+        goalSourceInventory(loadSec(root).snapshot, root));
+      return text(`Scanned ${selected}: ${inventory.scannedFiles} source files, ${inventory.scannedLines} lines, ` +
         `${inventory.candidates.length} candidate sites${inventory.truncated ? `; INCOMPLETE: ${inventory.reason}` : ""}.\n` +
         inventory.candidates.slice(0, 25).map((item) => `${item.kind} ${item.file}:${item.line} ${item.signal}`).join("\n") +
-        (inventory.candidates.length > 25 ? `\n… ${inventory.candidates.length - 25} more candidates in source-scans.jsonl` : ""),
-        { scannedFiles: inventory.scannedFiles, candidates: inventory.candidates.length, truncated: inventory.truncated });
+        (inventory.candidates.length > 25 ? `\n… ${inventory.candidates.length - 25} more candidates in source-scans.jsonl` : "") +
+        `\nProgress: ${refreshed.covered}/${refreshed.eligible} current files; ` +
+        `${refreshed.shards.filter((item) => item.status === "pending").length} pending shard(s).`,
+        { scannedFiles: inventory.scannedFiles, candidates: inventory.candidates.length, truncated: inventory.truncated,
+          covered: refreshed.covered, eligible: refreshed.eligible });
     },
   }));
   pi.registerTool(defineTool({
@@ -627,9 +647,42 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       return text(`${record.id} · ${record.purpose} · exit ${record.exitCode ?? "unknown"}${record.timedOut ? " · timeout" : ""}\n` +
         `cwd: ${record.cwd}\noutput file: ${record.outputFile ?? "none"} (${record.retainedOutputBytes ?? 0}/${record.outputBytes ?? 0} bytes kept)\n` +
         `input fingerprints: ${record.inputHashes.map((item) => `${item.file} sha256=${item.sha256}`).join(", ") || "none (cannot support original-artifact analysis scope)"}\n` +
-        `artifacts: ${record.artifacts.map((item) => item.file).join(", ") || "none"}\n` +
-        `${record.artifactsTruncated ? "artifact list incomplete (first 200 retained); generated-file provenance needs further indexing\n" : ""}` +
+        `generated files: ${record.artifactFileCount ?? record.artifacts.length}; source-like files: ${record.artifactSourceCount ?? 0}; compact sample: ${record.artifacts.map((item) => item.file).join(", ") || "none"}\n` +
+        `${record.artifactManifestPath ? `complete generated-file manifest: ${record.artifactManifestPath}${record.artifactManifestSha256 ? ` sha256=${record.artifactManifestSha256}` : " (incomplete)"}\n` : ""}` +
+        `${record.artifactManifestSha256 && record.artifactSourceCount ? `index searchable classes and text with sec_artifact_index id=${record.id}\n` : ""}` +
+        `${record.artifactsTruncated ? "generated-file inventory incomplete; it cannot close archive analysis scope\n" : ""}` +
         `${record.error ? `error: ${record.error}\n` : ""}output:\n${record.output}`, { executionId: record.id });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_artifact_index",
+    label: "Index or search original-bound decompiler output",
+    description: "With id=E-xxxx, build a regenerable SQLite index from a complete generated-file manifest and exactly one current original JAR/WAR/APK. With query, search indexed text and paths, returning original SHA-256, generated-file SHA-256, E-id and exact file/line. Search hits are leads, not independently verified calls. The full files and evidence log remain in the project directory.",
+    promptSnippet: "sec_artifact_index — index E-id output or search classes, methods and text",
+    parameters: Type.Object({
+      id: Type.Optional(Type.String({ description: "A successful full archive decompilation E-id to index." })),
+      query: Type.Optional(Type.String({ description: "Search class, method, string or generated file path." })),
+      limit: Type.Optional(Type.Number({ description: "Maximum current hits, 1–100; default 20." })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.id && params.query) return toolError("Use either id to build the index or query to search it.");
+      if (params.id) {
+        const built = await indexExecutionArtifacts(root, params.id);
+        return built.ok ? text(`Indexed ${built.evidenceId} from ${built.original}: ${built.files} generated files, ` +
+          `${built.sourceFiles} source-like files, ${built.chunks} text chunks${built.rebuilt ? " (rebuilt)" : ""}. ` +
+          `SQLite cache: ${artifactIndexPath(root)}. Search with sec_artifact_index query=<term>.`,
+          { evidenceId: built.evidenceId, files: built.files, sourceFiles: built.sourceFiles, rebuilt: built.rebuilt })
+          : toolError(built.error);
+      }
+      if (!params.query?.trim()) return toolError("Provide id=E-xxxx to index or query=<class/method/text> to search.");
+      const hits = queryArtifactIndex(root, params.query, params.limit ?? 20);
+      return text(hits.length ? hits.map((hit) =>
+        `${hit.evidenceId} ${hit.derivedFile}:${hit.line} sha256=${hit.derivedSha256}\n` +
+        `  original ${hit.originalFile} sha256=${hit.originalSha256}\n` +
+        `  ${hit.excerpt.replaceAll("\n", " ").slice(0, 300)}`).join("\n") : "No current indexed hits. Index a full archive decompilation E-id first, or search with native tools.",
+      { hits: hits.length });
     },
   }));
   // ---------------------------------------------------------------
@@ -1918,6 +1971,7 @@ export const SEC_TOOL_NAMES = [
   "sec_artifact_scope",
   "sec_scope",
   "sec_source_scan",
+  "sec_artifact_index",
   "sec_skill",
   "sec_target",
   "sec_exec",

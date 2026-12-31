@@ -48,7 +48,14 @@ export interface ExecutionRecord {
   programSha256?: string;
   /** Caller-declared sec_exec inputFiles, not independent proof of consumption; passive Pi bash has none. */
   inputHashes: { file: string; sha256: string }[];
+  /** First 200 generated files for compact E-id display; the complete inventory is below. */
   artifacts: { file: string; sha256?: string }[];
+  artifactManifestPath?: string;
+  artifactManifestSha256?: string;
+  artifactFileCount?: number;
+  artifactSourceCount?: number;
+  artifactSummaryTruncated?: boolean;
+  /** True only when the complete generated-file inventory could not be written. */
   artifactsTruncated: boolean;
   output: string;
   /** Redacted streamed output file, when sec_exec used a local process. */
@@ -94,6 +101,19 @@ export function uniqueExecution(projectRoot: string, id: string, runDir?: string
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+/** The complete derived-file inventory must still match the bytes recorded for this E-id. */
+export function executionArtifactManifestCurrent(projectRoot: string, run: ExecutionRecord): boolean {
+  if (!run.artifactManifestPath || !run.artifactManifestSha256 || run.artifactsTruncated ||
+      !Number.isSafeInteger(run.artifactFileCount) || run.artifactFileCount! < 0) return false;
+  try {
+    const base = fs.realpathSync(secBaseDir(projectRoot));
+    const file = fs.realpathSync(run.artifactManifestPath);
+    const relative = path.relative(base, file);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) &&
+      path.basename(file) === `${run.id}.jsonl` && sha256File(file) === run.artifactManifestSha256;
+  } catch { return false; }
+}
+
 export function repeatedFailedExecution(projectRoot: string): string | undefined {
   const last = readExecutions(projectRoot).slice(-2);
   const failed = (item: ExecutionRecord): boolean => item.timedOut || item.exitCode === null || item.exitCode !== 0 || Boolean(item.error && !item.output.trim());
@@ -104,8 +124,8 @@ export function repeatedFailedExecution(projectRoot: string): string | undefined
 }
 
 export function artifactDiskUsage(projectRoot: string): number {
-  const root = path.join(secStateDir(projectRoot), "artifacts");
-  const stack = [root];
+  const runRoot = secStateDir(projectRoot);
+  const stack = [path.join(runRoot, "artifacts"), path.join(runRoot, "artifact-manifests")];
   let total = 0;
   while (stack.length > 0) {
     const dir = stack.pop()!;
@@ -158,26 +178,65 @@ function inputHashes(root: string, files: readonly string[]):
   return { ok: true, value: inputs };
 }
 
-function artifactFiles(root: string): { files: ExecutionRecord["artifacts"]; truncated: boolean } {
+function artifactFiles(root: string, manifestPath: string): {
+  files: ExecutionRecord["artifacts"]; truncated: boolean; summaryTruncated: boolean;
+  fileCount: number; sourceCount: number; manifestSha256?: string;
+} {
   const files: ExecutionRecord["artifacts"] = [];
   const stack = [root];
   let truncated = false;
+  let fileCount = 0;
+  let sourceCount = 0;
+  let fd: number | undefined;
+  try {
+    fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+    fd = fs.openSync(manifestPath, "wx");
+  } catch { return { files, truncated: true, summaryTruncated: false, fileCount, sourceCount }; }
+  const writeLine = (line: string): void => {
+    const bytes = Buffer.from(line + "\n", "utf8");
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = fs.writeSync(fd!, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw new Error("generated-file manifest write stalled");
+      offset += written;
+    }
+  };
+  const INTERNAL = new Set([".config", ".cache", ".tmp"]);
+  const MAX_OUTPUT_FILES = 1_000_000;
   while (stack.length > 0) {
     const dir = stack.pop()!;
     let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch { truncated = true; continue; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) stack.push(file);
+      if (entry.isDirectory()) {
+        if (dir === root && INTERNAL.has(entry.name)) continue;
+        stack.push(file);
+      }
       else if (entry.isFile()) {
-        if (files.length >= 200) { truncated = true; break; }
+        if (dir === root && entry.name === "tool-output.txt") continue;
+        if (fileCount >= MAX_OUTPUT_FILES) { truncated = true; break; }
         const sha256 = sha256File(file);
-        files.push({ file: path.relative(root, file).split(path.sep).join("/"), ...(sha256 ? { sha256 } : {}) });
+        if (!sha256) { truncated = true; continue; }
+        const relative = path.relative(root, file).split(path.sep).join("/");
+        try { writeLine(JSON.stringify({ file: relative, sha256, bytes: fs.statSync(file).size })); }
+        catch { truncated = true; break; }
+        fileCount++;
+        if (/\.(?:java|kt|smali|json)$/i.test(relative)) sourceCount++;
+        if (files.length < 200) files.push({ file: relative, sha256 });
       }
     }
     if (truncated) break;
   }
-  return { files, truncated };
+  try { fs.fsyncSync(fd); }
+  catch { truncated = true; }
+  try { fs.closeSync(fd); }
+  catch { truncated = true; }
+  const manifestSha256 = !truncated ? sha256File(manifestPath) : undefined;
+  return { files, truncated: truncated || !manifestSha256, summaryTruncated: fileCount > files.length,
+    fileCount, sourceCount, ...(manifestSha256 ? { manifestSha256 } : {}) };
 }
 
 export async function runExecution(projectRoot: string, input: ExecutionInput): Promise<{ ok: true; value: ExecutionRecord } | { ok: false; error: string }> {
@@ -282,7 +341,9 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
   const output = outputChars > settings.maxOutputChars
     ? `${head.slice(0, tailLimit)}\n… [omitted from model summary; redacted output: ${outputFile}${retentionTruncated ? "; file capped" : ""}]\n${tail}`
     : head;
-  const artifacts = workspace === "artifact" ? artifactFiles(cwd) : { files: [], truncated: false };
+  const artifactManifestPath = path.join(runRoot, "artifact-manifests", `${id}.jsonl`);
+  const artifacts = workspace === "artifact" ? artifactFiles(cwd, artifactManifestPath)
+    : { files: [], truncated: false, summaryTruncated: false, fileCount: 0, sourceCount: 0 };
   const activeRound = loadSecIn(projectRoot, runDir)?.snapshot.loop?.round;
   const executionError = spawnError && !(exitCode === 0 && (output.trim() || artifacts.files.length > 0))
     ? spawnError : writeError;
@@ -292,7 +353,10 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
     ...(activeRound ? { round: activeRound } : {}),
     ...(resolvedProgram ? { resolvedProgram } : {}),
     ...(programSha256 ? { programSha256 } : {}),
-    inputHashes: inputs, artifacts: artifacts.files.filter((item) => item.file !== "tool-output.txt"), artifactsTruncated: artifacts.truncated,
+    inputHashes: inputs, artifacts: artifacts.files, artifactsTruncated: artifacts.truncated,
+    ...(workspace === "artifact" ? { artifactManifestPath, artifactFileCount: artifacts.fileCount,
+      artifactSourceCount: artifacts.sourceCount, artifactSummaryTruncated: artifacts.summaryTruncated } : {}),
+    ...(artifacts.manifestSha256 ? { artifactManifestSha256: artifacts.manifestSha256 } : {}),
     output, outputFile, outputBytes, retainedOutputBytes, outputTruncated, redacted: redactedAny,
     exitCode,
     timedOut,

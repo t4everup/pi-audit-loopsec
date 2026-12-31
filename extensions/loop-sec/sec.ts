@@ -63,14 +63,14 @@ import { capabilityLeads } from "./capabilityGraph.js";
 import { splitLines } from "./executor.js";
 import { redactSecrets } from "./redaction.js";
 export { redactSecrets } from "./redaction.js";
-import { readExecutions, repeatedFailedExecution, uniqueExecution, type ExecutionRecord } from "./execution.js";
+import { executionArtifactManifestCurrent, readExecutions, repeatedFailedExecution, uniqueExecution, type ExecutionRecord } from "./execution.js";
 import { loadMcpCatalog } from "./mcpCatalog.js";
 import { readMcpEvidenceOutput } from "./mcpEvidence.js";
 import { linkMatchesAnchors, linkVerificationCurrent, linksForSnapshot } from "./artifactLinks.js";
 import { runtimeIdentitiesForSnapshot, runtimeIdentityBytesCurrent } from "./runtimeIdentity.js";
 import { artifactHashMatches, readTargetManifest, targetManifestFresh } from "./targetManifest.js";
 import { loadToolCatalog } from "./toolCatalog.js";
-import { mergeSourceScans } from "./sourceScan.js";
+import { mergeSourceScans, readSourceScanPlan, sourceScanSignature } from "./sourceScan.js";
 import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
 import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
 import { binaryProofContainsAddress, readBinaryVerifications, type BinaryPathVerification } from "./binaryPathVerifier.js";
@@ -3066,11 +3066,11 @@ export function goalScanTerms(snapshot: TreeSnapshot): { impacts: string[]; obse
 }
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
-export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
+export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string, runDir?: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
   const { impacts, observed } = goalScanTerms(snapshot);
   // Source files may change while a snapshot remains in memory. Rebuild the inventory so a new sink
   // cannot disappear behind a snapshot-keyed cache (and a removed sink cannot remain as a candidate).
-  const inventory = mergeSourceScans(projectRoot, sourceCandidateInventory(projectRoot, impacts, observed), impacts, observed);
+  const inventory = mergeSourceScans(projectRoot, sourceCandidateInventory(projectRoot, impacts, observed), impacts, observed, runDir);
   const dispositions = new Map<string, SecObservation>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {
@@ -3112,6 +3112,8 @@ export interface GoalAuditReadiness {
   blindSpots: string[];
   /** Visible, out-of-scope-for-this-objective artifact work; does not certify it as reviewed. */
   deferred: string[];
+  /** Current source files covered by root scan plus fresh shards. */
+  sourceScannedFiles?: number;
 }
 
 function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
@@ -3150,12 +3152,11 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
   // output, not one class or a tool's "done" line written to an untracked directory.
   if (archive && (run.purpose !== "decompile" || run.args.some((arg) =>
       arg === "--single-class" || arg.startsWith("--single-class=") ||
-      arg === "--single-class-output" || arg.startsWith("--single-class-output=")))) return false;
+      arg === "--single-class-output" || arg.startsWith("--single-class-output=")) ||
+      !executionArtifactManifestCurrent(projectRoot, run) || (run.artifactSourceCount ?? 0) === 0)) return false;
   const registered = catalog.tools.some((tool) => tool.available && tool.resolvedPath &&
     tool.mode === "static" && tool.analysisRole === "primary" && usefulCapability(tool.capabilities) &&
-    (!archive || run.artifacts.some((item) => item.sha256 &&
-      (/\.(?:java|kt|smali)$/i.test(item.file) ||
-        tool.outputFormats.includes("json") && /\.json$/i.test(item.file)))) &&
+    (!archive || run.artifactSourceCount! > 0) &&
     tool.artifactKinds.length > 0 && (!kind || tool.artifactKinds.includes(kind)) &&
     tool.resolvedPath === run.resolvedProgram &&
     run.args.some((arg) => {
@@ -3222,7 +3223,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
   const required: GoalCoverageAxis[] = ["entry", "auth", "flow", "sink"];
   if (loop.goals.some((goal) => goal.publicReach && goalExposureMode(goal, snapshot) === "verified")) required.push("deployment", "baseline");
   const coverage = loop.research?.coverage ?? [];
-  const inventory = projectRoot && loop.goals.length > 0 ? goalSourceInventory(snapshot, projectRoot) : undefined;
+  const inventory = projectRoot && loop.goals.length > 0 ? goalSourceInventory(snapshot, projectRoot, runDir) : undefined;
   const gaps: string[] = [];
   const blindSpots: string[] = [];
   const deferred: string[] = [];
@@ -3264,9 +3265,6 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
           record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
           artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
           Boolean(analyzedBy);
-        if (analyzedBy?.artifactsTruncated && ["jar", "war", "apk"].includes(artifact.kind)) {
-          blindSpots.push(`${artifact.file} 的反编译输出超过当前 E-id 产物清单上限；已有原件绑定分析记录，但派生文件映射不完整`);
-        }
         if (examined) continue;
         const disposition = dispositions.find((item) => item.role === artifact.role);
         if (disposition?.status === "excluded") { excludedArtifacts++; continue; }
@@ -3414,7 +3412,8 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
   }
   const pending = gaps;
   const status = pending.length > 0 ? "pending" : blindSpots.length > 0 ? "unreviewable" : "reviewed";
-  return { status, complete: status === "reviewed", pending, blindSpots, deferred, gaps: [...pending, ...blindSpots] };
+  return { status, complete: status === "reviewed", pending, blindSpots, deferred, gaps: [...pending, ...blindSpots],
+    ...(inventory ? { sourceScannedFiles: inventory.scannedFiles } : {}) };
 }
 
 /** A blocked outcome must not park the whole run while source work can still advance. */
@@ -3425,8 +3424,11 @@ export function goalHasActionableSourceWork(snapshot: TreeSnapshot, projectRoot?
       !item.pursuitClosed && depthReasons(item, false, authGateRelevant(snapshot)).length > 0)) return true;
   if (!projectRoot || !snapshot.loop?.goals?.length) return false;
   const inventory = goalSourceInventory(snapshot, projectRoot);
-  return inventory.pending.length > 0 ||
-    (inventory.scannedFiles > 0 && goalAuditReadiness(snapshot, projectRoot).pending.length > 0);
+  if (inventory.pending.length > 0 || inventory.truncated) return true;
+  // An unclassified source tree can still need human route/auth review. A pending compiled
+  // artifact, however, is not itself actionable *source* work (the Graylog 50 MB loop).
+  return inventory.scannedFiles > 0 && goalAuditReadiness(snapshot, projectRoot).pending.some((gap) =>
+    /^(?:entry|auth|flow|sink) |源码候选点|攻击面|高价值线索|候选链/.test(gap));
 }
 
 function scopeGapForLanguage(gap: string, lang: ReportLanguage): string {
@@ -6705,7 +6707,7 @@ export function renderEvidenceLedger(snapshot: TreeSnapshot, requireReproduced =
   const out: string[] = [];
   const order: EvidenceState[] = ["confirmed", "suspected", "blocked", "rejected"];
   const label: Record<EvidenceState, string> = {
-    confirmed: "已证实",
+    confirmed: "有物证且无记录前提",
     suspected: "待验证",
     blocked: "被阻塞",
     rejected: "已排除",
@@ -6898,7 +6900,17 @@ export function renderResearchBrief(
       if (!compact) lines.push("只有项目没有任何可由当前规则独立核验路径的源码时，才能用缺少该能力的源码文件的 `sec_observe` 位置证据把 coverage 记为 `blocked`。若还有可核验源码，先核查并记录那部分；不能用盲区跳过它。待核查项目清零后，`inconclusive` 会保留未证实结果并让运行暂停等待人工核查。");
     }
     if (audit.blindSpots.some((gap) => gap.includes("源码候选点扫描未完成"))) {
-      lines.push("源码扫描遇到预算上限时，用 `sec_source_scan subPath=<目录>` 逐目录补扫；分片必须覆盖遗漏源码，旧源码变化后需重扫。候选点仍须逐个核查。");
+      lines.push("源码扫描遇到预算上限时，调用无参数 `sec_source_scan` 自动取下一待扫分片；也可指定 subPath=<文件或目录>。每片保存指纹，变更后重新进入队列；候选点仍须逐个核查。");
+      if (opts.projectRoot) {
+        const terms = goalScanTerms(snapshot);
+        const plan = readSourceScanPlan(opts.projectRoot);
+        if (plan?.signature === sourceScanSignature(terms.impacts, terms.observed)) {
+          const next = plan.shards.find((item) => item.status === "pending");
+          lines.push(`源码分片计划快照：${plan.covered}/${plan.eligible} 文件已覆盖；` +
+            `${plan.shards.filter((item) => item.status === "pending").length} 片待扫。` +
+            `${next ? `下一片 ${next.subPath}（${next.files} 文件）。` : "调用 sec_source_scan 刷新队列。"}`);
+        }
+      }
     }
     if (Array.isArray(snapshot.loop?.goals)) {
       const states = goalStates(snapshot, snapshot.loop.goals, opts.projectRoot);
@@ -7742,7 +7754,10 @@ export function renderSecReport(
 
     lines.push(t.runSummaryTitle);
     lines.push("");
-    lines.push(t.runSummaryRounds(runRounds.length, kinds, timing ? formatDuration(timing.activeMs) : ""));
+    const totalRounds = loop?.round ?? runRounds.length;
+    const kindSummary = totalRounds > runRounds.length
+      ? `最近 ${runRounds.length} 轮分布：${kinds}` : kinds;
+    lines.push(t.runSummaryRounds(totalRounds, kindSummary, timing ? formatDuration(timing.activeMs) : ""));
     lines.push(t.runSummaryProduced(findings.length, sevCounts, progress.cleared, snapshot.observations.length));
     if (unverified > 0) lines.push(t.runSummaryUnverified(unverified));
     if (excluded.length > 0) {
@@ -7794,7 +7809,7 @@ export function renderSecReport(
       (r.handoff.evidenceIds.length ? `；证据 ${r.handoff.evidenceIds.join(", ")}` : ""));
     if (counts.total > 0) {
       const parts: string[] = [];
-      if (counts.confirmed > 0) parts.push(`已证实 ${counts.confirmed}`);
+      if (counts.confirmed > 0) parts.push(`有物证且无记录前提 ${counts.confirmed}`);
       if (counts.suspected > 0) parts.push(`待验证 ${counts.suspected}`);
       if (counts.blocked > 0) parts.push(`被阻塞 ${counts.blocked}`);
       if (counts.rejected > 0) parts.push(`已排除 ${counts.rejected}`);
@@ -7931,9 +7946,20 @@ export function renderSecReport(
       if (audit.deferred.length > 0) lines.push(lang === "zh"
         ? `按目标延后、未计入完成判定：${audit.deferred.join("；")}`
         : `Deferred for this objective, not counted as reviewed: ${audit.deferred.join("; ")}`);
+      if (projectRoot) {
+        const terms = goalScanTerms(snapshot);
+        const plan = readSourceScanPlan(projectRoot, opts.runDir);
+        if (plan?.signature === sourceScanSignature(terms.impacts, terms.observed)) {
+          const pendingShards = plan.shards.filter((item) => item.status === "pending");
+          const blockedShards = plan.shards.filter((item) => item.status === "blocked");
+          lines.push(lang === "zh"
+            ? `源码分片计划快照：${plan.covered}/${plan.eligible} 个文件已覆盖，待扫 ${pendingShards.length} 片、不可扫描 ${blockedShards.length} 片；下一片：${pendingShards[0]?.subPath ?? "无"}。`
+            : `Source shard plan snapshot: ${plan.covered}/${plan.eligible} files covered, ${pendingShards.length} pending and ${blockedShards.length} blocked shards; next: ${pendingShards[0]?.subPath ?? "none"}.`);
+        }
+      }
       for (const gap of audit.pending) lines.push(`- ${scopeGapForLanguage(gap, lang)}`);
       if (projectRoot) {
-        const source = goalSourceInventory(snapshot, projectRoot);
+        const source = goalSourceInventory(snapshot, projectRoot, opts.runDir);
         lines.push(lang === "zh"
           ? `扫描记录：${source.scannedFiles} 个源码文件、${source.scannedLines} 行；非支持格式 ${source.unsupportedFiles} 个文件、排除 ${source.excludedFiles} 个文件和 ${source.excludedDirectories} 个目录、过大源码文件 ${source.skippedOversized.length} 个、不可读目录 ${source.unreadableDirectories.length} 个。`
           : `Scan manifest: ${source.scannedFiles} source files, ${source.scannedLines} lines; ${source.unsupportedFiles} unsupported files, ${source.excludedFiles} excluded files, ${source.excludedDirectories} excluded directories, ${source.skippedOversized.length} oversized source files, ${source.unreadableDirectories.length} unreadable directories.`);

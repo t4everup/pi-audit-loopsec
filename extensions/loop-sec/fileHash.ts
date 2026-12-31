@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 
 interface CachedHash { identity: string; sha256: string }
 const cache = new Map<string, CachedHash>();
-const CACHE_LIMIT = 256;
+// Large decompiled trees contain tens of thousands of small source files. Rechecking their
+// stat identities is cheap; rereading every byte on every audit tick is not.
+const CACHE_LIMIT = 100_000;
 
 function identity(stat: fs.Stats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;

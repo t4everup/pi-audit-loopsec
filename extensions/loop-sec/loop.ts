@@ -52,6 +52,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 
 import {
   type AuditLoopKind,
@@ -1263,6 +1264,7 @@ export function resumeLoop(
     silentStreak: 0,
     lastModelFailure: undefined,
     researchIdleRounds: 0,
+    blockerLoop: undefined,
     // A RESUMED RUN HAS NO ROUND IN FLIGHT. Clearing it here also HEALS a run that an earlier `pause`
     // left fenced (the fence used to survive a pause), and that is the only thing which makes such a
     // project schedulable again without hand-editing the log.
@@ -2331,21 +2333,37 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
   // advance, so the run stops and asks instead of burning rounds.
   if (Array.isArray(current.goals) && current.goals.length > 0) {
     const states = goalStates(snapshot, current.goals, projectRoot);
-    if (!allGoalsSettled(states) && allGoalsBlockedOrSettled(states) && !goalHasActionableSourceWork(snapshot, projectRoot)) {
-      const needs = blockedNeeds(states);
-      const pausedReason =
-        `有目标在等操作者，其余都已了结 —— 暂停而不是继续烧轮次。` +
-        `${needs.join("；")}。` +
-        `提供之后 /goalsec resume，会把这些目标解锁回 open。`;
-      const blockedState: AuditLoopState = {
-        ...current,
-        status: "paused",
-        awaitingRound: null,
-        pausedReason,
-        pausedAt: at,
-      };
-      writeLoop(projectRoot, blockedState, at);
-      return { action: "paused", reason: pausedReason, round: current.round, previous };
+    if (!allGoalsSettled(states) && allGoalsBlockedOrSettled(states)) {
+      const audit = goalAuditReadiness(snapshot, projectRoot);
+      const handoffBlocked = snapshot.loop?.research?.handoff?.status === "blocked";
+      const basis = JSON.stringify({ goals: states.filter((state) => state.goal.state === "blocked").map((state) => state.goal.id),
+        pending: audit.pending, blindSpots: audit.blindSpots,
+        sourceScannedFiles: audit.sourceScannedFiles ?? 0, findings: snapshot.findings.length,
+        closest: current.goalBest?.closest ?? null,
+        surfaceClosed: snapshot.surfaces.filter((item) => item.status === "examined" || item.status === "cleared").length });
+      const signature = createHash("sha256").update(basis).digest("hex");
+      const rounds = handoffBlocked ? current.blockerLoop?.signature === signature
+        ? current.blockerLoop.rounds + 1 : 1 : 0;
+      current = { ...current, blockerLoop: rounds ? { signature, rounds } : undefined };
+      const actionable = goalHasActionableSourceWork(snapshot, projectRoot);
+      if (!actionable || rounds >= 3) {
+        const needs = blockedNeeds(states);
+        const pausedReason =
+          (actionable
+            ? `阻塞期间连续 ${rounds} 轮未缩小审计缺口；继续新增观察不能替代可执行的分片扫描或原件核验。`
+            : `有目标在等操作者，其余都已了结；当前没有可推进的源码任务。`) +
+          `${needs.join("；")}。` +
+          `运行已暂停并保留范围缺口；处理条件后 /goalsec resume 会把目标解锁回 open。`;
+        const blockedState: AuditLoopState = {
+          ...current,
+          status: "paused",
+          awaitingRound: null,
+          pausedReason,
+          pausedAt: at,
+        };
+        writeLoop(projectRoot, blockedState, at);
+        return { action: "paused", reason: pausedReason, round: current.round, previous };
+      }
     }
   }
 

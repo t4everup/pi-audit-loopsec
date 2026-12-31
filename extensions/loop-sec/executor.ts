@@ -61,6 +61,15 @@ export function walkProject(
       skippedOversized: [], unreadableDirectories: [], excludedDirectories: [] };
   }
 
+  try {
+    const stat = fs.statSync(start);
+    if (stat.isFile()) {
+      return { files: stat.size <= settings.maxFileBytes ? [start] : [], truncated: stat.size > settings.maxFileBytes,
+        reason: stat.size > settings.maxFileBytes ? `source file exceeds ${settings.maxFileBytes} bytes` : "",
+        skippedOversized: stat.size > settings.maxFileBytes ? [rel] : [], unreadableDirectories: [], excludedDirectories: [] };
+    }
+  } catch { /* The directory walk below reports the missing path. */ }
+
   const files: string[] = [];
   let truncated = false;
   let reason = "";

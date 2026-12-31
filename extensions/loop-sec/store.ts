@@ -2155,6 +2155,11 @@ function normalizeLoopState(value: unknown): AuditLoopState | null {
     ...(typeof o.researchIdleRounds === "number" && Number.isFinite(o.researchIdleRounds) && o.researchIdleRounds > 0
       ? { researchIdleRounds: Math.max(0, Math.floor(o.researchIdleRounds)) }
       : {}),
+    ...(o.blockerLoop && typeof o.blockerLoop === "object" && !Array.isArray(o.blockerLoop) &&
+      typeof (o.blockerLoop as Record<string, unknown>).signature === "string" &&
+      typeof (o.blockerLoop as Record<string, unknown>).rounds === "number"
+      ? { blockerLoop: { signature: String((o.blockerLoop as Record<string, unknown>).signature).slice(0, 2400),
+        rounds: Math.min(1000, num((o.blockerLoop as Record<string, unknown>).rounds)) } } : {}),
     // A loop written before these fields existed has no banked pause time and is
     // not mid-pause, which is exactly what these defaults say.
     pausedMs: num(o.pausedMs),

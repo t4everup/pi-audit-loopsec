@@ -58,16 +58,16 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 1. **创建运行与目标清单。** 插件在当前项目的 `.pi-loopsec/runs/<run>/` 建立独立记录，盘点原始编译产物、依赖和本机分析工具。原件清单跳过明确的反编译输出目录；生成的源码另由源码扫描核查，不会挤掉原始 JAR/ELF 的发现预算。
 2. **声明验收条件。** 第一轮由模型用 `sec_goal` 将用户要求写成可核验的结果，例如 `impact=rce-arbitrary`、`preAuth=true` 或必要的中间能力 `via=["ssrf"]`。用户要求“链子”或声明中间能力时，目标还要求逐跳机制独立核验。用户明确给出的操作边界用 `sec_constraint` 单独记录；插件不会替用户发明目标。
-3. **自主研究。** 后续默认是 `research` 轮。模型阅读源码、二进制与配置，登记入口、认证边界、数据流、执行点和未解问题。`sec_research` 保存方向、候选链、已核对范围和下一步，使后续轮次接续调查。
+3. **自主研究。** 后续默认是 `research` 轮。模型阅读源码、二进制与配置，登记入口、认证边界、数据流、执行点和未解问题。`sec_research` 保存方向、候选链、已核对范围和下一步；超预算源码可反复调用无参数 `sec_source_scan` 自动取下一分片。
 4. **追索与组合。** 有接近目标但尚有门槛的发现时，引擎可安排 `pursue` 深挖轮；新发现可能组成更长链时，可安排 `combine` 轮。它们只指定研究重点，具体工具与判断仍由模型选择。子 agent 按需参与，不是固定流水线。
 5. **每轮结算。** 模型轮次完全结束后，插件登记工具活动和证据变化，重新计算目标、攻击面及候选链的缺口，刷新报告，再发送下一轮简报。一个项目一次只有一个主审计轮在途；同一项目可保存多个独立运行。
-6. **结束或暂停。** 目标命中后，还需交代已登记的审计范围和待处理线索。`complete` 表示运行已结案，报告会分别标明已证实、未证实或放弃的目标；它不等于一定发现漏洞。停滞、预算、模型故障、所需外部条件或当前验证盲区可使运行 `paused`，以后用 `resume` 接续。
+6. **结束或暂停。** 目标命中后，还需交代已登记的审计范围和待处理线索。`complete` 表示运行已结案，不等于一定发现漏洞。若目标已阻塞、下一步和实际审计缺口连续三轮不变，即使追加普通观察也会暂停并保留待办；处理条件后用 `resume` 接续。预算、模型故障和工具盲区也可导致暂停。
 
 ## 审计工具与证据
 
 | 用途 | 工具 |
 |---|---|
-| 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_source_scan` |
+| 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_artifact_index`、`sec_source_scan` |
 | 目标与研究状态 | `sec_goal`、`sec_constraint`、`sec_research` |
 | 攻击面与事实 | `sec_surface`、`sec_observe`、`sec_clear`、`sec_reopen`、`sec_dig` |
 | 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_link_verify`、`sec_runtime_identity_verify`、`sec_dynamic_verify` |
@@ -78,7 +78,9 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 `sec_exec` 以 argv 运行本地程序，保存命令、原始输入文件哈希、输出和生成产物。原生 bash 与 MCP 工具仍可使用；插件不替宿主增加工具白名单。配置了 MCP 描述文件的分析工具结果也会获得运行目录内的 E-id。例如 IDA MCP 的 `ida_open_database` 必须匹配当前目标清单中的原件，随后同一 OMP 会话的 `ida_execute_python` 才可继承其哈希与实例绑定。关闭实例、换会话或原件变化会使后续结果失去该绑定。记录保存已安装 IDA MCP 的版本与实现文件摘要；缺少实现身份时不会升级为正式的原件绑定证据。完整输出按保留预算复制到运行目录；`sec_show <E-id>` 可查看记录与证据等级。MCP 的任意 Python 输出属于原件绑定的分析材料，打印一个地址不能独立证明 GP 路径。E-id 在执行前原子预留；历史同号记录仍可回读排查，但不能作为唯一正式证据。`allowCommandProbes` 只控制插件专用的命令/动态探测工具，不控制 OMP/Pi 的其他工具。`allowDestructiveProbes` 是这些专用探测工具的独立设置。
 
-`sec_exec inputFiles` 对大型原件分块计算 SHA-256，不再有 50 MB 输入上限；声明的文件缺失、越出项目或无法计算指纹时会在执行前明确拒绝。反编译在独立产物目录运行时，argv 中与 `inputFiles` 完全匹配的相对路径自动解析到项目原件。原件哈希只证明工具输入身份：`file`/`strings` 等元数据输出不会把整个产物标成已分析；JAR/WAR/APK 至少需要绑定原件的完整反编译调用和运行目录内的可哈希源码产物，单类反编译仍是线索。一次产生超过 200 个文件时，E-id 的产物清单仅保留前 200 个，报告把派生文件映射不完整列为盲区。反编译文本与原件的逐类映射和大规模检索索引仍是后续能力。
+`sec_exec inputFiles` 对大型原件分块计算 SHA-256，不再有 50 MB 输入上限；声明的文件缺失、越出项目或无法计算指纹时会在执行前明确拒绝。反编译在独立产物目录运行时，argv 中与 `inputFiles` 完全匹配的相对路径自动解析到项目原件。原件哈希只证明工具输入身份：`file`/`strings` 等元数据输出不会把整个产物标成已分析；JAR/WAR/APK 至少需要绑定原件的完整反编译调用和运行目录内的可哈希源码产物，单类反编译仍是线索。E-id 只展示前 200 个输出文件，完整路径、大小与哈希保存在 `artifact-manifests/E-id.jsonl`；完整清单失败时不会关闭归档分析范围。
+
+对完整归档反编译的 E-id 调用 `sec_artifact_index id=E-xxxx`，可把原件哈希、工具身份、全部派生文件和源码文本片段写入项目内的 SQLite 检索缓存。之后用 `sec_artifact_index query=<类名/方法/字符串/路径>` 按需取文件、行号及双侧哈希。索引可从 E-id 和输出清单重建，**搜索命中只是线索**；正式证据仍按原件、位置和逐跳核验规则判断。旧版 E-id 未保存完整派生清单时需重新执行分析才能建立该映射。
 
 ### 目标验收边界
 
@@ -92,7 +94,7 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 窄目标已有当前 GP 效果见证时，范围核对优先针对见证绑定的原件；其他服务与低优先级产物列为延后、未审计，不会仅因通用优先级较高就阻塞该目标。全面审计目标仍按完整清单核对。radare2 的快速分析找不到函数时，B-id 核验会在原有超时和输出上限内重试深度分析；若参数传递被覆盖，仍返回未知并说明地址。
 
-源码候选扫描与语言验证器都是有界能力：能提示可能的入口和危险点，不能保证覆盖任意框架、间接调用或所有语言。需要全面范围的目标可用 `sec_scope` 逐项记录模块与类别的审查结果；命中一条发现不会自动关闭其余范围。
+源码候选扫描与语言验证器都是有界能力：能提示可能的入口和危险点，不能保证覆盖任意框架、间接调用或所有语言。`sec_source_scan` 无参数时生成并保存源码分片队列，扫描下一待办；也可指定 `subPath=<文件或目录>`，已扫描文件变更后会重新进入队列。队列只统计可审计源码，反编译资源中的 `.class` 不消耗源码预算。需要全面范围的目标可用 `sec_scope` 逐项记录模块与类别的审查结果；命中一条发现不会自动关闭其余范围。
 
 ## 外部工具 JSON
 
@@ -116,10 +118,14 @@ OMP 版提供五个按问题分工的角色：`source-flow`（源码入口与数
 <project>/.pi-loopsec/
   active.json                    当前选择与在途运行
   settings.json                  项目设置（可选）
+  project/artifact-index.sqlite  可重建的原件/派生源码检索缓存（使用时）
   runs/<run>/
     tree.jsonl                   追加式事件日志
     target-manifest.json         源码、编译产物与工具清单
     executions.jsonl             E-id 执行记录
+    artifact-manifests/          E-id 的完整生成文件清单（使用时）
+    source-scans.jsonl           源码分片与文件指纹（使用时）
+    source-scan-plan.json        当前分片进度快照（使用时）
     binary-verifications.jsonl   B-id 内部路径记录（使用时）
     artifact-links.jsonl          L-id 跨文件/跨产物连接记录（使用时）
     runtime-identities.jsonl      R-id 本地进程/ELF 映射记录（使用时）

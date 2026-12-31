@@ -442,7 +442,7 @@ const SEC_ZH: SecStrings = {
   surfaceIntro:
     "这次运行枚举的攻击面，以及它每一项做到了哪一步。**「已分析并确认有防护」是一个结果** —— 它是「这部分有人看过并确认没问题」的唯一证据。",
   rowSurfaceTotal: "**攻击面上的项**",
-  rowSurfaceExamined: "**已分析**",
+  rowSurfaceExamined: "**登记攻击面已分析**",
   rowSurfaceCleared: "已确认有防护",
   rowSurfaceProductive: "产出了发现",
   rowSurfaceDigging: "**仍在深挖（未定论）**",
@@ -659,7 +659,7 @@ const SEC_EN: SecStrings = {
   surfaceIntro:
     "What this run decided was worth looking at, and how far it got with each item. **\"Examined and guarded\" is a RESULT** — it is the only evidence that a part of the project was looked at and found sound.",
   rowSurfaceTotal: "**Items on the surface**",
-  rowSurfaceExamined: "**Examined**",
+  rowSurfaceExamined: "**Registered surface items examined**",
   rowSurfaceCleared: "Examined and guarded",
   rowSurfaceProductive: "Produced a finding",
   rowSurfaceDigging: "**Still mid-dig (unsettled)**",
