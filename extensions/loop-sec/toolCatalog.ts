@@ -7,6 +7,13 @@ export const TOOL_PROFILE_DIR = path.join(path.dirname(fileURLToPath(import.meta
 
 export type ToolMode = "metadata" | "static" | "dynamic" | "source";
 export type AnalysisRole = "primary" | "supporting";
+export type UnitIndexFormat = "pycdas-v1" | "ilspy-il-v1" | "r2-afl-v1";
+export interface UnitIndexProfile {
+  format: UnitIndexFormat;
+  purpose: "inspect" | "decompile";
+  /** Exactly one argv element must be {input}; the plugin substitutes the current original path. */
+  args: string[];
+}
 
 export interface ToolProfile {
   schemaVersion: 1;
@@ -29,6 +36,7 @@ export interface ToolProfile {
   versionArgs?: string[];
   /** Extra --option=/path forms; a plain exact path argument is always supported. */
   inputOptions?: string[];
+  unitIndex?: UnitIndexProfile;
 }
 
 export interface DiscoveredTool extends ToolProfile {
@@ -46,7 +54,7 @@ export interface ToolCatalog {
 const PROFILE_KEYS = new Set([
   "schemaVersion", "id", "label", "description", "executables", "artifactKinds",
   "sourceLanguages", "capabilities", "mode", "analysisRole", "priority",
-  "outputFormats", "skills", "usage", "versionArgs", "inputOptions",
+  "outputFormats", "skills", "usage", "versionArgs", "inputOptions", "unitIndex",
 ]);
 const MODES = new Set<ToolMode>(["metadata", "static", "dynamic", "source"]);
 const ROLES = new Set<AnalysisRole>(["primary", "supporting"]);
@@ -106,6 +114,28 @@ export function parseToolProfile(value: unknown, filename = "profile.json"): Too
     : stringList(raw.versionArgs, "versionArgs", /^[^\x00\r\n]{1,160}$/, 8);
   const inputOptions = raw.inputOptions === undefined ? undefined
     : stringList(raw.inputOptions, "inputOptions", /^--?[A-Za-z][A-Za-z0-9-]*$/, 16);
+  let unitIndex: UnitIndexProfile | undefined;
+  if (raw.unitIndex !== undefined) {
+    const item = object(raw.unitIndex);
+    if (!item || Object.keys(item).some((key) => !["format", "purpose", "args"].includes(key)) ||
+        !["pycdas-v1", "ilspy-il-v1", "r2-afl-v1"].includes(item.format as string) ||
+        (item.purpose !== "inspect" && item.purpose !== "decompile") ||
+        !Array.isArray(item.args) || item.args.length < 2 || item.args.length > 24 ||
+        !item.args.every((arg) => typeof arg === "string" && arg.length > 0 &&
+          arg.length <= 1_000 && !/[\0\r\n]/.test(arg)) ||
+        item.args.filter((arg) => arg === "{input}").length !== 1 ||
+        item.args.some((arg) => arg !== "{input}" && arg.includes("{input}"))) {
+      throw new Error("unitIndex needs a known format, inspect/decompile purpose and argv with one {input}");
+    }
+    const matchingKind = item.format === "pycdas-v1" ? artifactKinds.includes("pyc")
+      : item.format === "ilspy-il-v1" ? artifactKinds.includes("dotnet")
+        : artifactKinds.some((kind) => kind === "elf" || kind === "pe");
+    if (!matchingKind || raw.mode !== "static" || raw.analysisRole !== "primary") {
+      throw new Error("unitIndex format needs a matching primary static artifact profile");
+    }
+    unitIndex = { format: item.format as UnitIndexFormat,
+      purpose: item.purpose as UnitIndexProfile["purpose"], args: item.args as string[] };
+  }
   return {
     schemaVersion: 1, id: raw.id, label: raw.label, description: raw.description,
     executables, artifactKinds, sourceLanguages, capabilities, mode: raw.mode as ToolMode,
@@ -114,6 +144,7 @@ export function parseToolProfile(value: unknown, filename = "profile.json"): Too
     ...(raw.usage !== undefined ? { usage: raw.usage as string } : {}),
     ...(versionArgs ? { versionArgs } : {}),
     ...(inputOptions ? { inputOptions } : {}),
+    ...(unitIndex ? { unitIndex } : {}),
   };
 }
 

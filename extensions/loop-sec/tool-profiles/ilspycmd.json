@@ -10,5 +10,6 @@
   "analysisRole": "primary",
   "priority": 10,
   "outputFormats": ["text", "files"],
+  "unitIndex": { "format": "ilspy-il-v1", "purpose": "decompile", "args": ["-il", "--disable-updatecheck", "-o", ".", "{input}"] },
   "skills": ["net-re-skill"]
 }

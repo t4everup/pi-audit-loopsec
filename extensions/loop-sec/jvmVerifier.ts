@@ -8,7 +8,7 @@ import { sha256File } from "./fileHash.js";
 import { archiveClassBytes, archiveClassEntries } from "./archiveCoverage.js";
 import { readTargetManifest, artifactHashMatches } from "./targetManifest.js";
 import { reserveJvmVerificationId } from "./executionIds.js";
-import { nowIso, resolveRunDir, secStateDir } from "./store.js";
+import { loadSec, nowIso, resolveRunDir, secStateDir } from "./store.js";
 
 export interface JvmCallClaim {
   file: string;
@@ -19,7 +19,7 @@ export interface JvmCallClaim {
   opcode?: "invokevirtual" | "invokespecial" | "invokestatic" | "invokeinterface";
 }
 export interface JvmCallVerification {
-  id: string; at: string; claim: JvmCallClaim;
+  id: string; at: string; round?: number; claim: JvmCallClaim;
   status: "supported" | "refuted" | "unknown";
   reason: string; backend: "javap"; backendPath?: string; backendSha256?: string;
   classEntry?: string; classSha256?: string;
@@ -100,8 +100,8 @@ export function readJvmVerifications(projectRoot: string, runDir?: string): JvmC
   }); } catch { return []; }
 }
 
-export function jvmVerificationCurrent(projectRoot: string, proof: JvmCallVerification): boolean {
-  if (proof.status !== "supported" || !proof.backendPath || !proof.backendSha256 ||
+export function jvmVerificationBytesCurrent(projectRoot: string, proof: JvmCallVerification): boolean {
+  if (!proof.backendPath || !proof.backendSha256 ||
       !proof.classEntry || !proof.classSha256 ||
       !artifactHashMatches(projectRoot, proof.claim.file, proof.claim.sha256)) return false;
   try {
@@ -113,6 +113,10 @@ export function jvmVerificationCurrent(projectRoot: string, proof: JvmCallVerifi
       path.isAbsolute(relative)) && sha256File(backend) === proof.backendSha256 &&
       Boolean(bytes && createHash("sha256").update(bytes).digest("hex") === proof.classSha256);
   } catch { return false; }
+}
+
+export function jvmVerificationCurrent(projectRoot: string, proof: JvmCallVerification): boolean {
+  return proof.status === "supported" && jvmVerificationBytesCurrent(projectRoot, proof);
 }
 
 export function recordJvmVerification(projectRoot: string, claim: JvmCallClaim):
@@ -146,7 +150,9 @@ export function recordJvmVerification(projectRoot: string, claim: JvmCallClaim):
   let id: string;
   try { id = reserveJvmVerificationId(secStateDir(projectRoot)); }
   catch (error) { return { ok: false, error: `J-id reservation failed: ${String(error)}` }; }
-  const base = { id, at: nowIso(), claim, backend: "javap" as const, backendPath, backendSha256,
+  const round = loadSec(projectRoot).snapshot.loop?.round;
+  const base = { id, at: nowIso(), ...(round ? { round } : {}), claim,
+    backend: "javap" as const, backendPath, backendSha256,
     classEntry, classSha256 };
   let status: JvmCallVerification["status"] = "unknown";
   let reason = "method bytecode unavailable";

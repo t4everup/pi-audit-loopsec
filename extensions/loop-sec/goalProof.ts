@@ -15,7 +15,7 @@ import { inspectRuntimeIdentity, readRuntimeIdentities, runtimeIdentityBytesCurr
 import type { TreeSnapshot } from "./types.js";
 
 export type GoalProofAnchor =
-  | { kind: "binary"; file: string; sha256: string; address: string }
+  | { kind: "binary"; file: string; sha256: string; address: string; symbol?: string }
   | { kind: "source"; file: string; sha256: string; line: number }
   | { kind: "runtime"; executionId: string };
 
@@ -152,7 +152,9 @@ function validAnchor(anchor: GoalProofAnchor): boolean {
   if (!anchor || typeof anchor !== "object") return false;
   if (anchor.kind === "runtime") return /^E-\d+$/.test(anchor.executionId);
   if (typeof anchor.file !== "string" || !anchor.file || !SHA256.test(anchor.sha256)) return false;
-  return anchor.kind === "binary" ? typeof anchor.address === "string" && ADDRESS.test(anchor.address)
+  return anchor.kind === "binary" ? typeof anchor.address === "string" && ADDRESS.test(anchor.address) &&
+    (anchor.symbol === undefined || typeof anchor.symbol === "string" &&
+      anchor.symbol.length > 0 && anchor.symbol.length <= 200 && !/[\r\n\0]/.test(anchor.symbol))
     : anchor.kind === "source" && Number.isInteger(anchor.line) && anchor.line > 0;
 }
 
@@ -199,15 +201,16 @@ function validateInput(projectRoot: string, input: WitnessedGoalProofInput): str
       input.hops.some((hop) => !hop || !validAnchor(hop.from) || !validAnchor(hop.to) ||
         typeof hop.relation !== "string" || !hop.relation.trim() || hop.relation.length > 500 ||
         !Array.isArray(hop.evidenceIds) || hop.evidenceIds.length < 1 || hop.evidenceIds.length > 12 ||
-        hop.evidenceIds.some((id) => !/^(?:B|E|O)-\d+$/.test(id)) ||
+        hop.evidenceIds.some((id) => !/^(?:B|E|O|H)-\d+$/.test(id)) ||
         hop.linkVerificationId !== undefined && !/^L-\d+$/.test(hop.linkVerificationId) ||
         !validSourceEdge(hop.sourceEdge))) {
-    return "hops need current typed endpoints, a relation and located B/E/O evidence IDs";
+    return "hops need current typed endpoints, a relation and located B/E/O/H evidence IDs";
   }
   if (input.runtimeIdentityId !== undefined && !/^R-\d+$/.test(input.runtimeIdentityId)) return "runtimeIdentityId must be an R-id";
   if (!input.hops.some((hop) => [hop.from, hop.to].some((anchor) => anchor.kind === "binary" &&
       anchor.file === finding.artifactLocation!.file && anchor.sha256 === finding.artifactLocation!.sha256 &&
-      anchor.address.toLowerCase() === finding.artifactLocation!.address.toLowerCase()))) {
+      anchor.address.toLowerCase() === finding.artifactLocation!.address.toLowerCase() &&
+      (anchor.symbol === undefined || anchor.symbol === finding.artifactLocation!.symbol)))) {
     return "typed hops do not cover the finding's original artifact address";
   }
   const callbackHost = input.callbackHost ?? "127.0.0.1";

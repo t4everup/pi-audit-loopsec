@@ -8,7 +8,7 @@ const JOURNAL = "execution-id-reservations.jsonl";
 const MAX_WAIT_MS = 10_000;
 const UNKNOWN_OWNER_TTL_MS = 30_000;
 
-function maxId(body: string, prefix: "E" | "J"): number {
+function maxId(body: string, prefix: "E" | "J" | "H"): number {
   let largest = 0;
   for (const line of body.split("\n")) {
     if (!line.trim()) continue;
@@ -44,7 +44,7 @@ function staleLock(lock: string): boolean {
   } catch { return false; }
 }
 
-function reserveId(runRoot: string, prefix: "E" | "J", lockName: string,
+function reserveId(runRoot: string, prefix: "E" | "J" | "H", lockName: string,
   recoveryName: string, journalName: string, sourceName: string): string {
   fs.mkdirSync(runRoot, { recursive: true });
   const lock = path.join(runRoot, lockName);
@@ -94,4 +94,9 @@ export function reserveExecutionId(runRoot: string): string {
 export function reserveJvmVerificationId(runRoot: string): string {
   return reserveId(runRoot, "J", "jvm-verification-id.lock", "jvm-verification-id-recovery.lock",
     "jvm-verification-id-reservations.jsonl", "jvm-verifications.jsonl");
+}
+
+export function reserveCompiledHopId(runRoot: string): string {
+  return reserveId(runRoot, "H", "compiled-hop-id.lock", "compiled-hop-id-recovery.lock",
+    "compiled-hop-id-reservations.jsonl", "compiled-hops.jsonl");
 }

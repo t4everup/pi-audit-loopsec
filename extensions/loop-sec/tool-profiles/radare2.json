@@ -10,6 +10,7 @@
   "analysisRole": "primary",
   "priority": 30,
   "outputFormats": ["text", "json"],
+  "unitIndex": { "format": "r2-afl-v1", "purpose": "inspect", "args": ["-2", "-q", "-e", "scr.color=0", "-c", "aaa;ij > metadata.json;iSj > sections.json;afl > functions.afl", "{input}"] },
   "skills": ["binary-exploitation-tools"],
   "usage": "Use bounded function or address queries and prefer JSON output where supported. Record the original binary hash, queried address and analysis command."
 }

@@ -67,14 +67,14 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 | 用途 | 工具 |
 |---|---|
-| 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_artifact_index`、`sec_archive_coverage`、`sec_source_scan` |
+| 目标识别与外部工具 | `sec_target`、`sec_skill`、`sec_exec`、`sec_artifact_index`、`sec_archive_coverage`、`sec_compiled_map`、`sec_source_scan` |
 | 目标与研究状态 | `sec_goal`、`sec_constraint`、`sec_research` |
 | 攻击面与事实 | `sec_surface`、`sec_observe`、`sec_clear`、`sec_reopen`、`sec_dig` |
-| 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_jvm_verify`、`sec_link_verify`、`sec_runtime_identity_verify`、`sec_dynamic_verify` |
+| 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_compiled_review`、`sec_compiled_hop_verify`、`sec_binary_verify`、`sec_jvm_verify`、`sec_link_verify`、`sec_runtime_identity_verify`、`sec_dynamic_verify` |
 | 子任务 | `sec_delegate_suggest`、`sec_delegate`、`sec_tasks` |
 | 范围、回读与耗时 | `sec_scope`、`sec_artifact_scope`、`sec_recall`、`sec_show`、`sec_escalate`、`sec_metrics` |
 
-主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`B-id` 为 ELF 内部路径核验，`J-id` 为 JVM 字节码调用点核验，`L-id` 为跨文件/跨产物静态连接核验，`R-id` 为本地监听进程及映射 ELF 的运行时身份，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
+主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`U-id` 为编译产物分析单元，`H-id` 为 PYC/.NET/ELF/PE 单个调用点核验，`B-id` 为 ELF 内部路径核验，`J-id` 为 JVM 字节码调用点核验，`L-id` 为跨文件/跨产物静态连接核验，`R-id` 为本地监听进程及映射 ELF 的运行时身份，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
 
 `sec_exec` 以 argv 运行本地程序，保存命令、原始输入文件哈希、输出和生成产物。原生 bash 与 MCP 工具仍可使用；插件不替宿主增加工具白名单。配置了 MCP 描述文件的分析工具结果也会获得运行目录内的 E-id。例如 IDA MCP 的 `ida_open_database` 必须匹配当前目标清单中的原件，随后同一 OMP 会话的 `ida_execute_python` 才可继承其哈希与实例绑定。关闭实例、换会话或原件变化会使后续结果失去该绑定。记录保存已安装 IDA MCP 的版本与实现文件摘要；缺少实现身份时不会升级为正式的原件绑定证据。完整输出按保留预算复制到运行目录；`sec_show <E-id>` 可查看记录与证据等级。MCP 的任意 Python 输出属于原件绑定的分析材料，打印一个地址不能独立证明 GP 路径。E-id 在执行前原子预留；历史同号记录仍可回读排查，但不能作为唯一正式证据。`allowCommandProbes` 只控制插件专用的命令/动态探测工具，不控制 OMP/Pi 的其他工具。`allowDestructiveProbes` 是这些专用探测工具的独立设置。
 
@@ -86,9 +86,15 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 `sec_jvm_verify` 可从当前原始 JAR/WAR 中只取一个类，调用已安装的 `javap` 检查源方法描述符、`invoke*` 偏移、目标符号所属类、方法和描述符，生成 `J-id`。它核对的是字节码符号调用点；`invokevirtual` 和 `invokeinterface` 的实际实现可能由继承和动态分派决定。入口可达、认证状态与效果还需另行核验；J-id 不能单独证明漏洞。`sec_show J-id` 可以回读记录，`sec_artifact_index mode=verified` 可查看当前有效的 J 边。
 
+PYC、.NET、ELF 和 PE 可用同一单元工作流：`sec_compiled_map file=<原件>` 运行当前可用的格式分析器并留存 E-id，按代码对象、IL 方法或原生函数建立项目 SQLite 索引。`sec_compiled_map id=<E-id>` 在取消或设置 `batchUnits` 后续跑；`query=<名称或地址>` 搜索 U-id；`id=<E-id> unitId=<U-id>` 打开一个有界单元，原生函数会额外留存一次反汇编 E-id。检查后用 `sec_compiled_review id=<E-id> unitId=<U-id> status=assessed|unresolved reason=<依据>` 记录单元审阅，省略 `unitId` 查看已审、未解和待审数量。SQLite 中只保存单元坐标与调用候选；审阅和检查记录写入运行目录 JSONL。
+
+`sec_compiled_hop_verify` 会重新读取当前原件，针对一个 PYC 名称调用、.NET IL 调用或 ELF/PE 直接调用生成 H-id；`sec_show H-id` 回读，`sec_artifact_index mode=verified` 显示当前有效边。PYC/.NET 的字节码偏移会在不同代码对象或方法中重复；将 H-id 用作动态路径锚点时，还必须给 `binary` 锚点填与 H-id 一致的 `symbol`（代码对象名或 `Type::Method`）。PYC 的动态名称绑定、.NET 的 `callvirt`、原生间接调用、实参传递、认证条件及效果都不会由单条 H-id 推定。`sec_binary_verify` 仍负责其已支持的 x86-64 ELF `rdi` 传递；H-id 不替代 B-id。原生地址使用分析器的文件映像虚拟地址，PE 的 RVA 与装载后的运行地址不能混用。
+
+这份单元台账的分母是**分析器发现的代码**。ELF/PE 另外比较可执行段与已识别函数范围，列出未分类字节数和部分地址区间；这些区间可能包含填充或数据，也可能含未识别代码。反汇编一条函数、索引所有已发现函数，或审阅全部 U-id，都不能证明工具发现了原件内的每段代码；动态加载和间接调用也会继续出现在盲区。PYC/.NET/ELF/PE 不再因单次 `sec_exec` 输出就自动关闭整体审计范围。内置单元输出格式目前为 `pycdas-v1`、`ilspy-il-v1` 和 `r2-afl-v1`；其它原生工具仍可按模型判断调用并留存 E-id，新输出格式若要进入 U-id 索引需添加对应解析器。
+
 SQLite 另存项目文件状态（路径、哈希、大小、mtime/ctime、来源原件），以及每个运行当前 G/S/O/F/E、源码分片、候选点处置、范围状态与轮次耗时的可重建投影。根扫描在已扫文件和目录状态未变时复用结果；较大的 tree/E-id/分片 JSONL 增长时只折叠新增尾部。小日志继续使用内存折叠，避免 SQLite 开销；约 128 KB 后启用持久投影，显式分片或指标查询可提前创建数据库。`sec_metrics` 展示轮次 p95、工具活动计数和各阶段耗时。JSONL 仍是正式账本；新进程首次使用投影前会从 JSONL 重建可信内容，正式结案再直接重放 JSONL 并校验当前文件，SQLite 缓存不能单独决定结论。
 
-全文检索采用不保存源码正文的 FTS5 索引；旧版全文缓存首次打开时会清空并需要重新调用 `sec_artifact_index id=E-xxxx` 建立。`sec_artifact_index maintenance=status|prune|compact` 可查看缓存体积、清理原件/清单已变化的搜索条目，并按需执行 SQLite 压缩；正式 E/J/B/L 记录和类级台账不受清理影响。`maxArtifactBytes` 预算现在计入项目 SQLite、运行 SQLite、WAL/SHM、反编译输出和类级台账。
+全文检索采用不保存源码正文的 FTS5 索引；旧版全文缓存首次打开时会清空并需要重新调用 `sec_artifact_index id=E-xxxx` 建立。`sec_artifact_index maintenance=status|prune|compact` 可查看缓存体积、清理原件/清单已变化的归档索引和编译单元索引，并按需执行 SQLite 压缩；正式 E/J/H/B/L 记录、单元审阅与类级台账不受清理影响。`maxArtifactBytes` 预算现在计入项目 SQLite、运行 SQLite、WAL/SHM、反编译输出和类级台账。
 
 ### 目标验收边界
 
@@ -109,6 +115,8 @@ SQLite 另存项目文件状态（路径、哈希、大小、mtime/ctime、来�
 插件自带的外部 CLI 工具描述位于 `extensions/loop-sec/tool-profiles/*.json`。`sec_target` 读取这些文件并检查程序是否在当前 `PATH` 中，根据目标类型列出多个可用候选。JSON 负责推荐和执行记录的工具身份判断；主模型仍可调用未列入 JSON 的工具。
 
 新增与现有目标类型匹配的 CLI 时，复制一份描述文件、修改字段、提交推送，然后执行 `omp plugin upgrade pi-audit-loopsec` 并新开会话。工具在安装副本中的手工改动会被升级覆盖。描述文件需要 `schemaVersion`、与文件名一致的 `id`、`executables`、`artifactKinds` 或 `sourceLanguages`、`capabilities`、`mode`、`analysisRole`、`priority`、`outputFormats` 和 `skills`；可选 `usage` 和 `inputOptions`。可参考 [radare2.json](extensions/loop-sec/tool-profiles/radare2.json)。`sec_target` 会报告格式错误的配置。
+
+若新 CLI 能输出上述某个已有单元格式，可在 JSON 添加 `unitIndex={format,purpose,args}`，其中 `args` 恰有一个独立的 `{input}` 参数；`sec_compiled_map file=<原件>` 会按配置调用它。JSON 只能声明已实现的输出格式；未知格式和新的逐跳证明规则需要实现解析器/验证器，不能仅凭工具名称升级证据等级。
 
 OMP 的 MCP 工具由各自的 MCP 插件或连接提供。插件的 MCP 分析器绑定描述位于 `extensions/loop-sec/mcp-profiles/*.json`；`sec_target` 读取 OMP 当前激活的工具名，展示与目标产物匹配的 MCP 候选。例如官方 IDA MCP 的 `ida_open_database` 和 `ida_execute_python` 可形成绑定原件的 E-id。主模型按证据缺口自行选择工具；描述文件不是强制调度或工具白名单。新增同类 MCP 分析器可用 JSON 声明其打开、查询、关闭和实例参数；新的目标文件类型或独立证明规则仍需代码适配。
 
@@ -138,10 +146,15 @@ OMP 版提供五个按问题分工的角色：`source-flow`（源码入口与数
     source-scan-plan.json        当前分片进度快照（使用时）
     binary-verifications.jsonl   B-id 内部路径记录（使用时）
     jvm-verifications.jsonl      J-id 字节码调用点记录（使用时）
+    compiled-hops.jsonl          H-id 编译产物调用点核验（使用时）
+    compiled-unit-inspections.jsonl  U-id 打开记录（使用时）
+    compiled-unit-reviews.jsonl  U-id 审阅与未解记录（使用时）
+    compiled-index-events.jsonl  可重建单元索引的报告刷新标记（使用时）
     artifact-links.jsonl          L-id 跨文件/跨产物连接记录（使用时）
     runtime-identities.jsonl      R-id 本地进程/ELF 映射记录（使用时）
     execution-id-reservations.jsonl  E-id 原子预留日志
     jvm-verification-id-reservations.jsonl  J-id 原子预留日志（使用时）
+    compiled-hop-id-reservations.jsonl  H-id 原子预留日志（使用时）
     goal-proofs.jsonl            GP-id 动态见证（使用时）
     tool-events.jsonl            被动工具结果摘要
     SEC-REPORT.md                当前报告

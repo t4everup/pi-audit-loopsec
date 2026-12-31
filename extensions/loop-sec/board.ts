@@ -7,6 +7,8 @@ import { spawnSync } from "node:child_process";
 import { appendSecEventIn, loadSecIn, nowIso, readTurnClaim, resolveRunDir, secBaseDir } from "./store.js";
 import { readExecutions } from "./execution.js";
 import { readBinaryVerifications } from "./binaryPathVerifier.js";
+import { jvmVerificationBytesCurrent, readJvmVerifications } from "./jvmVerifier.js";
+import { compiledHopBytesCurrent, readCompiledHops } from "./compiledHopVerifier.js";
 import { artifactHashMatches } from "./targetManifest.js";
 import { sourceFileFingerprint, sourceLineFingerprint } from "./sourceInventory.js";
 import { loadSettings } from "./settings.js";
@@ -132,6 +134,14 @@ function evidenceExists(projectRoot: string, runDir: string, snapshot: TreeSnaps
     item.inputHashes.some((input) => artifactHashMatches(projectRoot, input.file, input.sha256)));
   if (/^B-\d+$/.test(id)) return readBinaryVerifications(projectRoot, runDir).some((item) => item.id === id &&
     artifactHashMatches(projectRoot, item.claim.file, item.claim.sha256));
+  if (/^J-\d+$/.test(id)) {
+    const matches = readJvmVerifications(projectRoot, runDir).filter((item) => item.id === id);
+    return matches.length === 1 && jvmVerificationBytesCurrent(projectRoot, matches[0]!);
+  }
+  if (/^H-\d+$/.test(id)) {
+    const matches = readCompiledHops(projectRoot, runDir).filter((item) => item.id === id);
+    return matches.length === 1 && compiledHopBytesCurrent(projectRoot, matches[0]!);
+  }
   return false;
 }
 
@@ -143,9 +153,10 @@ function evidenceProblem(projectRoot: string, runDir: string, snapshot: TreeSnap
     return `${id} has no input hash that still matches a current project file`;
   }
   if (/^B-\d+$/.test(id)) return `${id} is missing or its original binary hash changed`;
+  if (/^[JH]-\d+$/.test(id)) return `${id} is missing, ambiguous or its original/backend hash changed`;
   if (snapshot.observations.some((item) => item.id === id) || snapshot.findings.some((item) => item.id === id) ||
       snapshot.surfaces.some((item) => item.id === id)) return `${id} has no current located source or artifact`;
-  return `${id} is not a known O/F/S/E/B record in this run`;
+  return `${id} is not a known O/F/S/E/B/J/H record in this run`;
 }
 
 function evidenceFiles(projectRoot: string, runDir: string, snapshot: TreeSnapshot, id: string): string[] {
@@ -160,6 +171,14 @@ function evidenceFiles(projectRoot: string, runDir: string, snapshot: TreeSnapsh
   if (/^B-\d+$/.test(id)) {
     const binary = readBinaryVerifications(projectRoot, runDir).find((item) => item.id === id);
     return binary ? [binary.claim.file] : [];
+  }
+  if (/^J-\d+$/.test(id)) {
+    const proof = readJvmVerifications(projectRoot, runDir).find((item) => item.id === id);
+    return proof ? [proof.claim.file] : [];
+  }
+  if (/^H-\d+$/.test(id)) {
+    const proof = readCompiledHops(projectRoot, runDir).find((item) => item.id === id);
+    return proof ? [proof.claim.file] : [];
   }
   return [];
 }
@@ -543,7 +562,7 @@ export function reviewProposal(projectRoot: string, runDir: string, proposalId: 
       (task.expectedModel && task.modelAttribution !== "matched") || task.note?.startsWith("model mismatch") ||
       formalEvidenceIds.length < 1 ||
       formalEvidenceIds.some((id) => !evidenceExists(projectRoot, runDir, snapshot, id)))) {
-    return { ok: false, error: "accept requires a terminal non-stale task and matching formal O/F/S/E/B evidence in this run" };
+    return { ok: false, error: "accept requires a terminal non-stale task and matching formal O/F/S/E/B/J/H evidence in this run" };
   }
   if (decision === "accepted" && partialTask && task.role === "exp-builder" &&
       !formalEvidenceIds.some((id) => {
@@ -563,6 +582,14 @@ export function reviewProposal(projectRoot: string, runDir: string, proposalId: 
   if (decision === "accepted" && formalEvidenceIds.some((id) => /^B-\d+$/.test(id) &&
       readBinaryVerifications(projectRoot, runDir).find((item) => item.id === id)?.status !== proposal.verdict)) {
     return { ok: false, error: "a B-id used for acceptance must have the proposal's verdict" };
+  }
+  if (decision === "accepted" && formalEvidenceIds.some((id) => /^H-\d+$/.test(id) &&
+      readCompiledHops(projectRoot, runDir).find((item) => item.id === id)?.status !== proposal.verdict)) {
+    return { ok: false, error: "an H-id used for acceptance must have the proposal's verdict" };
+  }
+  if (decision === "accepted" && formalEvidenceIds.some((id) => /^J-\d+$/.test(id) &&
+      readJvmVerifications(projectRoot, runDir).find((item) => item.id === id)?.status !== proposal.verdict)) {
+    return { ok: false, error: "a J-id used for acceptance must have the proposal's verdict" };
   }
   if (decision === "reopened" && !snapshot.proposalReviews.some((item) => item.proposalId === proposalId)) {
     return { ok: false, error: "only a previously reviewed proposal can be reopened" };

@@ -66,7 +66,11 @@ import { redactSecrets } from "./redaction.js";
 export { redactSecrets } from "./redaction.js";
 import { executionArtifactManifestCurrent, readExecutions, readExecutionsCanonical, repeatedFailedExecution, uniqueExecution, type ExecutionRecord } from "./execution.js";
 import { archiveCoverageCurrent, mappedArchiveSourcesCurrent } from "./archiveCoverage.js";
-import { jvmVerificationCurrent, readJvmVerifications } from "./jvmVerifier.js";
+import { jvmVerificationBytesCurrent, jvmVerificationCurrent, readJvmVerifications } from "./jvmVerifier.js";
+import { compiledAnalysisForArtifact, nativeCoverageFor } from "./compiledIndex.js";
+import { compiledHopBytesCurrent, compiledHopCurrent, currentCompiledHops,
+  readCompiledHops } from "./compiledHopVerifier.js";
+import { compiledCoverageSummary } from "./compiledCoverage.js";
 import { loadMcpCatalog } from "./mcpCatalog.js";
 import { readMcpEvidenceOutput } from "./mcpEvidence.js";
 import { linkMatchesAnchors, linkVerificationCurrent, linksForSnapshot } from "./artifactLinks.js";
@@ -1762,7 +1766,7 @@ function needsDirectAnonymousEntry(goal: SecGoal, f: SecFinding): boolean {
 function goalProofAnchorKey(anchor: GoalProofAnchor): string {
   return anchor.kind === "runtime" ? `runtime:${anchor.executionId}`
     : anchor.kind === "source" ? `source:${anchor.file}:${anchor.sha256}:${anchor.line}`
-      : `binary:${anchor.file}:${anchor.sha256}:${anchor.address.toLowerCase()}`;
+      : `binary:${anchor.file}:${anchor.sha256}:${anchor.address.toLowerCase()}:${anchor.symbol ?? ""}`;
 }
 
 function goalProofAnchorCurrent(projectRoot: string, anchor: GoalProofAnchor, proof: WitnessedGoalProof): boolean {
@@ -1796,6 +1800,21 @@ export function goalProofEvidenceCovers(projectRoot: string, snapshot: TreeSnaps
     const binary = binaryEvidence(projectRoot, id);
     return Boolean(binary && anchor.kind === "binary" && binary.claim.file === anchor.file &&
       binary.claim.sha256 === anchor.sha256 && binaryProofContainsAddress(binary, anchor.address));
+  }
+  if (/^H-\d+$/.test(id)) {
+    const matches = readCompiledHops(projectRoot).filter((item) => item.id === id);
+    const hop = matches.length === 1 ? matches[0] : undefined;
+    const addresses = hop?.kind === "elf" || hop?.kind === "pe"
+      ? [hop.claim.from, hop.claim.at, hop.claim.to]
+      : hop?.kind === "pyc" && /^\d+$/.test(hop.claim.at)
+        ? [`0x${Number(hop.claim.at).toString(16)}`]
+        : hop?.kind === "dotnet" && /^IL_[0-9a-f]+$/i.test(hop.claim.at)
+          ? [`0x${hop.claim.at.slice(3)}`] : [];
+    return Boolean(hop && compiledHopCurrent(projectRoot, hop) && anchor.kind === "binary" &&
+      hop.claim.file === anchor.file && hop.claim.sha256 === anchor.sha256 &&
+      ((hop.kind === "elf" || hop.kind === "pe") || anchor.symbol === hop.claim.from) &&
+      addresses.some((address) => Number.parseInt(address.slice(2), 16) ===
+        Number.parseInt(anchor.address.slice(2), 16)));
   }
   if (/^E-\d+$/.test(id)) {
     const execution = executionEvidence(projectRoot, id)?.record;
@@ -1893,7 +1912,8 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
       item.sha256 === f.artifactLocation!.sha256) || !proof.hops.some((hop) =>
       [hop.from, hop.to].some((anchor) => anchor.kind === "binary" &&
         anchor.file === f.artifactLocation!.file && anchor.sha256 === f.artifactLocation!.sha256 &&
-        anchor.address.toLowerCase() === f.artifactLocation!.address.toLowerCase()))) {
+        anchor.address.toLowerCase() === f.artifactLocation!.address.toLowerCase() &&
+        (anchor.symbol === undefined || anchor.symbol === f.artifactLocation!.symbol)))) {
     gaps.push("动态见证没有覆盖发现所锚定的原始二进制地址");
   }
   if (goal.impact.startsWith("rce") && proof.challengeKind === "callback") {
@@ -1938,13 +1958,13 @@ function witnessedGoalGaps(goal: SecGoal, f: SecFinding, snapshot: TreeSnapshot,
     const currentIds = Array.isArray(hop.evidenceIds) && hop.evidenceIds.every((id) =>
       locatedEvidenceExists(snapshot, projectRoot, id));
     const fromIds = currentIds ? hop.evidenceIds.filter((id) =>
-      (hop.from.kind === "source" || /^(?:B|E)-\d+$/.test(id)) &&
+      (hop.from.kind === "source" || /^(?:B|E|H)-\d+$/.test(id)) &&
       goalProofEvidenceCovers(projectRoot, snapshot, id, hop.from)) : [];
     const toIds = currentIds ? hop.evidenceIds.filter((id) =>
-      (hop.to.kind === "source" || /^(?:B|E)-\d+$/.test(id)) &&
+      (hop.to.kind === "source" || /^(?:B|E|H)-\d+$/.test(id)) &&
       goalProofEvidenceCovers(projectRoot, snapshot, id, hop.to)) : [];
     if (!currentIds || fromIds.length === 0 || toIds.length === 0) {
-      gaps.push(`第 ${index + 1} 跳缺少绑定两端原件的当前 B/E 核验`);
+      gaps.push(`第 ${index + 1} 跳缺少绑定两端原件的当前 B/H/E 核验`);
     }
     const from = hop.from;
     const to = hop.to;
@@ -2226,6 +2246,16 @@ export function evidenceGrade(snapshot: TreeSnapshot, projectRoot: string, id: s
   if (/^B-\d+$/.test(id)) return binaryEvidence(projectRoot, id) ? "independent-link" : "passive";
   if (/^L-\d+$/.test(id)) return linksForSnapshot(projectRoot, snapshot)
     .some((link) => link.id === id && linkVerificationCurrent(projectRoot, link)) ? "independent-link" : "passive";
+  if (/^J-\d+$/.test(id)) {
+    const matches = readJvmVerifications(projectRoot).filter((item) => item.id === id);
+    return matches.length === 1 && jvmVerificationCurrent(projectRoot, matches[0]!)
+      ? "independent-link" : "passive";
+  }
+  if (/^H-\d+$/.test(id)) {
+    const matches = readCompiledHops(projectRoot).filter((item) => item.id === id);
+    return matches.length === 1 && compiledHopCurrent(projectRoot, matches[0]!)
+      ? "independent-link" : "passive";
+  }
   if (/^R-\d+$/.test(id)) return runtimeIdentitiesForSnapshot(projectRoot, snapshot)
     .some((item) => item.id === id && runtimeIdentityBytesCurrent(projectRoot, item)) ? "runtime-identity" : "passive";
   if (/^GP-[a-f0-9]{16}$/.test(id)) {
@@ -2272,6 +2302,16 @@ function observationProvenance(projectRoot: string, observation: SecObservation)
 }
 
 function artifactEvidenceStamps(snapshot: TreeSnapshot, projectRoot: string, id: string): { file: string; sha256: string }[] {
+  if (/^H-\d+$/.test(id)) {
+    const matches = readCompiledHops(projectRoot).filter((item) => item.id === id);
+    return matches.length === 1 && compiledHopBytesCurrent(projectRoot, matches[0]!)
+      ? [{ file: matches[0]!.claim.file, sha256: matches[0]!.claim.sha256 }] : [];
+  }
+  if (/^J-\d+$/.test(id)) {
+    const matches = readJvmVerifications(projectRoot).filter((item) => item.id === id);
+    return matches.length === 1 && jvmVerificationBytesCurrent(projectRoot, matches[0]!)
+      ? [{ file: matches[0]!.claim.file, sha256: matches[0]!.claim.sha256 }] : [];
+  }
   if (/^R-\d+$/.test(id)) {
     const item = runtimeIdentitiesForSnapshot(projectRoot, snapshot).find((receipt) => receipt.id === id);
     return item && runtimeIdentityBytesCurrent(projectRoot, item)
@@ -2310,6 +2350,10 @@ function recordedEvidence(snapshot: TreeSnapshot, id: string, projectRoot?: stri
   if (/^GP-[a-f0-9]{16}$/.test(id)) return Boolean(projectRoot &&
     goalProofsForSnapshot(projectRoot, snapshot).some((proof) => proof.id === id && witnessedGoalProofCurrent(projectRoot, proof)));
   if (/^B-\d+$/.test(id)) return Boolean(projectRoot && binaryResult(projectRoot, id));
+  if (/^H-\d+$/.test(id)) return Boolean(projectRoot && readCompiledHops(projectRoot)
+    .some((proof) => proof.id === id && compiledHopBytesCurrent(projectRoot, proof)));
+  if (/^J-\d+$/.test(id)) return Boolean(projectRoot && readJvmVerifications(projectRoot)
+    .some((proof) => proof.id === id && jvmVerificationBytesCurrent(projectRoot, proof)));
   if (/^L-\d+$/.test(id)) return Boolean(projectRoot && linksForSnapshot(projectRoot, snapshot)
     .some((link) => link.id === id && linkVerificationCurrent(projectRoot, link)));
   if (/^R-\d+$/.test(id)) return Boolean(projectRoot && runtimeIdentitiesForSnapshot(projectRoot, snapshot)
@@ -2334,11 +2378,12 @@ function checkedCoverage(snapshot: TreeSnapshot, items: GoalCoverageItem[], proj
           (/^GP-/.test(id) && item.axis !== "entry" && item.axis !== "sink") ||
           (/^B-/.test(id) && (item.axis !== "flow" && item.axis !== "sink" ||
             !projectRoot || !binaryEvidence(projectRoot, id))) ||
+          (/^[HJ]-/.test(id) && item.axis !== "flow" && item.axis !== "sink") ||
           (/^L-/.test(id) && item.axis !== "flow") ||
           (/^R-/.test(id) && item.axis !== "deployment" && item.axis !== "baseline") ||
           ((item.axis === "deployment" || item.axis === "baseline") && /^E-/.test(id)) ||
           !recordedEvidence(snapshot, id, projectRoot)))) {
-      errors.push(`${item.axis} needs matching located evidence (B-id only proves binary flow/sink, not entry, auth or deployment)`);
+      errors.push(`${item.axis} needs matching located evidence (B/H/J only support flow/sink, not entry, auth or deployment)`);
     }
   }
   return errors;
@@ -2366,6 +2411,14 @@ function checkedThreads(snapshot: TreeSnapshot, previous: GoalThread[], threads:
       if (projectRoot && hop.status !== "missing" && hop.evidenceIds?.some((id) => /^B-\d+$/.test(id) &&
           binaryResult(projectRoot, id)?.status !== hop.status)) {
         errors.push(`${thread.id} hop ${hop.from} → ${hop.to} cites a B-id with the wrong verdict`);
+      }
+      if (projectRoot && hop.status !== "missing" && hop.evidenceIds?.some((id) => /^H-\d+$/.test(id) &&
+          readCompiledHops(projectRoot).find((item) => item.id === id)?.status !== hop.status)) {
+        errors.push(`${thread.id} hop ${hop.from} → ${hop.to} cites an H-id with the wrong verdict`);
+      }
+      if (projectRoot && hop.status !== "missing" && hop.evidenceIds?.some((id) => /^J-\d+$/.test(id) &&
+          readJvmVerifications(projectRoot).find((item) => item.id === id)?.status !== hop.status)) {
+        errors.push(`${thread.id} hop ${hop.from} → ${hop.to} cites a J-id with the wrong verdict`);
       }
     }
     if (thread.status === "closed" && thread.hops?.some((hop) => hop.status === "missing")) {
@@ -2450,6 +2503,8 @@ export function recordResearch(
     }
     if ((status === "advanced" || status === "refuted") && evidenceIds.length > 0 &&
         !evidenceIds.some((id) => (binaryResult(projectRoot, id)?.round ??
+          readCompiledHops(projectRoot).find((item) => item.id === id)?.round ??
+          readJvmVerifications(projectRoot).find((item) => item.id === id)?.round ??
           executionEvidence(projectRoot, id)?.record.round ??
           snapshot.observations.find((item) => item.id === id)?.round ??
           snapshot.findings.find((item) => item.id === id)?.round ??
@@ -2459,11 +2514,21 @@ export function recordResearch(
     const invalidEvidence = evidenceIds.filter((id) =>
       !recordedEvidence(snapshot, id, projectRoot) || !locatedEvidenceExists(snapshot, projectRoot, id));
     if (invalidEvidence.length > 0) errors.push(
-      `handoff.evidenceIds needs locatable evidence; cannot locate ${invalidEvidence.join(", ")}: cite current source coordinates or an original artifact with a complete, fingerprinted E/B-id`,
+      `handoff.evidenceIds needs locatable evidence; cannot locate ${invalidEvidence.join(", ")}: cite current source coordinates or original-bound E/B/H/J evidence`,
     );
     if ((status === "advanced" || status === "refuted") && evidenceIds.some((id) => /^B-\d+$/.test(id) &&
         binaryResult(projectRoot, id)?.status !== (status === "advanced" ? "supported" : "refuted"))) {
       errors.push(`handoff ${status} cannot cite a B-id whose result is not ${status === "advanced" ? "supported" : "refuted"}`);
+    }
+    if ((status === "advanced" || status === "refuted") && evidenceIds.some((id) => /^H-\d+$/.test(id) &&
+        readCompiledHops(projectRoot).find((item) => item.id === id)?.status !==
+        (status === "advanced" ? "supported" : "refuted"))) {
+      errors.push(`handoff ${status} cannot cite an H-id whose result is not ${status === "advanced" ? "supported" : "refuted"}`);
+    }
+    if ((status === "advanced" || status === "refuted") && evidenceIds.some((id) => /^J-\d+$/.test(id) &&
+        readJvmVerifications(projectRoot).find((item) => item.id === id)?.status !==
+        (status === "advanced" ? "supported" : "refuted"))) {
+      errors.push(`handoff ${status} cannot cite a J-id whose result is not ${status === "advanced" ? "supported" : "refuted"}`);
     }
     const files = [...new Set(evidenceIds.flatMap((id) => handoffSourceFiles(snapshot, projectRoot, id)))];
     const evidenceFiles = files.map((file) => ({ file, fingerprint: sourceFileFingerprint(projectRoot, file) }));
@@ -3011,6 +3076,14 @@ function locatedEvidenceExists(snapshot: TreeSnapshot, projectRoot: string, id: 
   if (/^GP-[a-f0-9]{16}$/.test(id)) return Boolean(goalProofsForSnapshot(projectRoot, snapshot)
     .some((proof) => proof.id === id && witnessedGoalProofCurrent(projectRoot, proof)));
   if (/^B-\d+$/.test(id)) return Boolean(binaryResult(projectRoot, id));
+  if (/^H-\d+$/.test(id)) {
+    const matches = readCompiledHops(projectRoot).filter((item) => item.id === id);
+    return matches.length === 1 && compiledHopBytesCurrent(projectRoot, matches[0]!);
+  }
+  if (/^J-\d+$/.test(id)) {
+    const matches = readJvmVerifications(projectRoot).filter((item) => item.id === id);
+    return matches.length === 1 && jvmVerificationBytesCurrent(projectRoot, matches[0]!);
+  }
   if (/^L-\d+$/.test(id)) return Boolean(linksForSnapshot(projectRoot, snapshot)
     .some((link) => link.id === id && linkVerificationCurrent(projectRoot, link)));
   if (/^R-\d+$/.test(id)) return Boolean(runtimeIdentitiesForSnapshot(projectRoot, snapshot)
@@ -3053,7 +3126,7 @@ function evidenceSourceFiles(snapshot: TreeSnapshot, id: string): string[] {
 
 /** Only source-backed files belong in evidenceFiles; artifact-backed files use SHA-256 stamps. */
 function handoffSourceFiles(snapshot: TreeSnapshot, projectRoot: string, id: string): string[] {
-  if (/^[EB]-\d+$/.test(id)) return [];
+  if (/^[EBHJ]-\d+$/.test(id)) return [];
   const observation = snapshot.observations.find((item) => item.id === id);
   if (observation) return observationProvenance(projectRoot, observation).sources.map((item) => item.file);
   if (snapshot.findings.some((finding) => finding.id === id && finding.artifactLocation)) return [];
@@ -3263,6 +3336,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       if (manifest.truncated) blindSpots.push(`交付物清单未扫完：${manifest.reason ?? "达到扫描预算"}`);
       const executions = verifyBytes ? readExecutionsCanonical(projectRoot, runDir) : readExecutions(projectRoot, runDir);
       const binaryVerifications = readBinaryVerifications(projectRoot, runDir);
+      const compiledHops = currentCompiledHops(projectRoot, runDir);
       const broad = broadAuditObjective(loop.objective);
       const declaredGoals = loop.goals;
       // Once a narrow goal has a current target-side witness, its declared original artifacts
@@ -3281,7 +3355,26 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       let excludedArtifacts = 0;
       for (const artifact of manifest.artifacts) {
         const analyzedBy = executions.find((record) =>
+          record.inputHashes.some((input) => input.file === artifact.file &&
+            input.sha256 === artifact.sha256) &&
           executionAnalyzedArtifact(projectRoot, record, artifact, toolCatalog, artifact.kind, verifyBytes));
+        const mapped = artifact.sha256 && ["pyc", "dotnet", "elf", "pe"].includes(artifact.kind)
+          ? compiledAnalysisForArtifact(projectRoot, artifact.file, artifact.sha256, runDir) : undefined;
+        const unitCoverage = mapped ? compiledCoverageSummary(projectRoot, mapped.evidenceId, runDir) : undefined;
+        const nativeCoverage = mapped && ["elf", "pe"].includes(artifact.kind)
+          ? nativeCoverageFor(projectRoot, mapped.evidenceId, runDir) : undefined;
+        const matchingHops = compiledHops.filter((proof) => proof.claim.file === artifact.file &&
+          proof.claim.sha256 === artifact.sha256);
+        if ((mapped || matchingHops.length > 0 || analyzedBy &&
+            !["jar", "war", "apk", "class"].includes(artifact.kind)) &&
+            !outsideWitnessedScope(artifact.file) &&
+            (broad || artifact.priority <= 3)) {
+          blindSpots.push(`${artifact.file} 已索引 ${mapped?.units ?? 0} 个分析器发现的单元` +
+            `${unitCoverage ? `（已审阅 ${unitCoverage.assessed}、未解 ${unitCoverage.unresolved}、待审 ${unitCoverage.notReviewed}）` : ""}、` +
+            `独立核验 ${matchingHops.length} 个调用点${analyzedBy ? `，局部分析 ${analyzedBy.id}` : ""}；` +
+            `${nativeCoverage ? `可执行段仍有 ${nativeCoverage.unclassifiedBytes} 字节、${nativeCoverage.gapCount} 个未分类区间；` : ""}` +
+            "未枚举代码、间接调用及运行时路径仍未证明覆盖");
+        }
         if (analyzedBy?.archiveCoverage?.unmapped && ["jar", "war"].includes(artifact.kind)) {
           blindSpots.push(`${artifact.file} 的原件类级覆盖仍有 ${analyzedBy.archiveCoverage.unmapped}/${analyzedBy.archiveCoverage.classCount} 个类无法映射到反编译输出；查 archive-coverage/${analyzedBy.id}.jsonl`);
         }
@@ -3291,6 +3384,9 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         const examined = binaryVerifications.some((record) => record.status === "supported" &&
           record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
           artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
+          matchingHops.length > 0 ||
+          Boolean(unitCoverage && unitCoverage.discovered > 0 &&
+            unitCoverage.assessed === unitCoverage.discovered) ||
           Boolean(analyzedBy);
         if (examined) continue;
         const disposition = dispositions.find((item) => item.role === artifact.role);
@@ -3304,7 +3400,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         if (!artifact.toolAvailable) unavailableArtifacts.push(artifact);
         else pendingArtifacts.push(artifact);
       }
-      if (pendingArtifacts.length > 0) gaps.push(`${pendingArtifacts.length} 个编译产物尚无带输入指纹的工具分析记录：${pendingArtifacts.slice(0, 4).map((item) => `${item.file} [${item.kind}]`).join("、")}${pendingArtifacts.length > 4 ? " 等" : ""}`);
+      if (pendingArtifacts.length > 0) gaps.push(`${pendingArtifacts.length} 个编译产物尚无带输入指纹的工具分析记录或可核查的逐跳证据：${pendingArtifacts.slice(0, 4).map((item) => `${item.file} [${item.kind}]`).join("、")}${pendingArtifacts.length > 4 ? " 等" : ""}`);
       if (unavailableArtifacts.length > 0) blindSpots.push(`${unavailableArtifacts.length} 个编译产物缺少可用工具：${unavailableArtifacts.slice(0, 4).map((item) => `${item.file} → ${item.suggestedTool}`).join("、")}${unavailableArtifacts.length > 4 ? " 等" : ""}`);
       if (deferredArtifacts.length > 0) deferred.push(`${deferredArtifacts.length} 个依赖、其他服务或低优先级交付物按本次目标延后，未宣称已审计：${deferredArtifacts.slice(0, 4).map((item) => item.file).join("、")}${deferredArtifacts.length > 4 ? " 等" : ""}`);
       if (excludedArtifacts > 0) deferred.push(`${excludedArtifacts} 个编译产物依照已记录的成组排除依据不纳入本次目标`);
@@ -3330,9 +3426,15 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
           const supported = review.evidenceIds.some((id) => {
             const files = /^E-/.test(id)
               ? executions.find((record) => record.id === id)?.inputHashes.map((input) => input.file) ?? []
+              : /^H-/.test(id) ? readCompiledHops(projectRoot, runDir)
+                .filter((proof) => proof.id === id && compiledHopBytesCurrent(projectRoot, proof))
+                .map((proof) => proof.claim.file)
+                : /^J-/.test(id) ? readJvmVerifications(projectRoot, runDir)
+                  .filter((proof) => proof.id === id && jvmVerificationBytesCurrent(projectRoot, proof))
+                  .map((proof) => proof.claim.file)
               : evidenceSourceFiles(snapshot, id);
-            const located = /^E-/.test(id) ? executions.some((record) => record.id === id && record.exitCode === 0) :
-              sourceEvidenceExists(snapshot, projectRoot, id);
+            const located = /^E-/.test(id) ? executions.some((record) => record.id === id && record.exitCode === 0)
+              : /^[HJ]-/.test(id) ? files.length > 0 : sourceEvidenceExists(snapshot, projectRoot, id);
             return located && (item.kind === "category"
               ? scopeCategoryEvidenceMatches(snapshot, id, item.name)
               : files.some((file) => (file.includes("/") ? file.split("/")[0] : ".") === item.name));
@@ -3411,7 +3513,7 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
         gaps.push(`${axis} 引用的项目文件或行号未核实（编译产物 E-id 也需原文件哈希匹配）`);
       }
       if (item && (item.status === "assessed" || item.status === "excluded")) {
-        const files = [...new Set(item.evidenceIds.filter((id) => !/^[EB]-\d+$/.test(id))
+        const files = [...new Set(item.evidenceIds.filter((id) => !/^[EBHJ]-\d+$/.test(id))
           .flatMap((id) => evidenceSourceFiles(snapshot, id)))];
         const stamps = item.sourceFingerprints ?? [];
         const artifacts = item.evidenceIds.flatMap((id) => artifactEvidenceStamps(snapshot, projectRoot, id));
@@ -6973,7 +7075,7 @@ export function renderResearchBrief(
   }
 
   if (snapshot.roundRecords.length < 2) {
-    lines.push("先用 `sec_target` 识别源码、编译交付物、CLI 和当前 OMP MCP 分析器；按需调用原生工具或 `sec_exec` 留存 E-id。大 JAR/WAR 的完整反编译可用 `sec_artifact_index` 分批索引，再用 `sec_archive_coverage` 看未映射类和嵌套归档；具体 JVM 调用点可用 `sec_jvm_verify` 核对 J-id。IDA MCP 同会话查询可得到原件绑定 E-id，但任意 Python 输出不独立证明地址。跨文件/产物跳用 `sec_link_verify` 核对 L-id；x86-64 ELF 内部直连用 `sec_binary_verify` 核对 B-id；本地 Linux 活目标可用 `sec_runtime_identity_verify` 将监听 PID 与映射 ELF 绑定为 R-id。E/J/L/B/R 均不能单独证明完整漏洞效果。");
+    lines.push("先用 `sec_target` 识别源码、编译交付物、CLI 和当前 OMP MCP 分析器；按需调用原生工具或 `sec_exec` 留存 E-id。大 JAR/WAR 的完整反编译可用 `sec_artifact_index` 分批索引，再用 `sec_archive_coverage` 看未映射类和嵌套归档；具体 JVM 调用点可用 `sec_jvm_verify` 核对 J-id。PYC/.NET/ELF/PE 可用 `sec_compiled_map` 建立可续跑的代码对象、方法或函数索引，按 U-id 检查后用 `sec_compiled_review` 记录未解范围；单个调用点可用 `sec_compiled_hop_verify` 核对 H-id。IDA MCP 同会话查询可得到原件绑定 E-id，但任意 Python 输出不独立证明地址。跨文件/产物跳用 `sec_link_verify` 核对 L-id；x86-64 ELF 内部直连及 rdi 传递用 `sec_binary_verify` 核对 B-id；本地 Linux 活目标可用 `sec_runtime_identity_verify` 将监听 PID 与映射 ELF 绑定为 R-id。E/J/H/L/B/R 均不能单独证明完整漏洞效果。");
     lines.push("");
   }
   if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") {
@@ -7030,7 +7132,7 @@ export function renderResearchBrief(
   lines.push("");
 
   if (compact) {
-    lines.push("工具：读源码；sec_target 识别目标及 CLI/MCP 分析器；sec_skill 按需加载方法；sec_exec 和已配置 MCP 查询留存 E-id；sec_artifact_index / sec_archive_coverage 处理大型反编译与类级缺口；sec_jvm_verify 核对原始类字节码调用 J-id；sec_link_verify 核对 L-id；sec_binary_verify 核对 ELF 内部 B-id；本地活 ELF 可用 sec_runtime_identity_verify 核对 R-id；sec_observe、sec_finding、sec_research 留存事实、发现和下一步。记录按需用 sec_recall、sec_show 取回。");
+    lines.push("工具：读源码；sec_target 识别目标及 CLI/MCP 分析器；sec_skill 按需加载方法；sec_exec 和已配置 MCP 查询留存 E-id；sec_artifact_index / sec_archive_coverage 处理大型 JAR/WAR 反编译；sec_jvm_verify 核对 J-id；sec_compiled_map / sec_compiled_review 分批检查 PYC/.NET/ELF/PE 单元，sec_compiled_hop_verify 核对 H-id；sec_link_verify 核对 L-id；sec_binary_verify 核对 ELF 内部 B-id；本地活 ELF 可用 sec_runtime_identity_verify 核对 R-id；sec_observe、sec_finding、sec_research 留存事实、发现和下一步。记录按需用 sec_recall、sec_show 取回。");
     lines.push("研究状态以 sec_research 持久保存；Pi todo 可用但不是每轮必需，不必把同一计划反复写两处。");
     if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("独立缺口可先用 sec_delegate_suggest 取可选任务卡，再用 sec_delegate 按需委派；用 sec_tasks 查看提议并在主会话核对正式证据后采纳。委派本身不算漏洞进展。");
   } else {
@@ -7043,13 +7145,15 @@ export function renderResearchBrief(
     lines.push("| `sec_target` / `sec_exec` | 识别源码与交付物；在没有 finding 时也可运行工具并保留 E-id、输出与产物。 | ");
     lines.push("| `sec_artifact_index` / `sec_archive_coverage` | 分批索引完整反编译输出，查类级映射、未解类和嵌套归档；文本命中仅是线索。 | ");
     lines.push("| `sec_jvm_verify` | 从当前 JAR/WAR 原件提取单个类，独立核对 invoke 符号调用点；J-id 不证明虚方法实际分派或漏洞效果。 | ");
+    lines.push("| `sec_compiled_map` / `sec_compiled_review` | 为 PYC/.NET/ELF/PE 建立单元索引，按 U-id 检查并记录已审与未解；索引不证明整件已覆盖。 | ");
+    lines.push("| `sec_compiled_hop_verify` | 从当前原件核对一个 PYC/.NET 符号调用或 ELF/PE 直接调用 H-id；不证明实际分派、传参或效果。 | ");
     lines.push("| `sec_binary_verify` | 对 x86-64 ELF 直接调用和 rdi 参数逐跳机器核验；间接跳/守卫未知不算证明。 | ");
     lines.push("| `sec_link_verify` | 对当前原件的特定源码配置/字节码/ELF 跨文件连接独立核对；L-id 只证明静态连接。 | ");
     lines.push("| `sec_runtime_identity_verify` | Linux 本地进程、IPv4 监听 socket 与实际映射 ELF 的同一进程身份；R-id 不替代认证或效果证明。 | ");
     lines.push("| `sec_skill` | 按当前语言和问题推荐已安装的 skill，只读取当下需要的一份并记录版本。 | ");
     lines.push("| `sec_source_scan` | 根目录扫描超预算时分目录继续，保留文件指纹；旧分片源码改变后需重扫。 | ");
     lines.push("| Pi 的 subagent（若当前会话提供） | 可分查独立模块；子任务结论先作线索，主运行复核目标版本、源码位置或原始二进制地址及逐跳证据后再记录 finding。 | ");
-    if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("| `sec_delegate_suggest` / `sec_delegate` / `sec_tasks` | 先看可选的具体问题，再有归属地委派、审阅提议；主会话核对后关联正式 O/F/S/E/B，任务完成不等于目标达成。 | ");
+    if (opts.projectRoot && loadSettings(opts.projectRoot).settings.subagentMode === "on") lines.push("| `sec_delegate_suggest` / `sec_delegate` / `sec_tasks` | 先看可选的具体问题，再有归属地委派、审阅提议；主会话核对后关联正式 O/F/S/E/B/J/H，任务完成不等于目标达成。 | ");
     lines.push(
       `| \`sec_observe\` 记一条事实 | ${snapshot.observations.length} 条。位置 + 一句结论；重复不算新进展。 |`,
     );
@@ -7688,6 +7792,7 @@ export function renderSecReport(
   const findings = snapshot.findings;
   const runtimeProofs = projectRoot ? goalProofsForSnapshot(projectRoot, snapshot) : [];
   const jvmProofs = projectRoot ? readJvmVerifications(projectRoot, opts.runDir) : [];
+  const compiledProofs = projectRoot ? readCompiledHops(projectRoot, opts.runDir) : [];
   const runtimeEffectFindingIds = new Set(projectRoot ? (snapshot.loop?.goals ?? []).flatMap((goal) =>
     findings.filter((finding) => evaluateGoalEvidence(goal, finding, goal.requireReproduced === true,
       snapshot, projectRoot).effectWitnessed).map((finding) => finding.id)) : []);
@@ -8322,6 +8427,23 @@ export function renderSecReport(
     if (jvmProofs.length > 10) lines.push(lang === "zh"
       ? `- 另有 ${jvmProofs.length - 10} 条旧记录；用 sec_show J-id 回读。`
       : `- ${jvmProofs.length - 10} older records; use sec_show J-id to inspect them.`);
+    lines.push("");
+  }
+
+  if (compiledProofs.length > 0) {
+    const currentIds = new Set(projectRoot
+      ? currentCompiledHops(projectRoot, opts.runDir).map((item) => item.id) : []);
+    lines.push("", lang === "zh" ? "### 编译产物调用点核验" : "### Compiled call-site checks", "");
+    lines.push(lang === "zh"
+      ? "H-id 只核对一个 PYC/.NET 符号调用点或 ELF/PE 直接调用；不能代替传参、入口、认证和效果验证。"
+      : "An H-id checks one PYC/.NET symbolic or ELF/PE direct call site; argument flow, entry, auth and effect require other evidence.");
+    lines.push("");
+    for (const proof of compiledProofs.slice(-10)) lines.push(`- ${proof.id} ${proof.status}` +
+      `${proof.status === "supported" && !currentIds.has(proof.id) ? " (stale)" : ""}: ` +
+      `${proof.claim.file} ${proof.claim.from}@${proof.claim.at} → ${proof.claim.to}`);
+    if (compiledProofs.length > 10) lines.push(lang === "zh"
+      ? `- 另有 ${compiledProofs.length - 10} 条旧记录；用 sec_show H-id 回读。`
+      : `- ${compiledProofs.length - 10} older records; use sec_show H-id.`);
     lines.push("");
   }
 

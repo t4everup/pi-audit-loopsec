@@ -16,6 +16,7 @@ import { readBinaryVerifications } from "./binaryPathVerifier.js";
 import { linkVerificationCurrent, readLinkVerifications } from "./artifactLinks.js";
 import { archiveCoverageCurrent } from "./archiveCoverage.js";
 import { jvmVerificationCurrent, readJvmVerifications } from "./jvmVerifier.js";
+import { currentCompiledHops } from "./compiledHopVerifier.js";
 
 export interface ArtifactIndexHit {
   evidenceId: string;
@@ -491,6 +492,12 @@ export function syncVerifiedArtifactEdges(projectRoot: string): number {
         from, proof.claim.file, proof.claim.sha256, to, proof.at);
       count++;
     }
+    for (const proof of currentCompiledHops(projectRoot)) {
+      put.run(runKey, proof.id, 1, proof.scope, proof.claim.file, proof.claim.sha256,
+        `${proof.claim.from}@${proof.claim.at}`, proof.claim.file, proof.claim.sha256,
+        proof.claim.to, proof.at);
+      count++;
+    }
     db.exec("COMMIT");
     return count;
   } catch {
@@ -561,17 +568,20 @@ export function queryArtifactGraph(projectRoot: string, query: string,
 export interface ArtifactIndexStatus {
   bytes: number; analyses: number; generatedFiles: number; textChunks: number;
   symbols: number; candidateEdges: number; verifiedEdges: number; incompleteJobs: number;
+  compiledAnalyses: number; compiledUnits: number; compiledCandidates: number; compiledJobs: number;
 }
 
 export function artifactIndexStatus(projectRoot: string): ArtifactIndexStatus {
   const file = artifactIndexPath(projectRoot);
   const empty: ArtifactIndexStatus = { bytes: 0, analyses: 0, generatedFiles: 0, textChunks: 0,
-    symbols: 0, candidateEdges: 0, verifiedEdges: 0, incompleteJobs: 0 };
+    symbols: 0, candidateEdges: 0, verifiedEdges: 0, incompleteJobs: 0,
+    compiledAnalyses: 0, compiledUnits: 0, compiledCandidates: 0, compiledJobs: 0 };
   if (!fs.existsSync(file)) return empty;
   let db: DatabaseSync;
   try { db = openIndex(projectRoot); } catch { return empty; }
   try {
     const count = (table: string): number => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const hasCompiled = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compiled_analyses'").get());
     const bytes = [file, `${file}-wal`, `${file}-shm`].reduce((sum, name) => {
       try { return sum + fs.statSync(name).size; } catch { return sum; }
     }, 0);
@@ -579,21 +589,28 @@ export function artifactIndexStatus(projectRoot: string): ArtifactIndexStatus {
       textChunks: count("source_chunks"), symbols: count("symbols"),
       candidateEdges: count("candidate_edges"), verifiedEdges: count("verified_edges"),
       incompleteJobs: (db.prepare("SELECT count(*) AS n FROM index_jobs WHERE status!='complete'")
-        .get() as { n: number }).n };
+        .get() as { n: number }).n,
+      compiledAnalyses: hasCompiled ? count("compiled_analyses") : 0,
+      compiledUnits: hasCompiled ? count("compiled_units") : 0,
+      compiledCandidates: hasCompiled ? count("compiled_candidate_edges") : 0,
+      compiledJobs: hasCompiled ? (db.prepare("SELECT count(*) AS n FROM compiled_index_jobs WHERE status!='complete'")
+        .get() as { n: number }).n : 0 };
   } catch { return empty; }
   finally { db.close(); }
 }
 
 /** Explicit cache cleanup. Formal E-id, J-id, B-id, L-id and class ledgers are never deleted. */
 export function maintainArtifactIndex(projectRoot: string, compact = false):
-  { ok: true; removedAnalyses: number; removedEdges: number; before: number; after: number } |
+  { ok: true; removedAnalyses: number; removedCompiled: number; removedEdges: number; before: number; after: number } |
   { ok: false; error: string } {
   const before = artifactIndexStatus(projectRoot).bytes;
-  if (!before) return { ok: true, removedAnalyses: 0, removedEdges: 0, before: 0, after: 0 };
+  if (!before) return { ok: true, removedAnalyses: 0, removedCompiled: 0,
+    removedEdges: 0, before: 0, after: 0 };
   let db: DatabaseSync;
   try { db = openIndex(projectRoot); }
   catch (error) { return { ok: false, error: `index cache unavailable: ${String(error)}` }; }
   let removedAnalyses = 0;
+  let removedCompiled = 0;
   let removedEdges = 0;
   try {
     const base = fs.realpathSync(secBaseDir(projectRoot));
@@ -610,6 +627,24 @@ export function maintainArtifactIndex(projectRoot: string, compact = false):
         current &&= relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
       } catch { current = false; }
       if (!current) { dropAnalysis(db, row.key); removedAnalyses++; }
+    }
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compiled_analyses'").get()) {
+      const compiled = db.prepare(`SELECT key,original_file,original_sha,output_file,output_sha,
+        backend_path,backend_sha FROM compiled_analyses`).all() as Array<{
+        key: string; original_file: string; original_sha: string; output_file: string;
+        output_sha: string; backend_path: string; backend_sha: string }>;
+      for (const row of compiled) if (!artifactHashMatches(projectRoot, row.original_file, row.original_sha) ||
+          sha256File(row.output_file) !== row.output_sha ||
+          sha256File(row.backend_path) !== row.backend_sha) {
+        for (const table of ["compiled_candidate_edges", "compiled_units", "compiled_index_jobs",
+          "compiled_native_coverage"] as const) {
+          if (table === "compiled_native_coverage" && !db.prepare("SELECT 1 FROM sqlite_master WHERE name=?")
+              .get(table)) continue;
+          db.prepare(`DELETE FROM ${table} WHERE analysis_key=?`).run(row.key);
+        }
+        db.prepare("DELETE FROM compiled_analyses WHERE key=?").run(row.key);
+        removedCompiled++;
+      }
     }
     const edges = db.prepare("SELECT run_key,evidence_id,hop,from_file,from_sha,to_file,to_sha FROM verified_edges")
       .all() as Array<{ run_key: string; evidence_id: string; hop: number;
@@ -631,6 +666,6 @@ export function maintainArtifactIndex(projectRoot: string, compact = false):
     return { ok: false, error: `index maintenance failed: ${String(error)}` };
   }
   db.close();
-  return { ok: true, removedAnalyses, removedEdges, before,
+  return { ok: true, removedAnalyses, removedCompiled, removedEdges, before,
     after: artifactIndexStatus(projectRoot).bytes };
 }

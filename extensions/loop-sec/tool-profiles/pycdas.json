@@ -9,6 +9,7 @@
   "mode": "static",
   "analysisRole": "primary",
   "priority": 20,
-  "outputFormats": ["text"],
+  "outputFormats": ["text", "files"],
+  "unitIndex": { "format": "pycdas-v1", "purpose": "decompile", "args": ["-o", "bytecode.pycdas", "{input}"] },
   "skills": ["pyc-re-skill"]
 }

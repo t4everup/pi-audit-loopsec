@@ -59,6 +59,22 @@ const SKIP = new Set([".git", ".pi-loopsec", ".pi-hypothesis", "node_modules", "
 const DERIVED_OUTPUT_DIRS = new Set(["jadx-re", "jadx-out", "cfr-re", "cfr-out", "decompile-output"]);
 const DEPENDENCY_FILES = /^(?:composer\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pom\.xml|build\.gradle(?:\.kts)?|requirements(?:-[^/]*)?\.txt|poetry\.lock|Cargo\.lock|go\.mod|Gemfile\.lock|packages\.config)$/i;
 
+/** Managed PE is identified from the CLI data directory, not a stray BSJB byte sequence. */
+function managedPe(head: Buffer): boolean {
+  if (head.length < 0x40 || head.toString("ascii", 0, 2) !== "MZ") return false;
+  const pe = head.readUInt32LE(0x3c);
+  if (pe + 26 > head.length || head.toString("ascii", pe, pe + 4) !== "PE\0\0") return false;
+  const optional = pe + 24;
+  const optionalSize = head.readUInt16LE(pe + 20);
+  const magic = head.readUInt16LE(optional);
+  const directories = magic === 0x10b ? optional + 96 : magic === 0x20b ? optional + 112 : 0;
+  const countOffset = magic === 0x10b ? optional + 92 : magic === 0x20b ? optional + 108 : 0;
+  if (!directories || optionalSize < directories - optional + 15 * 8 ||
+      head.readUInt32LE(countOffset) < 15 || directories + 15 * 8 > head.length) return false;
+  return head.readUInt32LE(directories + 14 * 8) !== 0 &&
+    head.readUInt32LE(directories + 14 * 8 + 4) >= 0x48;
+}
+
 function classify(file: string, head: Buffer): ArtifactKind | undefined {
   const ext = path.extname(file).toLowerCase();
   if (ext === ".jar") return "jar";
@@ -69,7 +85,7 @@ function classify(file: string, head: Buffer): ArtifactKind | undefined {
   if (ext === ".i64") return "ida";
   if (head.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) return "elf";
   if (head.subarray(0, 2).toString() === "MZ" || ext === ".dll" || ext === ".exe") {
-    return head.includes(Buffer.from("BSJB")) ? "dotnet" : "pe";
+    return managedPe(head) ? "dotnet" : "pe";
   }
   return undefined;
 }

@@ -27,6 +27,10 @@ import { noteSecToolCall } from "./activity.js";
 import { executionArtifactManifestCurrent, readExecutions, runExecution, uniqueExecution } from "./execution.js";
 import { archiveCoverageCurrent, listArchiveCoverage, mappedArchiveSourcesCurrent } from "./archiveCoverage.js";
 import { jvmVerificationCurrent, readJvmVerifications, recordJvmVerification } from "./jvmVerifier.js";
+import { captureCompiledAnalysis, compiledAnalysisFor, indexCompiledExecution,
+  inspectCompiledUnit, nativeCoverageFor, queryCompiledEdges, queryCompiledUnits } from "./compiledIndex.js";
+import { compiledHopCurrent, readCompiledHops, recordCompiledHop } from "./compiledHopVerifier.js";
+import { compiledCoverageSummary, recordCompiledReview } from "./compiledCoverage.js";
 import { discoverTarget, readTargetManifest, saveTargetManifest } from "./targetManifest.js";
 import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from "./skillRouter.js";
 import { planSourceScans, recordSourceScan } from "./sourceScan.js";
@@ -74,9 +78,13 @@ function researchRepairHint(root: string, snapshot: ReturnType<typeof loadSec>["
       .map((item) => `${item.id} ${item.inputHashes.map((file) => file.file).join(", ")}`),
     ...readBinaryVerifications(root).filter((item) => item.round === round && item.status !== "unknown")
       .map((item) => `${item.id} ${item.status} ${item.claim.file} ${item.claim.calls.map((hop) => hop.at).join("→")}`),
+    ...readCompiledHops(root).filter((item) => item.round === round && item.status !== "unknown")
+      .map((item) => `${item.id} ${item.status} ${item.claim.file}@${item.claim.at}`),
+    ...readJvmVerifications(root).filter((item) => item.round === round && item.status !== "unknown")
+      .map((item) => `${item.id} ${item.status} ${item.claim.file}@${item.observed?.at ?? "?"}`),
   ].slice(0, 12);
   return `Current-round evidence candidates (verify freshness): ${current.length ? current.join("; ") : "none recorded"}. ` +
-    "For advanced/refuted handoff cite at least one current-round O/F/examined S, fingerprinted binary E or matching-status B; " +
+    "For advanced/refuted handoff cite at least one current-round O/F/examined S, fingerprinted E or matching-status B/H/J; " +
     "for unresolved/blocked name the missing fact. Keep research.next and handoff.nextTask to one action.";
 }
 
@@ -151,7 +159,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
     promptGuidelines: [
       "Choose a role from the current evidence gap. Give one answerable question, not a whole-project audit or a fixed five-role pipeline.",
       "For reverse/exp-builder, name one binary routine, call edge, guard, or local effect. The child can post an unresolved checkpoint before deeper work; a final proposal does not need a long prose report.",
-      "Task completion and proposal acceptance are separate; confirm original files and formal O/F/S/E/B evidence in the main run.",
+      "Task completion and proposal acceptance are separate; confirm original files and formal O/F/S/E/B/J/H evidence in the main run.",
       "threadId is optional and must already exist in sec_research. Do not cite passive bash E-ids without current target inputHashes; rerun sec_exec with inputFiles or omit evidenceIds for a new independent question.",
     ],
     parameters: Type.Object({
@@ -287,7 +295,8 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
     },
   }));
   const proofAnchor = Type.Union([
-    Type.Object({ kind: Type.Literal("binary"), file: Type.String(), sha256: Type.String(), address: Type.String() }),
+    Type.Object({ kind: Type.Literal("binary"), file: Type.String(), sha256: Type.String(),
+      address: Type.String(), symbol: Type.Optional(Type.String({ description: "Required for PYC/.NET H-id anchors to disambiguate code objects or methods." })) }),
     Type.Object({ kind: Type.Literal("source"), file: Type.String(), sha256: Type.String(), line: Type.Number() }),
     Type.Object({ kind: Type.Literal("runtime"), executionId: Type.String() }),
   ]);
@@ -370,11 +379,11 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
     name: "sec_dynamic_verify",
     label: "Witness a target effect independently of the trigger program's own output",
     description: "Run an audit client with a fresh nonce and a local proxy to the chosen target. The plugin observes target response bytes or a target-IP callback, checking a fresh effect marker and original artifact hashes. Store a GP-id with typed path hops. PoC stdout alone is not proof. Investigation may use any other available tools.",
-    promptSnippet: "sec_dynamic_verify — witness a remote effect with target traffic, original hashes and B/E/O path evidence",
+    promptSnippet: "sec_dynamic_verify — witness a remote effect with target traffic, original hashes and B/H/E/O path evidence",
     promptGuidelines: [
       "Prepare the client with any available tools. During this verifier run it must connect to GOALSEC_PROXY_HOST:GOALSEC_PROXY_PORT, not directly to the real target; the proxy forwards to targetHost:targetPort and records traffic.",
       "The verifier sets GOALSEC_NONCE, GOALSEC_CALLBACK_HOST and GOALSEC_CALLBACK_PORT. Shell adapters supply GOALSEC_PROOF_COMMAND; custom-command supplies GOALSEC_CHALLENGE_JSON with fresh operands and deployed paths. Have the target compute the result and hashes and return them either through its response on the proxied connection or a callback. A local print cannot satisfy the witness.",
-      "First attach artifactLocation to the F-id from sec_target. Give current original artifact hashes and their absolute deployedPath on the target for shell challenges. The target command returns those hashes with the random calculation. Add typed hops covering the finding address with located B/E/O evidence; authEvidenceIds must include an O-id tied to original-artifact E/B analysis of the authentication boundary.",
+      "First attach artifactLocation to the F-id from sec_target. Give current original artifact hashes and their absolute deployedPath on the target for shell challenges. The target command returns those hashes with the random calculation. Add typed hops covering the finding address with located B/H/E/O evidence; H checks one call site and does not replace ELF B-id argument flow. authEvidenceIds must include an O-id tied to original-artifact E/B analysis of the authentication boundary.",
       "Use one exact 0x address per binary anchor; a range belongs in relation. Cross-artifact hops need a current L-id from sec_link_verify; ELF library links in a live local target also need an R-id from sec_runtime_identity_verify. Source-to-source hops need sourceEdge with the exact carrier and kind. Arbitrary MCP Python output is an analysis lead, not an independent path endpoint proof.",
     ],
     parameters: Type.Object({
@@ -657,6 +666,8 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         `${record.archiveCoverage ? `archive classes mapped: ${record.archiveCoverage.mapped}/${record.archiveCoverage.classCount}; unmapped ${record.archiveCoverage.unmapped}; nested archives ${record.archiveCoverage.nestedArchives}; ledger ${record.archiveCoverage.ledgerPath}\n` : ""}` +
         `${record.archiveCoverageError ? `archive coverage unavailable: ${record.archiveCoverageError}\n` : ""}` +
         `${record.artifactManifestSha256 && record.artifactSourceCount ? `index searchable classes and text with sec_artifact_index id=${record.id}\n` : ""}` +
+        `${record.artifactManifestSha256 && record.artifacts.some((item) => /\.(?:pycdas|il|afl)$/i.test(item.file))
+          ? `index PYC/.NET/ELF/PE units with sec_compiled_map id=${record.id}\n` : ""}` +
         `${record.artifactsTruncated ? "generated-file inventory incomplete; it cannot close archive analysis scope\n" : ""}` +
         `${record.error ? `error: ${record.error}\n` : ""}output:\n${record.output}`, { executionId: record.id });
     },
@@ -687,10 +698,13 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
           return text(`SQLite cache: ${status.bytes} bytes; ${status.analyses} analyses, ` +
             `${status.generatedFiles} generated files, ${status.textChunks} text chunks, ` +
             `${status.symbols} symbols, ${status.candidateEdges} candidate edges, ` +
-            `${status.verifiedEdges} verified edges, ${status.incompleteJobs} resumable jobs.`);
+            `${status.verifiedEdges} verified edges, ${status.incompleteJobs} resumable jobs; ` +
+            `${status.compiledAnalyses} compiled maps, ${status.compiledUnits} units, ` +
+            `${status.compiledCandidates} unit candidates, ${status.compiledJobs} unfinished unit jobs.`);
         }
         const result = maintainArtifactIndex(root, params.maintenance === "compact");
-        return result.ok ? text(`Cache maintenance: removed ${result.removedAnalyses} stale analyses and ` +
+        return result.ok ? text(`Cache maintenance: removed ${result.removedAnalyses} stale archive analyses, ` +
+          `${result.removedCompiled} stale compiled maps and ` +
           `${result.removedEdges} stale verified edges; ${result.before} → ${result.after} bytes. Formal logs untouched.`)
           : toolError(result.error);
       }
@@ -726,6 +740,130 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         `  original ${hit.originalFile} sha256=${hit.originalSha256}\n` +
         `  ${hit.excerpt.replaceAll("\n", " ").slice(0, 300)}`).join("\n") : "No current indexed hits. Index a full archive decompilation E-id first, or search with native tools.",
       { hits: hits.length });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_compiled_map",
+    label: "Map bounded compiled analysis units",
+    description: "For a current PYC/.NET/ELF/PE original, run a matching analyzer and index code objects, IL methods or native functions in resumable batches. Search and inspect units by U-id. Unit discovery and candidate calls are leads, not full-artifact review or verified data flow.",
+    promptSnippet: "sec_compiled_map — index or inspect PYC/.NET/ELF/PE units without treating one output as whole coverage",
+    parameters: Type.Object({
+      file: Type.Optional(Type.String({ description: "Current original from sec_target; starts a format-specific analyzer." })),
+      id: Type.Optional(Type.String({ description: "Original-bound E-id to resume, or to inspect one U-id." })),
+      unitId: Type.Optional(Type.String({ description: "With id, inspect one exact U-id; native functions create a bounded E-id disassembly." })),
+      query: Type.Optional(Type.String({ description: "Search current unit names, addresses or U-ids." })),
+      mode: Type.Optional(Type.Union([Type.Literal("unit"), Type.Literal("candidate")])),
+      limit: Type.Optional(Type.Number({ description: "Maximum hits, 1–100." })),
+      batchUnits: Type.Optional(Type.Number({ description: "Optional positive unit count to process before pausing." })),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (params.batchUnits !== undefined && (!Number.isSafeInteger(params.batchUnits) ||
+          params.batchUnits < 1 || params.batchUnits > 100_000)) return toolError("batchUnits must be 1–100000");
+      const selected = [params.file, params.id, params.query].filter((item) => item !== undefined);
+      if (selected.length !== 1 || params.unitId && !params.id) {
+        return toolError("Provide exactly one of file, id or query; unitId requires id");
+      }
+      if (params.query !== undefined) {
+        if (!params.query.trim()) return toolError("query must name a symbol, coordinate or U-id");
+        if (params.mode === "candidate") {
+          const hits = queryCompiledEdges(root, params.query, params.limit ?? 20);
+          return text(hits.length ? hits.map((hit) =>
+            `candidate ${hit.evidenceId} ${hit.unitId} ${hit.from}@${hit.at} ${hit.opcode} → ${hit.target}`)
+            .join("\n") : "No current candidate calls; inspect exact units or use native tools.",
+          { hits: hits.length });
+        }
+        const hits = queryCompiledUnits(root, params.query, params.limit ?? 20);
+        return text(hits.length ? hits.map((hit) =>
+          `${hit.unitId} ${hit.kind} ${hit.label} @${hit.coordinate} (${hit.original}, E=${hit.evidenceId}, ` +
+          `line ${hit.startLine}-${hit.endLine}, candidate calls ${hit.candidateEdges})`)
+          .join("\n") : "No current units; call sec_compiled_map file=<original> first.",
+        { hits: hits.length });
+      }
+      if (params.id && params.unitId) {
+        const inspected = await inspectCompiledUnit(root, params.id, params.unitId, signal);
+        return inspected.ok ? text(`${params.unitId} from ${params.id}` +
+          `${inspected.executionId ? `; bounded disassembly ${inspected.executionId}` : ""}\n${inspected.text}` +
+          "\nAfter checking the exact unit, record assessed or unresolved with sec_compiled_review.",
+        { unitId: params.unitId, executionId: inspected.executionId }) : toolError(inspected.error);
+      }
+      let id = params.id;
+      if (params.file) {
+        const captured = await captureCompiledAnalysis(root, params.file, signal);
+        if (!captured.ok) return toolError(captured.error);
+        id = captured.id;
+      }
+      const indexed = await indexCompiledExecution(root, id!,
+        { signal, ...(params.batchUnits ? { batchUnits: params.batchUnits } : {}) });
+      if (!indexed.ok) return toolError(indexed.error);
+      const value = indexed.value;
+      const current = compiledAnalysisFor(root, value.evidenceId);
+      const native = value.complete ? nativeCoverageFor(root, value.evidenceId) : undefined;
+      return text(`${value.evidenceId} ${value.kind} ${value.original}: ${value.indexedUnits} analyzer-discovered units ` +
+        `${value.complete ? "indexed" : "checkpointed; resume with sec_compiled_map id=" + value.evidenceId}. ` +
+        `These units are not a complete review of the artifact. ` +
+        `${native ? `Executable bytes ${native.executableBytes}; mapped function ranges ${native.mappedBytes}; ` +
+          `unclassified ${native.unclassifiedBytes} in ${native.gapCount} intervals. ` : ""}` +
+        `${current ? `Search with sec_compiled_map query=<name>; state ${current.status}.` : ""}`,
+      { evidenceId: value.evidenceId, indexedUnits: value.indexedUnits, complete: value.complete });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_compiled_review",
+    label: "Record and inspect compiled unit review coverage",
+    description: "Review one previously inspected U-id as assessed or unresolved with a concrete reason, or show current counts for an E-id. A review covers only the named analyzer-discovered unit; unseen code and runtime behavior stay unknown.",
+    promptSnippet: "sec_compiled_review — account for one inspected PYC/.NET/ELF/PE unit and remaining gaps",
+    parameters: Type.Object({
+      id: Type.String({ description: "Completed sec_compiled_map analysis E-id." }),
+      unitId: Type.Optional(Type.String({ description: "Exact U-id previously opened with sec_compiled_map." })),
+      status: Type.Optional(Type.Union([Type.Literal("assessed"), Type.Literal("unresolved")])),
+      reason: Type.Optional(Type.String({ description: "What was checked or remains unknown; at least 20 characters." })),
+      evidenceIds: Type.Optional(Type.Array(Type.String())),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const root = projectRootOf(ctx);
+      if (!params.unitId) {
+        const summary = compiledCoverageSummary(root, params.id);
+        const native = nativeCoverageFor(root, params.id);
+        return summary ? text(`${params.id} ${summary.original}: ${summary.discovered} analyzer-discovered units; ` +
+          `${summary.assessed} assessed, ${summary.unresolved} unresolved, ${summary.notReviewed} not reviewed. ` +
+          "This denominator is tool-discovered code, not proof that all original code was found." +
+          (native ? `\nExecutable bytes ${native.executableBytes}; unclassified ${native.unclassifiedBytes} ` +
+            `across ${native.gapCount} intervals. Sample gaps:\n` +
+            native.gaps.slice(0, 12).map((item) =>
+              `${item.section} ${item.start}-${item.end} (${item.bytes} bytes)`).join("\n") : ""),
+        { ...summary }) : toolError(`${params.id} has no current completed compiled unit index`);
+      }
+      if (!params.status || !params.reason) return toolError("unitId requires status and reason");
+      const result = recordCompiledReview(root, { analysisId: params.id, unitId: params.unitId,
+        status: params.status, reason: params.reason, evidenceIds: params.evidenceIds });
+      return result.ok ? text(`${params.unitId} ${params.status}: ${result.value.reason}; ` +
+        "only this inspected unit is accounted for", { unitId: params.unitId,
+        status: params.status }) : toolError(result.error);
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_compiled_hop_verify",
+    label: "Recheck one PYC/.NET/native call site in current original bytes",
+    description: "Re-run the format backend on the current original and verify one exact symbolic PYC/.NET or direct ELF/PE call site. H-id proves only that site; dynamic binding, argument flow, authentication and exploit effect are separate.",
+    promptSnippet: "sec_compiled_hop_verify — one original-byte PYC/.NET/ELF/PE call site, never a whole path",
+    parameters: Type.Object({
+      file: Type.String(), sha256: Type.String(),
+      from: Type.String({ description: "PYC code object, .NET Type::Method, or native function start." }),
+      to: Type.String({ description: "PYC loaded name, .NET Type::Method, or native target address." }),
+      at: Type.String({ description: "PYC decimal offset, .NET IL_ offset, or native hexadecimal call address." }),
+      opcode: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const verified = await recordCompiledHop(projectRootOf(ctx), params, signal);
+      return verified.ok ? text(`${verified.value.id} ${verified.value.status} ` +
+        `${verified.value.scope}: ${verified.value.reason}` +
+        (verified.value.observed ? `; observed ${verified.value.observed.opcode} ` +
+          `@${verified.value.observed.at} → ${verified.value.observed.target}` : ""),
+      { compiledHopId: verified.value.id, status: verified.value.status }) : toolError(verified.error);
     },
   }));
   pi.registerTool(defineTool({
@@ -782,7 +920,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_metrics",
     label: "Show audit round and analyzer timings",
-    description: "Read project-local per-round tool-call counts and measured source inventory, readiness, report, shard-scan and artifact-index timings. This diagnoses audit overhead; it is not vulnerability evidence.",
+    description: "Read project-local per-round tool-call counts and measured source inventory, readiness, report, shard-scan, archive-index and compiled-unit-index timings. This diagnoses audit overhead; it is not vulnerability evidence.",
     promptSnippet: "sec_metrics — inspect slow rounds and repeated audit overhead",
     parameters: Type.Object({}),
     async execute(_id, _params, _signal, _onUpdate, ctx) {
@@ -1629,14 +1767,14 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         name: "sec_show",
         label: "Open one record in full",
         description:
-          "Return a full O/F/S/E/B/L/J/R/GP record, including link and runtime identity status. Use it to inspect evidence and state behind a brief.",
+          "Return a full O/F/S/E/B/L/J/H/R/GP record, including link and runtime identity status. Use it to inspect evidence and state behind a brief.",
         promptSnippet: "sec_show — the full record, not the brief's summary",
         promptGuidelines: [
           "Use it when the brief says '…and N more' or when you need a finding's full reasoning/path/PoC rather than the one-line entry.",
           "Use it on an observation id from `sec_recall` when you need the detail the recall line clipped.",
         ],
         parameters: Type.Object({
-          id: Type.String({ description: "O/F/S/E/B/L/J/R-0001 or GP-<16hex>." }),
+          id: Type.String({ description: "O/F/S/E/B/L/J/H/R-0001 or GP-<16hex>." }),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           noteSecToolCall();
@@ -1665,8 +1803,16 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
           if (/^J-\d+$/.test(params.id)) {
             const matches = readJvmVerifications(root).filter((item) => item.id === params.id);
             return matches.length === 1 ? text(JSON.stringify({ ...matches[0],
-              current: jvmVerificationCurrent(root, matches[0]!) }, null, 2),
+              current: jvmVerificationCurrent(root, matches[0]!),
+              grade: evidenceGrade(loadSec(root).snapshot, root, params.id) }, null, 2),
             { kind: "jvm-verification" }) : text(`${params.id} not found or ambiguous in this run`, { found: false });
+          }
+          if (/^H-\d+$/.test(params.id)) {
+            const matches = readCompiledHops(root).filter((item) => item.id === params.id);
+            return matches.length === 1 ? text(JSON.stringify({ ...matches[0],
+              current: compiledHopCurrent(root, matches[0]!),
+              grade: evidenceGrade(loadSec(root).snapshot, root, params.id) }, null, 2),
+            { kind: "compiled-hop" }) : text(`${params.id} not found or ambiguous in this run`, { found: false });
           }
           if (/^R-\d+$/.test(params.id)) {
             const record = readRuntimeIdentities(root).find((item) => item.id === params.id);
@@ -2089,6 +2235,7 @@ export const SEC_TOOL_NAMES = [
   "sec_scope",
   "sec_source_scan",
   "sec_artifact_index",
+  "sec_compiled_map", "sec_compiled_review", "sec_compiled_hop_verify",
   "sec_archive_coverage",
   "sec_jvm_verify",
   "sec_metrics",
