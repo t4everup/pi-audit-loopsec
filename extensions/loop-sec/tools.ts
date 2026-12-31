@@ -535,7 +535,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
         return loaded.ok ? text(`Skill ${params.name} · ${loaded.file} · sha256 ${loaded.sha256}\n\n${loaded.content}`,
           { skill: params.name, sha256: loaded.sha256 }) : text(loaded.error);
       }
-      const manifest = discoverTarget(root, 8_000, loadSec(root).snapshot.loop?.objective ?? "");
+      const manifest = discoverTarget(root, 100_000, loadSec(root).snapshot.loop?.objective ?? "");
       const names = suggestSkillNames(manifest, params.topic ?? "");
       return text(names.length > 0 ? names.map((name) => `${name} — ${piSkillsDir()}/${name}/SKILL.md${skillSummary(name) ? ` · ${skillSummary(name)}` : ""}`).join("\n") :
         "No matching installed skill. Continue with available tools and record the gap.", { skills: names });
@@ -544,13 +544,13 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_target",
     label: "Inventory source languages, compiled targets and relevant skills",
-    description: "Inspect the current project including build/target/dist/obj outputs, record a target manifest and name available reverse-engineering tools and relevant local skills. Read a suggested SKILL.md when its topic becomes relevant.",
+    description: "Inventory original source and compiled deliveries independently of generated decompiler output, record a target manifest and name available reverse-engineering tools and local skills. Decompiled source is scanned separately by the source inventory.",
     promptSnippet: "sec_target — discover source, binary artifacts, tools and skills",
     parameters: Type.Object({}),
     async execute(_id, _params, _signal, _onUpdate, ctx) {
       noteSecToolCall();
       const root = projectRootOf(ctx);
-      const manifest = discoverTarget(root, 8_000, loadSec(root).snapshot.loop?.objective ?? "");
+      const manifest = discoverTarget(root, 100_000, loadSec(root).snapshot.loop?.objective ?? "");
       const mcp = loadMcpCatalog();
       const activeTools = new Set((pi as ExtensionAPI & { getActiveTools?: () => string[] }).getActiveTools?.() ?? []);
       manifest.mcpAnalyzers = mcp.profiles.map((profile) => ({ id: profile.id, label: profile.label,
@@ -565,7 +565,10 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       catch (error) { return text(`Target inventory completed but could not be saved: ${String(error)}`); }
       const lines = [
         `Target manifest: ${file}`,
-        `Scanned ${manifest.scannedFiles} files; source languages: ${JSON.stringify(manifest.sourceLanguages)}; compiled artifacts: ${manifest.artifactCount}`,
+        `Scanned ${manifest.scannedFiles} original-tree files; source languages outside generated decompiler trees: ${JSON.stringify(manifest.sourceLanguages)}; compiled artifacts: ${manifest.artifactCount}`,
+        ...(manifest.excludedDirectories.some((item) => /(?:^|\/)(?:jadx-re|jadx-out|cfr-re|cfr-out|decompile-output)$/.test(item))
+          ? [`Generated decompiler directories excluded from original-artifact inventory: ${manifest.excludedDirectories.filter((item) => /(?:^|\/)(?:jadx-re|jadx-out|cfr-re|cfr-out|decompile-output)$/.test(item)).slice(0, 8).join(", ")}. Review their source separately; exclusion does not certify it.`]
+          : []),
         `Dependency manifests: ${manifest.dependencyManifests.map((item) => item.file).join(", ") || "none"}; optional scanners: ${JSON.stringify(manifest.optionalScanners)}`,
         `Tool profiles: ${manifest.toolCatalog?.length ?? 0} loaded, ${manifest.toolCatalog?.filter((tool) => tool.available).length ?? 0} available; add JSON under the plugin repository's extensions/loop-sec/tool-profiles/, upgrade/reload the installed plugin, then rerun sec_target. Profiles suggest tools and never restrict native tools.`,
         ...(manifest.toolProfileErrors ?? []).map((error) => `TOOL PROFILE ERROR: ${error}`),
@@ -598,7 +601,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_exec",
     label: "Run a local audit tool and retain its evidence",
-    description: "Run a local program before or after a finding exists, or retrieve a prior E-id. Records argv, cwd, exit, output, input hashes and generated artifacts. This tool does not restrict Pi's bash or other tools. Build and decompile default to an artifact workspace; pass absolute input paths when needed.",
+    description: "Run a local program before or after a finding exists, or retrieve a prior E-id. Records argv, cwd, exit, output, input hashes and generated artifacts. This tool does not restrict Pi's bash or other tools. Build and decompile default to an artifact workspace; an argv element matching a declared project inputFiles path is resolved to its absolute original path.",
     promptSnippet: "sec_exec — inspect, build, decompile, test, verify or show an E-id",
     parameters: Type.Object({
       id: Type.Optional(Type.String({ description: "Read a previously recorded E-id instead of running a program." })),
@@ -606,7 +609,7 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       args: Type.Optional(Type.Array(Type.String(), { description: "Exact argument vector; do not join it into a shell string." })),
       purpose: Type.Optional(Type.Union([Type.Literal("inspect"), Type.Literal("build"), Type.Literal("decompile"), Type.Literal("test"), Type.Literal("verify")])),
       workspace: Type.Optional(Type.Union([Type.Literal("project"), Type.Literal("artifact")], { description: "Project root or a per-execution artifact directory. Build, decompile and test default to artifact." })),
-      inputFiles: Type.Optional(Type.Array(Type.String(), { description: "Project-relative files to fingerprint before execution." })),
+      inputFiles: Type.Optional(Type.Array(Type.String(), { description: "Original project files to fingerprint before execution. Every declared input must be readable and current; large files are streamed without a 50 MB limit." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       noteSecToolCall();
@@ -623,7 +626,9 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       const record = result.value;
       return text(`${record.id} · ${record.purpose} · exit ${record.exitCode ?? "unknown"}${record.timedOut ? " · timeout" : ""}\n` +
         `cwd: ${record.cwd}\noutput file: ${record.outputFile ?? "none"} (${record.retainedOutputBytes ?? 0}/${record.outputBytes ?? 0} bytes kept)\n` +
+        `input fingerprints: ${record.inputHashes.map((item) => `${item.file} sha256=${item.sha256}`).join(", ") || "none (cannot support original-artifact analysis scope)"}\n` +
         `artifacts: ${record.artifacts.map((item) => item.file).join(", ") || "none"}\n` +
+        `${record.artifactsTruncated ? "artifact list incomplete (first 200 retained); generated-file provenance needs further indexing\n" : ""}` +
         `${record.error ? `error: ${record.error}\n` : ""}output:\n${record.output}`, { executionId: record.id });
     },
   }));

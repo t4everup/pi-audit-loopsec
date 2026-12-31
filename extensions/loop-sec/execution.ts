@@ -1,7 +1,6 @@
 /** Recorded local tool execution for an audit run. It never fences Pi's own tools. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
@@ -9,6 +8,7 @@ import { secBaseDir, secStateDir, resolveRunDir, loadSecIn, nowIso } from "./sto
 import { loadSettings } from "./settings.js";
 import { redactSecrets } from "./redaction.js";
 import { reserveExecutionId } from "./executionIds.js";
+import { sha256File } from "./fileHash.js";
 
 export type ExecutionPurpose = "inspect" | "build" | "decompile" | "test" | "verify";
 export interface ExecutionInput {
@@ -122,14 +122,6 @@ export function artifactDiskUsage(projectRoot: string): number {
   return total;
 }
 
-function hashFile(file: string): string | undefined {
-  try {
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > 50_000_000) return undefined;
-    return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-  } catch { return undefined; }
-}
-
 function resolveProgram(program: string, cwd: string): string | undefined {
   const candidates = program.includes(path.sep)
     ? [path.resolve(cwd, program)]
@@ -141,17 +133,29 @@ function resolveProgram(program: string, cwd: string): string | undefined {
   return undefined;
 }
 
-function inputHashes(root: string, files: readonly string[]): ExecutionRecord["inputHashes"] {
-  const realRoot = fs.realpathSync(root);
-  return files.flatMap((file) => {
+function inputHashes(root: string, files: readonly string[]):
+  { ok: true; value: ExecutionRecord["inputHashes"] } | { ok: false; error: string } {
+  let realRoot: string;
+  try { realRoot = fs.realpathSync(root); }
+  catch { return { ok: false, error: "project root is unavailable for input fingerprinting" }; }
+  const inputs: ExecutionRecord["inputHashes"] = [];
+  for (const file of files) {
+    if (typeof file !== "string" || !file.trim() || file.includes("\0")) {
+      return { ok: false, error: "inputFiles must contain project-relative file paths" };
+    }
     try {
       const real = fs.realpathSync(path.resolve(root, file));
       const relative = path.relative(realRoot, real);
-      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return [];
-      const sha256 = hashFile(real);
-      return sha256 ? [{ file: relative.split(path.sep).join("/"), sha256 }] : [];
-    } catch { return []; }
-  });
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        return { ok: false, error: `declared input is outside the project: ${file}` };
+      }
+      const sha256 = sha256File(real);
+      if (!sha256) return { ok: false, error: `declared input could not be fingerprinted: ${file}` };
+      const normalized = relative.split(path.sep).join("/");
+      if (!inputs.some((item) => item.file === normalized)) inputs.push({ file: normalized, sha256 });
+    } catch { return { ok: false, error: `declared input is missing or unreadable: ${file}` }; }
+  }
+  return { ok: true, value: inputs };
 }
 
 function artifactFiles(root: string): { files: ExecutionRecord["artifacts"]; truncated: boolean } {
@@ -167,7 +171,7 @@ function artifactFiles(root: string): { files: ExecutionRecord["artifacts"]; tru
       if (entry.isDirectory()) stack.push(file);
       else if (entry.isFile()) {
         if (files.length >= 200) { truncated = true; break; }
-        const sha256 = hashFile(file);
+        const sha256 = sha256File(file);
         files.push({ file: path.relative(root, file).split(path.sep).join("/"), ...(sha256 ? { sha256 } : {}) });
       }
     }
@@ -187,11 +191,21 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
   const runRoot = path.dirname(logFile);
   const runDir = path.relative(secBaseDir(projectRoot), runRoot) || ".";
   const settings = loadSettings(projectRoot, runDir).settings;
+  const hashedInputs = inputHashes(projectRoot, input.inputFiles ?? []);
+  if (!hashedInputs.ok) return { ok: false, error: hashedInputs.error };
   let id: string;
   try { id = reserveExecutionId(runRoot); }
   catch (error) { return { ok: false, error: `E-id could not be reserved: ${String(error)}` }; }
   const workspace = input.workspace ?? (["build", "decompile", "test"].includes(input.purpose) ? "artifact" : "project");
   const cwd = workspace === "artifact" ? path.join(runRoot, "artifacts", id) : path.resolve(projectRoot);
+  // A declared input remains relative to the project, while artifact work runs elsewhere.
+  // Rewrite only an argv element that exactly names that declared file.
+  const args = (input.args ?? []).map((arg) => {
+    if (workspace !== "artifact" || path.isAbsolute(arg)) return arg;
+    const absolute = path.resolve(projectRoot, arg);
+    const relative = path.relative(path.resolve(projectRoot), absolute).split(path.sep).join("/");
+    return hashedInputs.value.some((item) => item.file === relative) ? absolute : arg;
+  });
   try { fs.mkdirSync(cwd, { recursive: true }); }
   catch (error) { return { ok: false, error: `could not create execution workspace: ${String(error)}` }; }
   const env = { ...process.env };
@@ -201,9 +215,9 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
     env.TMPDIR = path.join(cwd, ".tmp");
     for (const dir of [env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.TMPDIR]) fs.mkdirSync(dir, { recursive: true });
   }
-  const inputs = inputHashes(projectRoot, input.inputFiles ?? []);
+  const inputs = hashedInputs.value;
   const resolvedProgram = resolveProgram(program, cwd);
-  const programSha256 = resolvedProgram ? hashFile(resolvedProgram) : undefined;
+  const programSha256 = resolvedProgram ? sha256File(resolvedProgram) : undefined;
   const at = nowIso();
   const outputDir = path.join(runRoot, "artifacts", id);
   const outputFile = path.join(outputDir, "tool-output.txt");
@@ -246,7 +260,7 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
   };
   let child: ReturnType<typeof spawn>;
   try {
-    child = spawn(program, input.args ?? [], { cwd, shell: false, env, stdio: ["ignore", "pipe", "pipe"],
+    child = spawn(program, args, { cwd, shell: false, env, stdio: ["ignore", "pipe", "pipe"],
       ...(input.signal ? { signal: input.signal } : {}) });
   } catch (error) { return { ok: false, error: `command could not start: ${String(error)}` }; }
   let spawnError: string | undefined;
@@ -273,7 +287,7 @@ export async function runExecution(projectRoot: string, input: ExecutionInput): 
   const executionError = spawnError && !(exitCode === 0 && (output.trim() || artifacts.files.length > 0))
     ? spawnError : writeError;
   const record: ExecutionRecord = {
-    id, at, purpose: input.purpose, program, args: input.args ?? [], cwd,
+    id, at, purpose: input.purpose, program, args, cwd,
     source: "sec_exec",
     ...(activeRound ? { round: activeRound } : {}),
     ...(resolvedProgram ? { resolvedProgram } : {}),
@@ -307,7 +321,7 @@ export function recordExternalBashResult(projectRoot: string, input: { toolCallI
   try { id = reserveExecutionId(path.dirname(logFile)); }
   catch (error) { return { ok: false, error: `bash call completed but E-id could not be reserved: ${String(error)}` }; }
   const program = resolveProgram("bash", projectRoot);
-  const programSha256 = program ? hashFile(program) : undefined;
+  const programSha256 = program ? sha256File(program) : undefined;
   const clipped = input.output.length > settings.maxOutputChars
     ? `${input.output.slice(0, settings.maxOutputChars)}\n… [clipped]` : input.output;
   const redacted = redactSecrets(clipped);

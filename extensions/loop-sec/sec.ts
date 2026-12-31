@@ -3116,6 +3116,14 @@ export interface GoalAuditReadiness {
 
 function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
   artifact: { file: string; sha256?: string }, catalog = loadToolCatalog(), targetKind?: string): boolean {
+  const kind = targetKind ?? readTargetManifest(projectRoot)?.artifacts.find((item) => item.file === artifact.file)?.kind;
+  const archive = kind === "jar" || kind === "war" || kind === "apk";
+  const usefulCapability = (capabilities: readonly string[]): boolean => archive
+    ? capabilities.includes("bytecode.decompile")
+    : kind === "class" || kind === "pyc" || kind === "dotnet"
+      ? capabilities.some((name) => name === "bytecode.decompile" || name === "bytecode.disassemble")
+      : capabilities.some((name) => name === "binary.disassemble" || name === "binary.decompile" ||
+        name === "binary.cfg" || name === "binary.functions");
   if (run.source === "mcp-tool") {
     if (run.exitCode !== 0 || run.timedOut || run.outputTruncated || !run.toolName || !run.toolProfileId ||
         !run.toolProfileSha256 || !run.toolImplementationSha256 || !run.boundFromEvidenceId ||
@@ -3124,8 +3132,8 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
         !run.inputHashes.some((item) => item.file === artifact.file && item.sha256 === artifact.sha256) ||
         !readMcpEvidenceOutput(projectRoot, run)?.trim()) return false;
     const profile = loadMcpCatalog().profiles.find((item) => item.id === run.toolProfileId);
-    if (!profile || !profile.queryTools.includes(run.toolName) ||
-        targetKind && !profile.artifactKinds.includes(targetKind)) return false;
+    if (!profile || !profile.queryTools.includes(run.toolName) || !usefulCapability(profile.capabilities) ||
+        kind && !profile.artifactKinds.includes(kind)) return false;
     const open = uniqueExecution(projectRoot, run.boundFromEvidenceId);
     return Boolean(open?.source === "mcp-tool" && open.toolName === profile.openTool &&
       open.toolProfileId === profile.id && open.sessionId === run.sessionId && open.exitCode === 0 &&
@@ -3135,10 +3143,20 @@ function executionAnalyzedArtifact(projectRoot: string, run: ExecutionRecord,
   if (run.source !== "sec_exec" || !["inspect", "decompile"].includes(run.purpose) ||
       run.exitCode !== 0 || run.timedOut || !run.programSha256 ||
       !(run.output.trim() || run.artifacts.length > 0) || !artifact.sha256 ||
-      !run.inputHashes.some((input) => input.file === artifact.file && input.sha256 === artifact.sha256)) return false;
+      !run.inputHashes.some((input) => input.file === artifact.file && input.sha256 === artifact.sha256) ||
+      !artifactHashMatches(projectRoot, artifact.file, artifact.sha256)) return false;
+  // Format identification, strings and import listings are useful leads, but they cannot
+  // discharge a whole compiled artifact. An archive needs a recorded full decompilation
+  // output, not one class or a tool's "done" line written to an untracked directory.
+  if (archive && (run.purpose !== "decompile" || run.args.some((arg) =>
+      arg === "--single-class" || arg.startsWith("--single-class=") ||
+      arg === "--single-class-output" || arg.startsWith("--single-class-output=")))) return false;
   const registered = catalog.tools.some((tool) => tool.available && tool.resolvedPath &&
-    (tool.mode === "static" || tool.mode === "metadata") &&
-    tool.artifactKinds.length > 0 && (!targetKind || tool.artifactKinds.includes(targetKind)) &&
+    tool.mode === "static" && tool.analysisRole === "primary" && usefulCapability(tool.capabilities) &&
+    (!archive || run.artifacts.some((item) => item.sha256 &&
+      (/\.(?:java|kt|smali)$/i.test(item.file) ||
+        tool.outputFormats.includes("json") && /\.json$/i.test(item.file)))) &&
+    tool.artifactKinds.length > 0 && (!kind || tool.artifactKinds.includes(kind)) &&
     tool.resolvedPath === run.resolvedProgram &&
     run.args.some((arg) => {
       const original = path.resolve(projectRoot, artifact.file);
@@ -3241,10 +3259,14 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       const deferredArtifacts: typeof manifest.artifacts = [];
       let excludedArtifacts = 0;
       for (const artifact of manifest.artifacts) {
+        const analyzedBy = executions.find((record) => executionAnalyzedArtifact(projectRoot, record, artifact, toolCatalog, artifact.kind));
         const examined = binaryVerifications.some((record) => record.status === "supported" &&
           record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
           artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)) ||
-          executions.some((record) => executionAnalyzedArtifact(projectRoot, record, artifact, toolCatalog, artifact.kind));
+          Boolean(analyzedBy);
+        if (analyzedBy?.artifactsTruncated && ["jar", "war", "apk"].includes(artifact.kind)) {
+          blindSpots.push(`${artifact.file} 的反编译输出超过当前 E-id 产物清单上限；已有原件绑定分析记录，但派生文件映射不完整`);
+        }
         if (examined) continue;
         const disposition = dispositions.find((item) => item.role === artifact.role);
         if (disposition?.status === "excluded") { excludedArtifacts++; continue; }
@@ -3261,14 +3283,15 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
       if (unavailableArtifacts.length > 0) blindSpots.push(`${unavailableArtifacts.length} 个编译产物缺少可用工具：${unavailableArtifacts.slice(0, 4).map((item) => `${item.file} → ${item.suggestedTool}`).join("、")}${unavailableArtifacts.length > 4 ? " 等" : ""}`);
       if (deferredArtifacts.length > 0) deferred.push(`${deferredArtifacts.length} 个依赖、其他服务或低优先级交付物按本次目标延后，未宣称已审计：${deferredArtifacts.slice(0, 4).map((item) => item.file).join("、")}${deferredArtifacts.length > 4 ? " 等" : ""}`);
       if (excludedArtifacts > 0) deferred.push(`${excludedArtifacts} 个编译产物依照已记录的成组排除依据不纳入本次目标`);
-      const relevantBinary = manifest.artifacts.filter((artifact) => (broad || artifact.priority <= 3) &&
+      const relevantBinary = manifest.artifacts.filter((artifact) => artifact.kind === "elf" &&
+        (broad || artifact.priority <= 3) &&
         !outsideWitnessedScope(artifact.file) &&
-        ["elf", "pe", "dotnet", "pyc", "jar", "war", "apk", "class"].includes(artifact.kind));
+        artifact.sha256);
       const uncheckedBinary = relevantBinary.filter((artifact) => !binaryVerifications.some((record) =>
         record.status === "supported" && record.claim.file === artifact.file && record.claim.sha256 === artifact.sha256 &&
         artifactHashMatches(projectRoot, artifact.file, artifact.sha256!)));
       if (uncheckedBinary.length > 0) {
-        blindSpots.push(`${uncheckedBinary.length} 个目标编译产物尚无当前哈希的独立地址逐跳结果：${uncheckedBinary.slice(0, 3).map((item) => item.file).join("、")}${uncheckedBinary.length > 3 ? " 等" : ""}；x86-64 ELF 直连路径可用 sec_binary_verify，未覆盖的路径仍为盲区`);
+        blindSpots.push(`${uncheckedBinary.length} 个目标 ELF 尚无当前哈希的独立地址逐跳结果：${uncheckedBinary.slice(0, 3).map((item) => item.file).join("、")}${uncheckedBinary.length > 3 ? " 等" : ""}；x86-64 ELF 直连路径可用 sec_binary_verify，未覆盖的路径仍为盲区`);
       } else if (relevantBinary.length > 0) {
         blindSpots.push("目标二进制至少一条内部直连路径已核验；其它路径、外部输入来源、认证门槛与实际执行效果仍需分别证明");
       }

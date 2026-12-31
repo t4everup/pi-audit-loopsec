@@ -563,7 +563,7 @@ export function startLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Sta
     return { ok: false, errors: ["the loop state could not be written — nothing changed"] };
   }
   if (Array.isArray(opts.goals)) {
-    try { saveTargetManifest(projectRoot, discoverTarget(projectRoot, 8_000, opts.objective), opts.runDir); }
+    try { saveTargetManifest(projectRoot, discoverTarget(projectRoot, 100_000, opts.objective), opts.runDir); }
     catch { /* The research brief will surface a missing manifest and ask for sec_target. */ }
   }
   return { ok: true, errors: [], loop };

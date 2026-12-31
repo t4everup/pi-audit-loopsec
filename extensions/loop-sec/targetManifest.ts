@@ -1,12 +1,12 @@
 /** Bounded project inventory for source and compiled targets. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
 
 import { languageForFile } from "./languageRegistry.js";
 import { secStateDir, resolveRunDir, nowIso } from "./store.js";
 import { piSkillsDir } from "./skillRouter.js";
 import { loadToolCatalog, toolsForArtifact, type DiscoveredTool, type ToolCatalog } from "./toolCatalog.js";
+import { sha256File } from "./fileHash.js";
 
 export type ArtifactKind = "jar" | "war" | "apk" | "class" | "dotnet" | "pe" | "elf" | "pyc" | "ida";
 export type ArtifactRole = "service" | "application" | "plugin" | "library" | "runtime" | "unknown";
@@ -54,6 +54,8 @@ export interface TargetManifest {
 }
 
 const SKIP = new Set([".git", ".pi-loopsec", ".pi-hypothesis", "node_modules", "vendor", ".venv", "venv", ".gradle"]);
+/** Generated decompiler trees are source leads, not a second delivery of every embedded .class. */
+const DERIVED_OUTPUT_DIRS = new Set(["jadx-re", "jadx-out", "cfr-re", "cfr-out", "decompile-output"]);
 const DEPENDENCY_FILES = /^(?:composer\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pom\.xml|build\.gradle(?:\.kts)?|requirements(?:-[^/]*)?\.txt|poetry\.lock|Cargo\.lock|go\.mod|Gemfile\.lock|packages\.config)$/i;
 
 function classify(file: string, head: Buffer): ArtifactKind | undefined {
@@ -69,22 +71,6 @@ function classify(file: string, head: Buffer): ArtifactKind | undefined {
     return head.includes(Buffer.from("BSJB")) ? "dotnet" : "pe";
   }
   return undefined;
-}
-
-function sha256(file: string): string | undefined {
-  let fd: number | undefined;
-  try {
-    const hash = createHash("sha256");
-    fd = fs.openSync(file, "r");
-    const chunk = Buffer.allocUnsafe(65_536);
-    for (;;) {
-      const length = fs.readSync(fd, chunk, 0, chunk.length, null);
-      if (length === 0) break;
-      hash.update(chunk.subarray(0, length));
-    }
-    return hash.digest("hex");
-  } catch { return undefined; }
-  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function artifactPriority(file: string, kind: ArtifactKind, objective: string): Pick<TargetArtifact, "role" | "priority" | "priorityReason"> {
@@ -103,70 +89,94 @@ function artifactPriority(file: string, kind: ArtifactKind, objective: string): 
   return { role, priority, priorityReason: named ? "named in objective" : `${role} path and artifact kind` };
 }
 
-export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective = "", catalog: ToolCatalog = loadToolCatalog()): TargetManifest {
+/** Original-artifact discovery has its own budget; decompiled source files do not consume it. */
+export function discoverTarget(projectRoot: string, maxMagicFiles = 100_000, objective = "", catalog: ToolCatalog = loadToolCatalog()): TargetManifest {
   const root = path.resolve(projectRoot);
   const stack = [root];
-  const artifacts: TargetArtifact[] = [];
+  const candidates: Array<Pick<TargetArtifact, "file" | "kind" | "bytes" | "mtimeMs" | "role" | "priority" | "priorityReason">> = [];
   const dependencyManifests: TargetManifest["dependencyManifests"] = [];
   const sourceLanguages: Record<string, number> = {};
   const modules: Record<string, number> = {};
   const directoryStamps: TargetManifest["directoryStamps"] = [];
   const excludedDirectories: string[] = [];
   let scannedFiles = 0;
-  let artifactCount = 0;
-  let truncated = false;
-  let reason: string | undefined;
+  let magicFiles = 0;
+  const reasons = new Set<string>();
+  // Generated source file counts never consume this artifact budget. Even after the
+  // ambiguous-file inspection budget is exhausted, known archive extensions are still found.
+  const MAX_DIRECTORIES = 100_000;
+  const KNOWN_ARTIFACT = /\.(?:jar|war|apk|class|pyc|pyo|i64|dll|exe)$/i;
+  const EXTENSION_IDENTIFIED = /\.(?:jar|war|apk|class|pyc|pyo|i64)$/i;
   while (stack.length > 0) {
+    if (directoryStamps.length >= MAX_DIRECTORIES) {
+      reasons.add(`${MAX_DIRECTORIES}-directory original-artifact inventory budget reached`);
+      break;
+    }
     const dir = stack.pop()!;
     try { directoryStamps.push({ directory: path.relative(root, dir) || ".", mtimeMs: fs.statSync(dir).mtimeMs }); }
-    catch { truncated = true; reason = `unreadable directory: ${path.relative(root, dir) || "."}`; continue; }
+    catch { reasons.add(`unreadable directory: ${path.relative(root, dir) || "."}`); continue; }
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
-    catch { truncated = true; reason = `unreadable directory: ${path.relative(root, dir) || "."}`; continue; }
+    catch { reasons.add(`unreadable directory: ${path.relative(root, dir) || "."}`); continue; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const absolute = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (SKIP.has(entry.name)) excludedDirectories.push(path.relative(root, absolute));
+        if (SKIP.has(entry.name) || DERIVED_OUTPUT_DIRS.has(entry.name)) {
+          excludedDirectories.push(path.relative(root, absolute));
+        }
         else stack.push(absolute);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (++scannedFiles > maxFiles) { truncated = true; reason = `${maxFiles}-file inventory budget reached`; break; }
+      scannedFiles++;
       const relative = path.relative(root, absolute).split(path.sep).join("/");
       const language = languageForFile(relative);
       if (language) sourceLanguages[language.id] = (sourceLanguages[language.id] ?? 0) + 1;
-      let head: Buffer;
+      if (DEPENDENCY_FILES.test(entry.name)) {
+        const dependencyHash = sha256File(absolute);
+        dependencyManifests.push({ file: relative, ...(dependencyHash ? { sha256: dependencyHash } : {}) });
+      }
+      // Known source text is accounted for by the separate source scanner. It does not consume
+      // the original-artifact inspection budget or force the scanner to stop before later JARs.
+      if (language && !KNOWN_ARTIFACT.test(relative)) {
+        const module = relative.includes("/") ? relative.split("/")[0]! : ".";
+        modules[module] = (modules[module] ?? 0) + 1;
+        continue;
+      }
+      const known = KNOWN_ARTIFACT.test(relative);
+      if (!known && ++magicFiles > maxMagicFiles) {
+        reasons.add(`${maxMagicFiles}-file extensionless/unknown-artifact inspection budget reached`);
+        continue;
+      }
       let bytes: number;
       let mtimeMs: number;
+      let head = Buffer.alloc(0);
       try {
         const stat = fs.statSync(absolute);
         bytes = stat.size;
         mtimeMs = stat.mtimeMs;
-        const fd = fs.openSync(absolute, "r");
-        try {
-          head = Buffer.alloc(Math.min(bytes, 8192));
-          fs.readSync(fd, head, 0, head.length, 0);
-          if (/\.(?:dll|exe)$/i.test(relative) && head.subarray(0, 2).toString() === "MZ" &&
-              !head.includes(Buffer.from("BSJB")) && bytes > head.length) {
-            head = Buffer.alloc(Math.min(bytes, 2_000_000));
+        if (!EXTENSION_IDENTIFIED.test(relative)) {
+          const fd = fs.openSync(absolute, "r");
+          try {
+            head = Buffer.alloc(Math.min(bytes, /\.(?:dll|exe)$/i.test(relative) ? 2_000_000 : 8192));
             fs.readSync(fd, head, 0, head.length, 0);
-          }
+          } finally { fs.closeSync(fd); }
         }
-        finally { fs.closeSync(fd); }
-      } catch { continue; }
+      } catch { reasons.add(`unreadable artifact candidate: ${relative}`); continue; }
       const kind = classify(relative, head);
-      if (DEPENDENCY_FILES.test(entry.name)) {
-        const dependencyHash = sha256(absolute);
-        dependencyManifests.push({ file: relative, ...(dependencyHash ? { sha256: dependencyHash } : {}) });
-      }
-      if (language || kind) {
-        const module = relative.includes("/") ? relative.split("/")[0]! : ".";
-        modules[module] = (modules[module] ?? 0) + 1;
-      }
       if (!kind) continue;
-      artifactCount++;
-      if (artifacts.length >= 200) { truncated = true; reason = "more than 200 compiled artifacts"; continue; }
+      const module = relative.includes("/") ? relative.split("/")[0]! : ".";
+      modules[module] = (modules[module] ?? 0) + 1;
+      candidates.push({ file: relative, kind, bytes, mtimeMs, ...artifactPriority(relative, kind, objective) });
+    }
+  }
+  const artifactCount = candidates.length;
+  if (artifactCount > 200) reasons.add("more than 200 compiled artifacts; the highest-priority 200 are listed");
+  const aggregate = (kind: ArtifactKind): number => kind === "class" || kind === "pyc" ? 1 : 0;
+  candidates.sort((a, b) => a.priority - b.priority || aggregate(a.kind) - aggregate(b.kind) || a.file.localeCompare(b.file));
+  const artifacts: TargetArtifact[] = candidates.slice(0, 200).map((candidate) => {
+      const { file: relative, kind, bytes, mtimeMs } = candidate;
       const candidates = toolsForArtifact(catalog, kind).sort((a, b) =>
         Number(b.available) - Number(a.available) ||
         Number(b.analysisRole === "primary") - Number(a.analysisRole === "primary") ||
@@ -174,29 +184,31 @@ export function discoverTarget(projectRoot: string, maxFiles = 8_000, objective 
       const primary = candidates.find((tool) => tool.analysisRole === "primary" && tool.available) ??
         candidates.find((tool) => tool.analysisRole === "primary");
       const skillName = primary?.skills.find((name) => fs.existsSync(path.join(piSkillsDir(), name, "SKILL.md")));
-      const fingerprint = sha256(absolute);
-      artifacts.push({ file: relative, kind, ...artifactPriority(relative, kind, objective), bytes, mtimeMs,
+      const fingerprint = sha256File(path.join(root, relative));
+      return { ...candidate,
         ...(fingerprint ? { sha256: fingerprint } : {}),
         toolCandidates: candidates.map((tool) => tool.id),
         suggestedTool: primary?.executables[0] ?? "none", toolAvailable: primary?.available ?? false,
-        ...(skillName ? { skill: path.join(piSkillsDir(), skillName, "SKILL.md") } : {}) });
-    }
-    if (scannedFiles > maxFiles) break;
-  }
+        ...(skillName ? { skill: path.join(piSkillsDir(), skillName, "SKILL.md") } : {}) };
+  });
   const suggestedSkills = new Set(artifacts.flatMap((item) => (item.toolCandidates ?? []).flatMap((id) =>
     catalog.tools.find((tool) => tool.id === id)?.skills.filter((name) =>
       fs.existsSync(path.join(piSkillsDir(), name, "SKILL.md"))).map((name) =>
       path.join(piSkillsDir(), name, "SKILL.md")) ?? [])));
-  artifacts.sort((a, b) => a.priority - b.priority || a.file.localeCompare(b.file));
   for (const language of Object.keys(sourceLanguages)) {
     const name = language === "php" ? "php-audit-pipeline" : language === "java" || language === "kotlin" ? "java-audit-pipeline" : undefined;
     if (name && fs.existsSync(path.join(piSkillsDir(), name, "SKILL.md"))) suggestedSkills.add(path.join(piSkillsDir(), name, "SKILL.md"));
+  }
+  if (artifacts.some((item) => ["jar", "war", "apk", "class"].includes(item.kind)) &&
+      fs.existsSync(path.join(piSkillsDir(), "java-audit-pipeline", "SKILL.md"))) {
+    suggestedSkills.add(path.join(piSkillsDir(), "java-audit-pipeline", "SKILL.md"));
   }
   return { at: nowIso(), projectRoot: root, ...(objective ? { objective } : {}), scannedFiles, sourceLanguages, modules, directoryStamps, artifacts, dependencyManifests,
     toolCatalog: catalog.tools, ...(catalog.errors.length ? { toolProfileErrors: catalog.errors } : {}),
     optionalScanners: Object.fromEntries(catalog.tools.filter((tool) => tool.mode === "source")
       .map((tool) => [tool.id, tool.available])), artifactCount,
-    truncated, ...(reason ? { reason } : {}), excludedDirectories, suggestedSkills: [...suggestedSkills] };
+    truncated: reasons.size > 0, ...(reasons.size ? { reason: [...reasons].slice(0, 5).join("; ") } : {}),
+    excludedDirectories, suggestedSkills: [...suggestedSkills] };
 }
 
 export function saveTargetManifest(projectRoot: string, manifest: TargetManifest, runDir?: string): string {
@@ -255,7 +267,7 @@ export function targetManifestFresh(projectRoot: string, manifest: TargetManifes
   for (const dependency of manifest.dependencyManifests ?? []) {
     const absolute = inside(dependency.file);
     try {
-      if (!absolute || !dependency.sha256 || sha256(absolute) !== dependency.sha256) {
+      if (!absolute || !dependency.sha256 || sha256File(absolute) !== dependency.sha256) {
         return { fresh: false, reason: `dependency manifest changed or unavailable: ${dependency.file}` };
       }
     } catch { return { fresh: false, reason: `dependency manifest unavailable: ${dependency.file}` }; }
@@ -271,6 +283,6 @@ export function artifactHashMatches(projectRoot: string, file: string, sha: stri
     const absolute = fs.realpathSync(path.resolve(root, file));
     const relative = path.relative(root, absolute);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
-    return sha256(absolute) === sha;
+    return sha256File(absolute) === sha;
   } catch { return false; }
 }
