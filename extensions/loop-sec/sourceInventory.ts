@@ -28,6 +28,8 @@ export interface SourceInventory {
   /** Exact files and hashes covered by this bounded pass, for resumable shards. */
   fileFingerprints: { file: string; sha256: string }[];
   fileLineCounts: { file: string; lines: number }[];
+  /** Directories reached by this bounded pass; used to validate a cached scan. */
+  directoryStamps?: { directory: string; mtimeMs: number }[];
   scannedFiles: number;
   scannedLines: number;
   unsupportedFiles: number;
@@ -270,7 +272,9 @@ export function sourceCandidateInventory(projectRoot: string, impacts: readonly 
   }
   candidates.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) ||
     a.file.localeCompare(b.file) || a.line - b.line || (a.capability ?? "").localeCompare(b.capability ?? ""));
-  return { candidates, fileFingerprints, fileLineCounts, scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
+  return { candidates, fileFingerprints, fileLineCounts,
+    ...(walked.directoryStamps ? { directoryStamps: walked.directoryStamps } : {}),
+    scannedFiles, scannedLines, unsupportedFiles, unsupportedSamples,
     unsupportedSourceFiles, unsupportedSourceSamples,
     languageCoverage: [...languageCounts].sort(([left], [right]) => left.localeCompare(right))
       .map(([language, tally]) => ({ language, files: tally.files, checks: tally.checks })),

@@ -72,7 +72,7 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 | 攻击面与事实 | `sec_surface`、`sec_observe`、`sec_clear`、`sec_reopen`、`sec_dig` |
 | 发现与核验 | `sec_finding`、`sec_update`、`sec_verify`、`sec_binary_verify`、`sec_link_verify`、`sec_runtime_identity_verify`、`sec_dynamic_verify` |
 | 子任务 | `sec_delegate_suggest`、`sec_delegate`、`sec_tasks` |
-| 范围与回读 | `sec_scope`、`sec_artifact_scope`、`sec_recall`、`sec_show`、`sec_escalate` |
+| 范围、回读与耗时 | `sec_scope`、`sec_artifact_scope`、`sec_recall`、`sec_show`、`sec_escalate`、`sec_metrics` |
 
 主要记录编号：`G-id` 为目标，`S-id` 为攻击面，`O-id` 为观察，`F-id` 为发现，`E-id` 为执行记录，`B-id` 为二进制内部路径核验，`L-id` 为跨文件/跨产物静态连接核验，`R-id` 为本地监听进程及映射 ELF 的运行时身份，`GP-id` 为动态效果见证，`D-id`/`P-id` 为子任务/待审提议。记录编号用于回读和关联证据；某种记录存在本身不代表漏洞成立。
 
@@ -80,7 +80,9 @@ pi update https://github.com/t4everup/pi-audit-loopsec
 
 `sec_exec inputFiles` 对大型原件分块计算 SHA-256，不再有 50 MB 输入上限；声明的文件缺失、越出项目或无法计算指纹时会在执行前明确拒绝。反编译在独立产物目录运行时，argv 中与 `inputFiles` 完全匹配的相对路径自动解析到项目原件。原件哈希只证明工具输入身份：`file`/`strings` 等元数据输出不会把整个产物标成已分析；JAR/WAR/APK 至少需要绑定原件的完整反编译调用和运行目录内的可哈希源码产物，单类反编译仍是线索。E-id 只展示前 200 个输出文件，完整路径、大小与哈希保存在 `artifact-manifests/E-id.jsonl`；完整清单失败时不会关闭归档分析范围。
 
-对完整归档反编译的 E-id 调用 `sec_artifact_index id=E-xxxx`，可把原件哈希、工具身份、全部派生文件和源码文本片段写入项目内的 SQLite 检索缓存。之后用 `sec_artifact_index query=<类名/方法/字符串/路径>` 按需取文件、行号及双侧哈希。索引可从 E-id 和输出清单重建，**搜索命中只是线索**；正式证据仍按原件、位置和逐跳核验规则判断。旧版 E-id 未保存完整派生清单时需重新执行分析才能建立该映射。
+对完整归档反编译的 E-id 调用 `sec_artifact_index id=E-xxxx`，可把原件哈希、工具身份、全部派生文件和源码文本片段写入项目内的 SQLite 检索缓存。`query=<词>` 默认检索文本；`mode=symbol` 查类/方法与近似行范围，`mode=candidate` 查反编译文本中的词法调用线索，`mode=verified` 单独列出当前 B/L 独立核验的边。索引可从 E-id 和输出清单重建，**文本命中与词法调用边只是线索**；正式证据仍按原件、位置和逐跳核验规则判断。旧版 E-id 未保存完整派生清单时需重新执行分析才能建立该映射。
+
+SQLite 另存项目文件状态（路径、哈希、大小、mtime/ctime、来源原件），以及每个运行当前 G/S/O/F/E、源码分片、候选点处置、范围状态与轮次耗时的可重建投影。根扫描在已扫文件和目录状态未变时复用结果；较大的 tree/E-id/分片 JSONL 增长时只折叠新增尾部。小日志继续使用内存折叠，避免 SQLite 开销；约 128 KB 后启用持久投影，显式分片或指标查询可提前创建数据库。`sec_metrics` 展示轮次 p95、工具活动计数和各阶段耗时。JSONL 仍是正式账本；数据库丢失或不可写时回退到原有读取路径，关键证据验收仍校验当前原件。
 
 ### 目标验收边界
 
@@ -118,9 +120,10 @@ OMP 版提供五个按问题分工的角色：`source-flow`（源码入口与数
 <project>/.pi-loopsec/
   active.json                    当前选择与在途运行
   settings.json                  项目设置（可选）
-  project/artifact-index.sqlite  可重建的原件/派生源码检索缓存（使用时）
+  project/artifact-index.sqlite  原件/派生源码、文件状态与调用线索缓存
   runs/<run>/
     tree.jsonl                   追加式事件日志
+    state-index.sqlite           G/S/O/F/E、分片/范围与耗时的可重建投影
     target-manifest.json         源码、编译产物与工具清单
     executions.jsonl             E-id 执行记录
     artifact-manifests/          E-id 的完整生成文件清单（使用时）

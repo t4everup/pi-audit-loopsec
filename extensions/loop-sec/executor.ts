@@ -20,6 +20,8 @@ export interface WalkResult {
   skippedOversized: string[];
   unreadableDirectories: string[];
   excludedDirectories: string[];
+  /** Directories actually walked; addition/removal invalidates a cached root scan. */
+  directoryStamps?: { directory: string; mtimeMs: number }[];
 }
 
 /** True when the regex compiles. Returns the error message otherwise. */
@@ -66,7 +68,9 @@ export function walkProject(
     if (stat.isFile()) {
       return { files: stat.size <= settings.maxFileBytes ? [start] : [], truncated: stat.size > settings.maxFileBytes,
         reason: stat.size > settings.maxFileBytes ? `source file exceeds ${settings.maxFileBytes} bytes` : "",
-        skippedOversized: stat.size > settings.maxFileBytes ? [rel] : [], unreadableDirectories: [], excludedDirectories: [] };
+        skippedOversized: stat.size > settings.maxFileBytes ? [rel] : [], unreadableDirectories: [], excludedDirectories: [],
+        directoryStamps: [{ directory: path.relative(root, path.dirname(start)) || ".",
+          mtimeMs: fs.statSync(path.dirname(start)).mtimeMs }] };
     }
   } catch { /* The directory walk below reports the missing path. */ }
 
@@ -76,6 +80,7 @@ export function walkProject(
   const skippedOversized: string[] = [];
   const unreadableDirectories: string[] = [];
   const excludedDirectories: string[] = [];
+  const directoryStamps: NonNullable<WalkResult["directoryStamps"]> = [];
   const stack: string[] = [start];
 
   while (stack.length > 0) {
@@ -85,6 +90,8 @@ export function walkProject(
       break;
     }
     const dir = stack.pop()!;
+    try { directoryStamps.push({ directory: path.relative(root, dir) || ".", mtimeMs: fs.statSync(dir).mtimeMs }); }
+    catch { unreadableDirectories.push(path.relative(root, dir) || "."); continue; }
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -129,5 +136,5 @@ export function walkProject(
       }
     }
   }
-  return { files, truncated, reason, skippedOversized, unreadableDirectories, excludedDirectories };
+  return { files, truncated, reason, skippedOversized, unreadableDirectories, excludedDirectories, directoryStamps };
 }

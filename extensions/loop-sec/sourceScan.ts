@@ -4,7 +4,10 @@ import * as path from "node:path";
 
 import { languageForFile } from "./languageRegistry.js";
 import { loadSettings, PROBE_SKIP_DIRS } from "./settings.js";
-import { sourceCandidateInventory, sourceFileFingerprint, type SourceInventory } from "./sourceInventory.js";
+import { sourceCandidateInventory, type SourceInventory } from "./sourceInventory.js";
+import { currentProjectHashes } from "./fileState.js";
+import { readRootScanProjection, readScanProjection, recordRoundMetric, upsertScanProjection,
+  writeRootScanProjection, writeScanPlanProjection } from "./runProjection.js";
 import { nowIso, resolveRunDir, secStateDir } from "./store.js";
 
 interface ScanRecord { at: string; subPath: string; signature: string; inventory: SourceInventory }
@@ -54,14 +57,44 @@ export function sourceScanSignature(impacts: readonly string[], observed: readon
   return JSON.stringify([normalized(impacts), normalized(observed)]);
 }
 
+/** Reuse a bounded root scan after checking every file it covered and each walked directory. */
+export function cachedRootSourceScan(projectRoot: string, impacts: readonly string[], observed: readonly string[],
+  runDir?: string): SourceInventory {
+  const dir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir);
+  const settings = loadSettings(projectRoot).settings;
+  const signature = `${sourceScanSignature(impacts, observed)}|${settings.maxFilesScanned}:${settings.maxLinesScanned}:${settings.maxFileBytes}`;
+  const cached = dir ? readRootScanProjection(dir, signature) as SourceInventory | undefined : undefined;
+  if (cached && Array.isArray(cached.fileFingerprints) && Array.isArray(cached.directoryStamps) &&
+      Array.isArray(cached.candidates)) {
+    try {
+      const root = fs.realpathSync(projectRoot);
+      const directoriesCurrent = cached.directoryStamps.every((stamp) => {
+        const absolute = fs.realpathSync(path.resolve(root, stamp.directory));
+        const relative = path.relative(root, absolute);
+        return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) &&
+          fs.statSync(absolute).mtimeMs === stamp.mtimeMs;
+      });
+      if (directoriesCurrent) {
+        const hashes = currentProjectHashes(projectRoot, cached.fileFingerprints.map((item) => item.file)).hashes;
+        if (cached.fileFingerprints.every((item) => hashes.get(item.file) === item.sha256)) return cached;
+      }
+    } catch { /* Changed tree: rescan the bounded root. */ }
+  }
+  const fresh = sourceCandidateInventory(projectRoot, impacts, observed);
+  if (dir && (fresh.truncated || fresh.scannedFiles >= 200)) writeRootScanProjection(dir, signature, fresh);
+  return fresh;
+}
+
 export function sourceScanLogPath(projectRoot: string, runDir?: string): string {
   const dir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir);
   if (!dir) throw new Error("invalid source scan run directory");
   return path.join(dir, "source-scans.jsonl");
 }
 
-export function recordSourceScan(projectRoot: string, subPath: string, impacts: readonly string[], observed: readonly string[]):
+export function recordSourceScan(projectRoot: string, subPath: string, impacts: readonly string[], observed: readonly string[],
+  round = 0):
   { ok: true; inventory: SourceInventory } | { ok: false; error: string } {
+  const started = performance.now();
   const root = fs.realpathSync(projectRoot);
   let dir: string;
   try { dir = fs.realpathSync(path.resolve(root, subPath)); }
@@ -77,11 +110,21 @@ export function recordSourceScan(projectRoot: string, subPath: string, impacts: 
     const file = sourceScanLogPath(projectRoot);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, JSON.stringify(record) + "\n", "utf8");
+    upsertScanProjection(secStateDir(projectRoot), record.signature, record.subPath,
+      inventory.truncated ? "pending" : "current", inventory.scannedFiles,
+      inventory.fileFingerprints.length, 0, inventory);
+    if (round > 0) recordRoundMetric(secStateDir(projectRoot), round, "shard_scan_ms", performance.now() - started);
     return { ok: true, inventory };
   } catch (error) { return { ok: false, error: `scan finished but could not be recorded: ${String(error)}` }; }
 }
 
 function readScans(projectRoot: string, signature: string, runDir?: string): ScanRecord[] {
+  const dir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir);
+  if (dir) {
+    const indexed = readScanProjection(dir, signature);
+    if (indexed) return indexed.map((item) => ({ at: "", subPath: item.subPath,
+      signature, inventory: item.inventory as SourceInventory }));
+  }
   try {
     const latest = new Map<string, ScanRecord>();
     for (const line of fs.readFileSync(sourceScanLogPath(projectRoot, runDir), "utf8").split("\n")) {
@@ -105,10 +148,12 @@ export function mergeSourceScans(projectRoot: string, base: SourceInventory, imp
   const fingerprints = new Map<string, string>();
   const lineCounts = new Map<string, number>();
   const candidates = new Map<string, SourceInventory["candidates"][number]>();
+  const currentHashes = currentProjectHashes(projectRoot, [base, ...scans.map((item) => item.inventory)]
+    .flatMap((inventory) => inventory.fileFingerprints.map((file) => file.file))).hashes;
   for (const inventory of [base, ...scans.map((item) => item.inventory)]) {
     const freshFiles = new Set<string>();
     for (const file of inventory.fileFingerprints) {
-      if (sourceFileFingerprint(projectRoot, file.file) === file.sha256) {
+      if (currentHashes.get(file.file) === file.sha256) {
         fingerprints.set(file.file, file.sha256);
         freshFiles.add(file.file);
       }
@@ -164,7 +209,7 @@ export function planSourceScans(projectRoot: string, impacts: readonly string[],
   const signature = sourceScanSignature(impacts, observed);
   const all = sourceFiles(projectRoot);
   const inventory = current ?? mergeSourceScans(projectRoot,
-    sourceCandidateInventory(projectRoot, impacts, observed), impacts, observed);
+    cachedRootSourceScan(projectRoot, impacts, observed), impacts, observed);
   const covered = new Set(inventory.fileFingerprints.map((item) => item.file));
   const forced = new Set(readScans(projectRoot, signature).filter((item) => item.inventory.truncated)
     .map((item) => item.subPath));
@@ -210,7 +255,10 @@ export function planSourceScans(projectRoot: string, impacts: readonly string[],
   const plan: SourceScanPlan = { at: nowIso(), signature, eligible: all.files.length,
     covered: all.files.filter((item) => covered.has(item.file)).length,
     truncated: all.truncated, ...(all.reasons.length ? { reason: all.reasons.join("; ") } : {}), shards };
-  try { fs.writeFileSync(sourceScanPlanPath(projectRoot), JSON.stringify(plan, null, 2) + "\n"); }
+  try {
+    fs.writeFileSync(sourceScanPlanPath(projectRoot), JSON.stringify(plan, null, 2) + "\n");
+    writeScanPlanProjection(secStateDir(projectRoot), signature, shards);
+  }
   catch { /* The queue is derivable; read-only projects still support manual scans. */ }
   return plan;
 }

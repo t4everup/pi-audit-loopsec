@@ -9,6 +9,7 @@ import { loadSettings } from "./settings.js";
 import { redactSecrets } from "./redaction.js";
 import { reserveExecutionId } from "./executionIds.js";
 import { sha256File } from "./fileHash.js";
+import { readExecutionProjection } from "./runProjection.js";
 
 export type ExecutionPurpose = "inspect" | "build" | "decompile" | "test" | "verify";
 export interface ExecutionInput {
@@ -78,6 +79,9 @@ export function executionLogPath(projectRoot: string, runDir?: string): string {
 }
 
 export function readExecutions(projectRoot: string, runDir?: string): ExecutionRecord[] {
+  const projected = readExecutionProjection(executionLogPath(projectRoot, runDir));
+  if (projected !== undefined) return (projected as ExecutionRecord[]).map((record) =>
+    record.source === "pi-bash" ? { ...record, inputHashes: [] } : record);
   try {
     return fs.readFileSync(executionLogPath(projectRoot, runDir), "utf8").split("\n").flatMap((line) => {
       if (!line.trim()) return [];
@@ -97,6 +101,13 @@ export function readExecutions(projectRoot: string, runDir?: string): ExecutionR
 
 /** Old collided ids remain visible for diagnosis but can never serve as unambiguous formal evidence. */
 export function uniqueExecution(projectRoot: string, id: string, runDir?: string): ExecutionRecord | undefined {
+  const projected = readExecutionProjection(executionLogPath(projectRoot, runDir), id);
+  if (projected !== undefined) {
+    const matches = projected as ExecutionRecord[];
+    if (matches.length !== 1) return undefined;
+    const record = matches[0]!;
+    return record.source === "pi-bash" ? { ...record, inputHashes: [] } : record;
+  }
   const matches = readExecutions(projectRoot, runDir).filter((item) => item.id === id);
   return matches.length === 1 ? matches[0] : undefined;
 }

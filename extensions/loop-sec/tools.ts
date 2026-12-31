@@ -22,13 +22,14 @@ import {
   type Severity,
 } from "./types.js";
 import { abandonGoal, blockGoal, concludeGoalInconclusive, escalateItem, evidenceCounts, evidenceGrade, examineSurfaceWithFinding, findingGoalFeedback, findingsInState, goalScanTerms, goalSourceInventory, goalStates, goalTally, looksDestructive, recordConstraint, recordGoal, recordResearch, recallRecords, renderEvidenceLedger, renderResearchMemory, sameFileNeighbours, scopeCategoryEvidenceMatches, showRecord, recordObservation, clearSurface, digSurface, recordFinding, recordSurface, reopenSurface, surfaceProgress, updateFinding, updateSurface, verifyFinding } from "./sec.js";
-import { loadSec } from "./store.js";
+import { loadSec, secStateDir } from "./store.js";
 import { noteSecToolCall } from "./activity.js";
 import { readExecutions, runExecution, uniqueExecution } from "./execution.js";
 import { discoverTarget, readTargetManifest, saveTargetManifest } from "./targetManifest.js";
 import { loadRoutedSkill, piSkillsDir, skillSummary, suggestSkillNames } from "./skillRouter.js";
 import { planSourceScans, recordSourceScan } from "./sourceScan.js";
-import { artifactIndexPath, indexExecutionArtifacts, queryArtifactIndex } from "./artifactIndex.js";
+import { artifactIndexPath, indexExecutionArtifacts, queryArtifactGraph, queryArtifactIndex,
+  syncVerifiedArtifactEdges } from "./artifactIndex.js";
 import { readScopeReviews, recordScopeReview, scopePlan } from "./scopeReview.js";
 import { readArtifactDispositions, recordArtifactDisposition } from "./artifactScope.js";
 import { readBinaryVerifications, recordBinaryVerification } from "./binaryPathVerifier.js";
@@ -41,6 +42,7 @@ import { listRuns, loadSecIn, readActiveRun, readTurnClaim } from "./store.js";
 import type { SubagentBridge } from "./subagentBridge.js";
 import { loadSettings } from "./settings.js";
 import { loadMcpCatalog } from "./mcpCatalog.js";
+import { readRunPerformance } from "./runProjection.js";
 
 // The activity counter lives in activity.ts, which imports nothing: a test that needs it must not
 // pull in the host SDK through this file. Third time this bit, so the seam is now structural.
@@ -523,7 +525,8 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       if (!selected) return text(`No scannable source shard remains: ${plan.covered}/${plan.eligible} current files; ` +
         `${blocked.length} blocked shard(s)${plan.reason ? `; ${plan.reason}` : ""}.`,
         { pending: 0, covered: plan.covered });
-      const result = recordSourceScan(root, selected, terms.impacts, terms.observed);
+      const result = recordSourceScan(root, selected, terms.impacts, terms.observed,
+        snapshot.loop?.round ?? 0);
       if (!result.ok) return text(`Source scan not recorded: ${result.error}`);
       const inventory = result.inventory;
       const refreshed = planSourceScans(root, terms.impacts, terms.observed, snapshot.loop?.objective ?? "",
@@ -657,11 +660,14 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
   pi.registerTool(defineTool({
     name: "sec_artifact_index",
     label: "Index or search original-bound decompiler output",
-    description: "With id=E-xxxx, build a regenerable SQLite index from a complete generated-file manifest and exactly one current original JAR/WAR/APK. With query, search indexed text and paths, returning original SHA-256, generated-file SHA-256, E-id and exact file/line. Search hits are leads, not independently verified calls. The full files and evidence log remain in the project directory.",
-    promptSnippet: "sec_artifact_index — index E-id output or search classes, methods and text",
+    description: "With id=E-xxxx, build a regenerable SQLite index from a complete generated-file manifest and exactly one current original JAR/WAR/APK. With query, search text, symbols or lexical call candidates. mode=verified shows independently supported B/L edges separately. Search hits are leads, not independently verified calls. The full files and evidence log remain in the project directory.",
+    promptSnippet: "sec_artifact_index — index E-id output; query text, symbols, candidate calls or verified B/L edges",
     parameters: Type.Object({
       id: Type.Optional(Type.String({ description: "A successful full archive decompilation E-id to index." })),
       query: Type.Optional(Type.String({ description: "Search class, method, string or generated file path." })),
+      mode: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("symbol"),
+        Type.Literal("candidate"), Type.Literal("verified")],
+      { description: "text (default), declared class/method symbol, heuristic call candidate, or current independently supported B/L edge." })),
       limit: Type.Optional(Type.Number({ description: "Maximum current hits, 1–100; default 20." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -669,20 +675,46 @@ export function registerSecTools(pi: ExtensionAPI, subagents?: SubagentBridge): 
       const root = projectRootOf(ctx);
       if (params.id && params.query) return toolError("Use either id to build the index or query to search it.");
       if (params.id) {
-        const built = await indexExecutionArtifacts(root, params.id);
+        const built = await indexExecutionArtifacts(root, params.id, loadSec(root).snapshot.loop?.round ?? 0);
         return built.ok ? text(`Indexed ${built.evidenceId} from ${built.original}: ${built.files} generated files, ` +
           `${built.sourceFiles} source-like files, ${built.chunks} text chunks${built.rebuilt ? " (rebuilt)" : ""}. ` +
           `SQLite cache: ${artifactIndexPath(root)}. Search with sec_artifact_index query=<term>.`,
           { evidenceId: built.evidenceId, files: built.files, sourceFiles: built.sourceFiles, rebuilt: built.rebuilt })
           : toolError(built.error);
       }
-      if (!params.query?.trim()) return toolError("Provide id=E-xxxx to index or query=<class/method/text> to search.");
-      const hits = queryArtifactIndex(root, params.query, params.limit ?? 20);
+      if (params.mode === "verified") syncVerifiedArtifactEdges(root);
+      if (!params.query?.trim() && params.mode !== "verified") return toolError("Provide id=E-xxxx to index or query=<class/method/text> to search.");
+      if (params.mode && params.mode !== "text") {
+        const hits = queryArtifactGraph(root, params.query ?? "", params.mode, params.limit ?? 20);
+        return text(hits.length ? hits.map((hit) =>
+          `${hit.status} ${hit.evidenceId} ${hit.description}` +
+          (hit.derivedFile ? `\n  ${hit.derivedFile}:${hit.line}${hit.endLine ? `-${hit.endLine}` : ""}` : "") +
+          `\n  original sha256=${hit.originalSha256}`).join("\n") : "No current graph hits.",
+        { hits: hits.length, mode: params.mode });
+      }
+      const hits = queryArtifactIndex(root, params.query ?? "", params.limit ?? 20);
       return text(hits.length ? hits.map((hit) =>
         `${hit.evidenceId} ${hit.derivedFile}:${hit.line} sha256=${hit.derivedSha256}\n` +
         `  original ${hit.originalFile} sha256=${hit.originalSha256}\n` +
         `  ${hit.excerpt.replaceAll("\n", " ").slice(0, 300)}`).join("\n") : "No current indexed hits. Index a full archive decompilation E-id first, or search with native tools.",
       { hits: hits.length });
+    },
+  }));
+  pi.registerTool(defineTool({
+    name: "sec_metrics",
+    label: "Show audit round and analyzer timings",
+    description: "Read project-local per-round tool-call counts and measured source inventory, readiness, report, shard-scan and artifact-index timings. This diagnoses audit overhead; it is not vulnerability evidence.",
+    promptSnippet: "sec_metrics — inspect slow rounds and repeated audit overhead",
+    parameters: Type.Object({}),
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      noteSecToolCall();
+      const stats = readRunPerformance(secStateDir(projectRootOf(ctx)));
+      if (!stats) return text("No completed round or audit timing samples recorded yet.");
+      return text(`Measured rounds: ${stats.sampledRounds}; tool activity count: ${stats.toolCalls}; ` +
+        `p95 round: ${Math.round(stats.p95RoundMs)} ms.\n` +
+        stats.metrics.map((item) => `${item.name}: ${Math.round(item.milliseconds)} ms in ${item.samples} sample(s)`).join("\n") +
+        `\nSlowest: ${stats.slowest.map((item) => `r${item.round} ${item.kind} ${Math.round(item.milliseconds)}ms/${item.toolCalls} calls`).join(", ")}`,
+      { rounds: stats.sampledRounds, p95RoundMs: stats.p95RoundMs });
     },
   }));
   // ---------------------------------------------------------------
@@ -1972,6 +2004,7 @@ export const SEC_TOOL_NAMES = [
   "sec_scope",
   "sec_source_scan",
   "sec_artifact_index",
+  "sec_metrics",
   "sec_skill",
   "sec_target",
   "sec_exec",

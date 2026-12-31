@@ -7,6 +7,7 @@ import { secStateDir, resolveRunDir, nowIso } from "./store.js";
 import { piSkillsDir } from "./skillRouter.js";
 import { loadToolCatalog, toolsForArtifact, type DiscoveredTool, type ToolCatalog } from "./toolCatalog.js";
 import { sha256File } from "./fileHash.js";
+import { recordOriginalArtifactStates } from "./fileState.js";
 
 export type ArtifactKind = "jar" | "war" | "apk" | "class" | "dotnet" | "pe" | "elf" | "pyc" | "ida";
 export type ArtifactRole = "service" | "application" | "plugin" | "library" | "runtime" | "unknown";
@@ -219,6 +220,7 @@ export function saveTargetManifest(projectRoot: string, manifest: TargetManifest
   const saved = { ...manifest, directoryStamps: manifest.directoryStamps.map((stamp) => stamp.directory === "."
     ? { ...stamp, mtimeMs: fs.statSync(projectRoot).mtimeMs } : stamp) };
   fs.writeFileSync(file, JSON.stringify(saved, null, 2) + "\n", "utf8");
+  recordOriginalArtifactStates(projectRoot, saved.artifacts);
   return file;
 }
 

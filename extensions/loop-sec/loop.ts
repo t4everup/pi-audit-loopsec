@@ -176,6 +176,7 @@ import {
 } from "./sec.js";
 import { type CoverageReport } from "./coverage.js";
 import { clip } from "./types.js";
+import { recordRoundMeta } from "./runProjection.js";
 import { fenceFor } from "./reportText.js";
 
 /** /goalsec and /loopsec share kind=sec; the presence of goals distinguishes their commands. */
@@ -2178,6 +2179,8 @@ export function tickLoop(projectRoot: string, snapshot: TreeSnapshot, opts: Tick
       // "Silent" is a DELTA between the counter now and the baseline this round stored at prepare.
       const calls = secToolCallCount() - (record.toolCallsAtStart ?? secToolCallCount());
       previous = evaluateRound(snapshot, record, calls === 0);
+      const roundMs = Math.max(0, Date.parse(at) - Date.parse(record.at));
+      if (Number.isFinite(roundMs)) recordRoundMeta(secStateDir(projectRoot), record.round, record.kind, calls, roundMs);
       const delegated = snapshot.auditTasks.some((task) => task.createdRound === record.round);
       if (delegated && !previous.produced) {
         previous = { ...previous, silent: false, detail: tasksWaiting(snapshot).length > 0

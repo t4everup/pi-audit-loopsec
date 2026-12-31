@@ -52,6 +52,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { readLogTail, readRunCheckpoint, writeRunProjection } from "./runProjection.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -636,6 +637,8 @@ export interface SnapshotPayload {
   findings?: SecFinding[];
   /** The `/loopSEC` attack surface, oldest first. */
   surfaces?: SecSurface[];
+  /** Bounded observations survive snapshots and SQLite checkpoint replay. */
+  observations?: SecObservation[];
   /** The `/loopSEC` recon note, or null. */
   secNote?: string | null;
   auditTasks?: AuditTask[];
@@ -1953,6 +1956,12 @@ function normalizeSnapshot(value: unknown): SnapshotPayload | null {
     reconAt: typeof o.reconAt === "string" && o.reconAt ? o.reconAt : null,
     findings: normalizeFindingList(o.findings),
     surfaces: normalizeSurfaceList(o.surfaces),
+    observations: Array.isArray(o.observations) ? o.observations.map(normalizeObservation)
+      .filter((item): item is SecObservation => item !== null).slice(-SEC_OBSERVATION_WINDOW) : [],
+    auditTasks: Array.isArray(o.auditTasks) ? o.auditTasks.map(normalizeAuditTask)
+      .filter((item): item is AuditTask => item !== null) : [],
+    proposalReviews: Array.isArray(o.proposalReviews) ? o.proposalReviews.map(normalizeAuditProposalReview)
+      .filter((item): item is AuditProposalReview => item !== null) : [],
     secNote: typeof o.secNote === "string" && o.secNote ? o.secNote : null,
   };
 }
@@ -2682,6 +2691,7 @@ export function foldEvents(events: readonly TreeEvent[]): TreeSnapshot {
         // them, because dropping one would silently shrink the deliverable.
         findings = [...(event.snapshot.findings ?? [])];
         surfaces = [...(event.snapshot.surfaces ?? [])];
+        observations = [...(event.snapshot.observations ?? [])].slice(-SEC_OBSERVATION_WINDOW);
         auditTasks = [...(event.snapshot.auditTasks ?? [])];
         proposalReviews = [...(event.snapshot.proposalReviews ?? [])];
         secNote = event.snapshot.secNote ?? null;
@@ -2804,7 +2814,7 @@ export function forgetFold(file: string): void {
 
 function loadFrom(file: string): LoadResult {
   let text: string;
-  let stat: { size: number; mtimeMs: number } | null = null;
+  let stat: fs.Stats | null = null;
   try {
     if (!fs.existsSync(file)) {
       // A missing log is not cached: the file may appear, and an empty answer is cheap to rebuild.
@@ -2812,10 +2822,30 @@ function loadFrom(file: string): LoadResult {
       return { snapshot: emptySnapshot(), torn: 0, malformed: 0, unknown: 0 };
     }
     const st = fs.statSync(file);
-    stat = { size: st.size, mtimeMs: st.mtimeMs };
+    stat = st;
     const hit = foldCache.get(file);
     if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) {
       return { ...hit.result, snapshot: copySnapshot(hit.result.snapshot) };
+    }
+    const checkpoint = readRunCheckpoint(file, st);
+    if (checkpoint) {
+      const tailSize = st.size - checkpoint.offset;
+      if (tailSize >= 0 && tailSize <= 20_000_000) {
+        const tail = readLogTail(file, checkpoint.offset, tailSize);
+        if (tail !== undefined) {
+          const parsedTail = parseEvents(tail);
+          if (parsedTail.torn === 0 && parsedTail.malformed === 0) {
+            const base: TreeEvent = { type: "snapshot", at: checkpoint.at, snapshot: checkpoint.payload };
+            const snapshot = foldEvents([base, ...parsedTail.events]);
+            const result: LoadResult = { snapshot, torn: 0,
+              malformed: checkpoint.malformed, unknown: checkpoint.unknown + parsedTail.unknown };
+            foldCache.set(file, { size: st.size, mtimeMs: st.mtimeMs, result });
+            if (tailSize) writeRunProjection(file, st, snapshot.updatedAt, snapshotPayload(snapshot),
+              snapshot, result.malformed, result.unknown, parsedTail.events);
+            return { ...result, snapshot: copySnapshot(snapshot) };
+          }
+        }
+      }
     }
     text = fs.readFileSync(file, "utf-8");
   } catch (error) {
@@ -2835,6 +2865,8 @@ function loadFrom(file: string): LoadResult {
   // at, and caching it would serve the same damaged answer until the next append.
   if (stat && parsed.torn === 0 && parsed.malformed === 0) {
     foldCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, result });
+    writeRunProjection(file, stat, snapshot.updatedAt, snapshotPayload(snapshot), snapshot,
+      parsed.malformed, parsed.unknown);
   }
   return { ...result, snapshot: copySnapshot(result.snapshot) };
 }
@@ -2894,6 +2926,20 @@ export function descriptionKey(description: string): string {
 /** Records-after-snapshot threshold at which `compactIfNeeded` fires. */
 export const COMPACT_AFTER_EVENTS = 400;
 
+function snapshotPayload(snapshot: TreeSnapshot): SnapshotPayload {
+  return {
+    treeId: snapshot.treeId, objective: snapshot.objective, rootId: snapshot.rootId,
+    nodes: snapshot.nodes, maxNodeSeq: snapshot.maxNodeSeq, rounds: snapshot.rounds,
+    compactions: snapshot.compactions, selections: snapshot.selections.slice(-HISTORY_WINDOW),
+    consolidations: snapshot.consolidations.slice(-CONSOLIDATION_HISTORY_WINDOW), loop: snapshot.loop,
+    roundRecords: snapshot.roundRecords.slice(-ROUND_HISTORY_WINDOW), notes: snapshot.notes,
+    segments: [...snapshot.segments], segmentRecords: snapshot.segmentRecords.slice(-SEGMENT_HISTORY_WINDOW),
+    reconAt: snapshot.reconAt, findings: [...snapshot.findings], surfaces: [...snapshot.surfaces],
+    observations: [...snapshot.observations],
+    auditTasks: [...snapshot.auditTasks], proposalReviews: [...snapshot.proposalReviews], secNote: snapshot.secNote,
+  };
+}
+
 /** Count the events after the newest snapshot. This is the read cost the
  * next `load()` will pay. */
 export function eventsSinceSnapshot(projectRoot: string): number {
@@ -2925,28 +2971,7 @@ export function compact(projectRoot: string): boolean {
   if (readError || !snapshot.rootId || snapshot.nodes.length === 0) return false;
   const since = eventsSinceSnapshot(projectRoot);
   if (since === 0) return false;
-  const payload: SnapshotPayload = {
-    treeId: snapshot.treeId,
-    objective: snapshot.objective,
-    rootId: snapshot.rootId,
-    nodes: snapshot.nodes,
-    maxNodeSeq: snapshot.maxNodeSeq,
-    rounds: snapshot.rounds,
-    compactions: snapshot.compactions + 1,
-    selections: snapshot.selections.slice(-HISTORY_WINDOW),
-    consolidations: snapshot.consolidations.slice(-CONSOLIDATION_HISTORY_WINDOW),
-    loop: snapshot.loop,
-    roundRecords: snapshot.roundRecords.slice(-ROUND_HISTORY_WINDOW),
-    notes: snapshot.notes,
-    segments: [...snapshot.segments],
-    segmentRecords: snapshot.segmentRecords.slice(-SEGMENT_HISTORY_WINDOW),
-    reconAt: snapshot.reconAt,
-    findings: [...snapshot.findings],
-    surfaces: [...snapshot.surfaces],
-    auditTasks: [...snapshot.auditTasks],
-    proposalReviews: [...snapshot.proposalReviews],
-    secNote: snapshot.secNote,
-  };
+  const payload: SnapshotPayload = { ...snapshotPayload(snapshot), compactions: snapshot.compactions + 1 };
   return appendEvent(projectRoot, { type: "snapshot", at: nowIso(), snapshot: payload });
 }
 

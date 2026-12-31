@@ -54,7 +54,7 @@ import * as path from "node:path";
 import { SEC_STATE_DIR_NAME, appendSecEvent, appendSecEventIn, listRuns, loadSec, loadSecIn, nowIso, readActiveRun, resolveRunDir, secBaseDir, secStateDir } from "./store.js";
 import { type Result } from "./types.js";
 import { coverageGaps, coverageHeadline, type CoverageReport } from "./coverage.js";
-import { sourceCandidateInventory, sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
+import { sourceFileFingerprint, sourceLanguageUnverifiable, sourceLineFingerprint, type SourceCandidate, type SourceInventory } from "./sourceInventory.js";
 import { verifyAuthBypassFlowHop, verifyDeferredCallHop, verifyDirectCallHop, verifyFileReadDisclosure, verifyLocalFlowHop, verifyStaticAttackerInput, verifyStaticPublicEntry,
   verifyPhpSessionValueHop, verifyProducedValueHop, verifyStoredFileHop, verifyTerminalImpact, type HopVerification } from "./pathVerifier.js";
 import { markReportFresh } from "./reportFreshness.js";
@@ -70,7 +70,8 @@ import { linkMatchesAnchors, linkVerificationCurrent, linksForSnapshot } from ".
 import { runtimeIdentitiesForSnapshot, runtimeIdentityBytesCurrent } from "./runtimeIdentity.js";
 import { artifactHashMatches, readTargetManifest, targetManifestFresh } from "./targetManifest.js";
 import { loadToolCatalog } from "./toolCatalog.js";
-import { mergeSourceScans, readSourceScanPlan, sourceScanSignature } from "./sourceScan.js";
+import { cachedRootSourceScan, mergeSourceScans, readSourceScanPlan, sourceScanSignature } from "./sourceScan.js";
+import { readRunPerformance, recordRoundMetric, runProjectionEnabled, writeScopeProjection } from "./runProjection.js";
 import { broadAuditObjective, readScopeReviews, scopePlan } from "./scopeReview.js";
 import { dispositionCurrent, readArtifactDispositions } from "./artifactScope.js";
 import { binaryProofContainsAddress, readBinaryVerifications, type BinaryPathVerification } from "./binaryPathVerifier.js";
@@ -3067,10 +3068,12 @@ export function goalScanTerms(snapshot: TreeSnapshot): { impacts: string[]; obse
 
 /** Source-derived review candidates, independent of the places the model chose to register. */
 export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string, runDir?: string): SourceInventory & { pending: SourceCandidate[]; exploratory: SourceCandidate[] } {
+  const started = performance.now();
   const { impacts, observed } = goalScanTerms(snapshot);
   // Source files may change while a snapshot remains in memory. Rebuild the inventory so a new sink
   // cannot disappear behind a snapshot-keyed cache (and a removed sink cannot remain as a candidate).
-  const inventory = mergeSourceScans(projectRoot, sourceCandidateInventory(projectRoot, impacts, observed), impacts, observed, runDir);
+  const inventory = mergeSourceScans(projectRoot, cachedRootSourceScan(projectRoot, impacts, observed, runDir),
+    impacts, observed, runDir);
   const dispositions = new Map<string, SecObservation>();
   const root = path.resolve(projectRoot);
   const coordinateKey = (file: string, line: number): string | undefined => {
@@ -3097,10 +3100,14 @@ export function goalSourceInventory(snapshot: TreeSnapshot, projectRoot: string,
     if (basis.some((item) => !contexts.some((context) => path.resolve(root, context.file) === path.resolve(root, item.file)))) return true;
     return contexts.some((item) => sourceFileFingerprint(projectRoot, item.file) !== item.fingerprint);
   });
-  return { ...inventory,
+  const result = { ...inventory,
     pending: unresolved.filter((candidate) => candidate.kind !== "bridge" || candidate.mandatory),
     exploratory: unresolved.filter((candidate) => candidate.kind === "bridge" && !candidate.mandatory),
   };
+  const dir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir);
+  if (dir && snapshot.loop?.round) recordRoundMetric(dir, snapshot.loop.round,
+    "source_inventory_ms", performance.now() - started);
+  return result;
 }
 
 export interface GoalAuditReadiness {
@@ -3217,6 +3224,7 @@ export function scopeCategoryEvidenceMatches(snapshot: TreeSnapshot, id: string,
 
 /** A reached finding is a milestone; pending work and known tool blind spots are distinct. */
 export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string, runDir?: string): GoalAuditReadiness {
+  const started = performance.now();
   if (projectRoot) snapshot = surfaceSnapshotForEvidence(projectRoot, snapshot).snapshot;
   const loop = snapshot.loop;
   if (!loop || !Array.isArray(loop.goals)) return { status: "reviewed", complete: true, gaps: [], pending: [], blindSpots: [], deferred: [] };
@@ -3412,8 +3420,16 @@ export function goalAuditReadiness(snapshot: TreeSnapshot, projectRoot?: string,
   }
   const pending = gaps;
   const status = pending.length > 0 ? "pending" : blindSpots.length > 0 ? "unreviewable" : "reviewed";
-  return { status, complete: status === "reviewed", pending, blindSpots, deferred, gaps: [...pending, ...blindSpots],
-    ...(inventory ? { sourceScannedFiles: inventory.scannedFiles } : {}) };
+  const result: GoalAuditReadiness = { status, complete: status === "reviewed", pending, blindSpots, deferred,
+    gaps: [...pending, ...blindSpots], ...(inventory ? { sourceScannedFiles: inventory.scannedFiles } : {}) };
+  if (projectRoot) {
+    const dir = runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, runDir);
+    if (dir && runProjectionEnabled(path.join(dir, "tree.jsonl"))) {
+      writeScopeProjection(dir, result);
+      if (loop.round) recordRoundMetric(dir, loop.round, "readiness_ms", performance.now() - started);
+    }
+  }
+  return result;
 }
 
 /** A blocked outcome must not park the whole run while source work can still advance. */
@@ -7758,6 +7774,13 @@ export function renderSecReport(
     const kindSummary = totalRounds > runRounds.length
       ? `最近 ${runRounds.length} 轮分布：${kinds}` : kinds;
     lines.push(t.runSummaryRounds(totalRounds, kindSummary, timing ? formatDuration(timing.activeMs) : ""));
+    if (projectRoot) {
+      const dir = opts.runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, opts.runDir);
+      const perf = dir ? readRunPerformance(dir) : undefined;
+      if (perf?.sampledRounds) lines.push(lang === "zh"
+        ? `**运行耗时样本** ${perf.sampledRounds} 轮 · p95 ${Math.round(perf.p95RoundMs)} ms · 工具活动计数 ${perf.toolCalls}；详细阶段耗时用 sec_metrics 查看。`
+        : `**Timing samples** ${perf.sampledRounds} rounds · p95 ${Math.round(perf.p95RoundMs)} ms · tool activity count ${perf.toolCalls}; use sec_metrics for stage timings.`);
+    }
     lines.push(t.runSummaryProduced(findings.length, sevCounts, progress.cleared, snapshot.observations.length));
     if (unverified > 0) lines.push(t.runSummaryUnverified(unverified));
     if (excluded.length > 0) {
@@ -8619,6 +8642,7 @@ export function writeSecReport(
   loop: AuditLoopState | null,
   opts: SecReportOptions = {},
 ): Result<string> {
+  const started = performance.now();
   const dir = opts.runDir === undefined ? secStateDir(projectRoot) : resolveRunDir(projectRoot, opts.runDir);
   if (dir === null) return { ok: false, errors: ["the report directory is outside the audit state directory"] };
   const reportPath = path.join(dir, SEC_REPORT_FILE);
@@ -8651,6 +8675,8 @@ export function writeSecReport(
       warnings: [`report written, but freshness metadata failed: ${freshness.error}`] };
   } catch (error) {
     return { ok: false, errors: [`could not write the report: ${(error as Error).message}`] };
+  } finally {
+    if (loop?.round && dir) recordRoundMetric(dir, loop.round, "report_ms", performance.now() - started);
   }
   return { ok: true, value: reportPath, warnings: [] };
 }
